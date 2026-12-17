@@ -7,6 +7,7 @@ import com.galiais.agent.engine.buildCodexGuardianAssessmentEvent
 import com.galiais.agent.engine.extractClaudeCacheWrite1h
 import com.galiais.agent.engine.formatClaudeStartupFailure
 import com.galiais.agent.engine.isClaudeMissingConversation
+import com.galiais.agent.engine.hubSessionNeedsReloadOnReconnect
 import com.galiais.agent.engine.isToggleableCodexFeatureName
 import com.galiais.agent.engine.parseAntigravityUsageWindows
 import com.galiais.agent.engine.parseClaudeRateLimitWindows
@@ -258,6 +259,13 @@ class AgentProtocolAdaptationTest {
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "").contains("后台任务占用"))
         assertTrue(formatClaudeStartupFailure("bypass_root", "").contains("Root"))
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "x").isNotBlank())
+    }
+
+    @Test
+    fun hubReconnectReloadsOnlyPreviouslyOpenedSessions() {
+        assertTrue(hubSessionNeedsReloadOnReconnect(loaded = false, itemCount = 3))
+        assertFalse(hubSessionNeedsReloadOnReconnect(loaded = true, itemCount = 3))
+        assertFalse(hubSessionNeedsReloadOnReconnect(loaded = false, itemCount = 0))
     }
 
     @Test

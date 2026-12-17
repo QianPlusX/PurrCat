@@ -1286,6 +1286,9 @@ data class ConversationState(
     val pausedAtMs: Long? = null,
 )
 
+/** Hub 重连后只重载断线前打开过、尚未重新加载的会话，避免全量拉取未打开的会话。 */
+internal fun hubSessionNeedsReloadOnReconnect(loaded: Boolean, itemCount: Int): Boolean = !loaded && itemCount > 0
+
 /** 列表刷新时的标题合并：本地已有明确标题（首条消息预览或用户重命名）时不被引擎摘要覆盖。 */
 internal fun mergeListedTitle(currentTitle: String, listedTitle: String): String =
     if (currentTitle in setOf("", "新会话", "未命名会话")) listedTitle.ifBlank { currentTitle } else currentTitle

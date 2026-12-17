@@ -1379,6 +1379,9 @@ class VmRuntimeService : Service() {
                                 broadcastPowerStateToMux()
                                 scheduleAsyncRootHardening(mode)
                                 update("ready", if (proot) "PRoot 前台保活已恢复" else "Root 系统保活已恢复", progress = 1f)
+                                // 通知客户端重新连接成功：清掉断线标记并刷新会话与列表，避免恢复后仍显示已断开。
+                                engineEvent("agent-hub", JSONObject().put("method", "hub/reconnected")
+                                    .put("params", JSONObject().put("message", "外部 Agent 服务已重新连接")))
                             } else {
                                 synchronized(processLock) {
                                     if (agentHub === hubConnection) agentHub = null

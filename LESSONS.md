@@ -17,9 +17,9 @@
 
 2026-12-17 对照 Orca #5049 复查。重试预算耗尽后引擎只写错误提示并清空运行状态，前台恢复、网络回调或代理变化都不会唤醒已退出的重试协程；后台 Doze 或隧道闪断烧完预算后，会话看起来已结束，只能手动重发。Claude CLI 报告 `No conversation found with session ID` / `resume_target_not_found` 时 resume 永远失败，会话无法再打开。SDK 的启动失败原因（后台占用、Root 跳过权限、工作树校验、代理无效、托管设置等）缺少可操作中文说明。此前只测了正常恢复与网络反弹。
 
-网络类失败耗尽后把会话挂起，前台/网络恢复时重置预算并立刻重试；用户中断、运行环境停止或不可重试错误不得挂起。前台恢复还会对 Agent Hub 做 5 秒半开探活，无响应即断开并走保活重连，避免 Doze/隧道闪断留下的半开管道吞掉所有请求。Claude 打开会话遇到原生记录丢失时，去掉 resume 用同一 ID 新建并保留本地时间线。启动失败原因全部给出可操作文案。
+网络类失败耗尽后把会话挂起，前台/网络恢复时重置预算并立刻重试；用户中断、运行环境停止或不可重试错误不得挂起。前台恢复还会对 Agent Hub 做 5 秒半开探活，无响应即断开并走保活重连，避免 Doze/隧道闪断留下的半开管道吞掉所有请求。保活重连成功后必须通知客户端：清理断线提示、重载断线前打开的会话并刷新列表，否则恢复后界面仍停在已断开。Claude 打开会话遇到原生记录丢失时，去掉 resume 用同一 ID 新建并保留本地时间线。启动失败原因全部给出可操作文案。
 
-- JVM `NetworkResilienceTest.exhaustedNetworkRetriesParkOnlyWhenRevivalCanHelp` `AgentProtocolAdaptationTest.claudeMissingConversationIsDetectedForFreshReopen`
+- JVM `NetworkResilienceTest.exhaustedNetworkRetriesParkOnlyWhenRevivalCanHelp` `AgentProtocolAdaptationTest.claudeMissingConversationIsDetectedForFreshReopen` `AgentProtocolAdaptationTest.hubReconnectReloadsOnlyPreviouslyOpenedSessions`
 
 ## 刷新覆盖本地会话内容与历史游标失效
 

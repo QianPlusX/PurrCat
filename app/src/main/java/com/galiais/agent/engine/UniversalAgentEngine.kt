@@ -2153,6 +2153,23 @@ class AgentHubController(val repo: ConversationRepository) {
             return
         }
         when (method) {
+            "hub/reconnected" -> {
+                val message = params.optString("message", "外部 Agent 服务已重新连接")
+                // 断线时被标记 loaded=false 的 Hub 会话重新加载，并刷新列表与模型/命令缓存。
+                val keys = repo.conversations.value.keys.filter { restartAffects(EngineKind.HUB, it.engine) }
+                for (key in keys) {
+                    repo.update(key) { st ->
+                        st.copy(items = st.items.filterNot { it.id == "hub-disconnected" })
+                    }
+                    val st = repo.state(key)
+                    // 只重载断线前已打开过（有本地时间线）的会话，避免把列表里未打开的会话全部拉取。
+                    if (st != null && hubSessionNeedsReloadOnReconnect(st.loaded, st.items.size)) {
+                        runCatching { repo.open(key, reload = true) }
+                    }
+                }
+                repo.refresh()
+                repo.notify(message)
+            }
             "hub/disconnected" -> {
                 val message = params.optString("message", "外部 Agent 服务已断开")
                 turnTracker.failAll(IllegalStateException(message))
