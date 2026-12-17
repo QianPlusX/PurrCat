@@ -2971,6 +2971,13 @@ class ClaudeEngine(
                 if (live && isUserInitiatedInterruptMarkerText(extractClaudeUserRawText(message))) {
                     turnSawUserInterruptMarker += key.id
                 }
+                if (live && isClaudeTaskNotificationTurnStart(message)) {
+                    // Claude 收到后台任务完成通知后自行回答：标记运行并说明来源。
+                    repo.update(key) {
+                        it.copy(running = true, turnStartedAt = it.turnStartedAt ?: System.currentTimeMillis(),
+                            focusText = "后台任务完成，Claude 正在继续处理…")
+                    }
+                }
                 claudeUserMessage(message)?.takeUnless { isSyntheticNonUserTimelineMessage(it.text) }
                     ?.let { u ->
                         repo.upsertItem(key, u)

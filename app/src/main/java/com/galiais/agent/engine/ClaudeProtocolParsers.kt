@@ -96,6 +96,15 @@ internal fun extractClaudeCacheWrite1h(usage: JSONObject?): Long {
     return usage.optLong("cacheCreationEphemeral1hInputTokens", 0L).coerceAtLeast(0L)
 }
 
+/** Claude 后台任务完成通知帧：`origin.kind=="task-notification"`（对齐 Orca），绝不能显示成用户气泡。 */
+internal fun isClaudeTaskNotificationFrame(message: JSONObject): Boolean =
+    message.optJSONObject("origin")?.str("kind") == "task-notification"
+
+/** 非 meta/synthetic 的任务通知会开启 Claude 自发轮次（模型正在自行回答）。 */
+internal fun isClaudeTaskNotificationTurnStart(message: JSONObject): Boolean =
+    message.optString("type") == "user" && isClaudeTaskNotificationFrame(message) &&
+        !message.optBoolean("isMeta") && !message.optBoolean("isSynthetic") && !message.optBoolean("isCompactSummary")
+
 /**
  * Claude auto 模式无法检查部分调用时，result 标记 `is_error` 但保留完整回复，并在
  * `permission_denials[].auto_mode_unchecked` 说明原因（对齐 Orca）：不能当整轮失败报错。

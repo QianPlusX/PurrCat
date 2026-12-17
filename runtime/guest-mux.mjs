@@ -989,7 +989,12 @@ async function runProxy(channel) {
   if (RUNTIME_GENERATION) {
     const generationFile = metaPathFor(channel, "generation");
     const generation = fs.existsSync(generationFile) ? fs.readFileSync(generationFile, "utf8") : "";
-    if (generation !== RUNTIME_GENERATION) throw new Error("运行组件版本未能自动切换，请重试启动");
+    if (generation !== RUNTIME_GENERATION) {
+      // 版本未切换常因新代守护进程启动失败；带上它的 stderr，用户与诊断都能看到根因。
+      let detail = "";
+      try { detail = fs.readFileSync(metaPathFor(channel, "stderr"), "utf8").trim().slice(-500); } catch {}
+      throw new Error(`运行组件版本未能自动切换，请重试启动${detail ? ` · ${detail.replace(/\s+/g, " ")}` : ""}`);
+    }
   }
 
   const sock = net.createConnection(sockPath);

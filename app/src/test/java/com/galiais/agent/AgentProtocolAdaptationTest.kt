@@ -13,6 +13,9 @@ import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
 import com.galiais.agent.engine.hasUncheckedClaudeActions
+import com.galiais.agent.engine.claudeUserMessage
+import com.galiais.agent.engine.isClaudeTaskNotificationFrame
+import com.galiais.agent.engine.isClaudeTaskNotificationTurnStart
 import com.galiais.agent.engine.parseClaudeModelFallbackBlock
 import com.galiais.agent.engine.hubSessionNeedsReloadOnReconnect
 import com.galiais.agent.engine.isToggleableCodexFeatureName
@@ -266,6 +269,22 @@ class AgentProtocolAdaptationTest {
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "").contains("后台任务占用"))
         assertTrue(formatClaudeStartupFailure("bypass_root", "").contains("Root"))
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "x").isNotBlank())
+    }
+
+    @Test
+    fun taskNotificationFramesAreNotUserMessagesAndCanStartTurns() {
+        fun frame(vararg fields: Pair<String, Any>) = org.json.JSONObject().put("type", "user")
+            .put("origin", org.json.JSONObject().put("kind", "task-notification"))
+            .apply { fields.forEach { (k, v) -> put(k, v) } }
+        assertTrue(isClaudeTaskNotificationFrame(frame()))
+        assertTrue(isClaudeTaskNotificationTurnStart(frame()))
+        assertFalse(isClaudeTaskNotificationTurnStart(frame("isMeta" to true)))
+        assertFalse(isClaudeTaskNotificationTurnStart(frame("isSynthetic" to true)))
+        assertFalse(isClaudeTaskNotificationFrame(org.json.JSONObject().put("type", "user")
+            .put("origin", org.json.JSONObject().put("kind", "human"))))
+        // 通知帧不建用户气泡。
+        assertNull(claudeUserMessage(frame("message" to org.json.JSONObject().put("role", "user")
+            .put("content", "Background task completed"))))
     }
 
     @Test

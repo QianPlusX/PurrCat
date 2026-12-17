@@ -61,7 +61,9 @@ internal fun claudeUserMessage(message: JSONObject): TimelineItem.UserMessage? {
         message.optBoolean("isSidechain") ||
         message.optBoolean("isVirtual") ||
         message.optBoolean("isCompletedLocalCommand") ||
-        message.optBoolean("interruptedByShutdown")
+        message.optBoolean("interruptedByShutdown") ||
+        // 后台任务完成通知是 Claude 自发轮次的输入，不是用户消息。
+        isClaudeTaskNotificationFrame(message)
     ) return null
     val content = message.optJSONObject("message")?.opt("content") ?: return null
     val id = message.str("uuid") ?: newId()

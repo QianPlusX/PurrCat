@@ -2874,6 +2874,8 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
       const proc = spawn(process.execPath, [path.join(rootDir, "runtime", "guest-mux.mjs"), "test"], {
         env: {
           ...process.env,
+          // 崩溃诊断测试与运行组件版本无关；显式清空，避免外部残留 generation 把断言引到版本校验分支。
+          GALIAIS_RUNTIME_GENERATION: "",
           HOME: muxTmp,
           GALIAIS_MUX_DIR: path.join(muxTmp, "mux"),
           GALIAIS_MUX_PIPE_TAG: "stderrtest-" + process.pid,
