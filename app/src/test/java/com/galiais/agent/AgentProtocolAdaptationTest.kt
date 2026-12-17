@@ -12,6 +12,7 @@ import com.galiais.agent.engine.claudeSyntheticGoalNotice
 import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
 import com.galiais.agent.engine.mergeClaudeSessionList
+import com.galiais.agent.engine.parseCodexGoalStatus
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
 import com.galiais.agent.engine.parseClaudeLocalCommandOutput
 import com.galiais.agent.engine.parseClaudeCommandMessageText
@@ -275,6 +276,17 @@ class AgentProtocolAdaptationTest {
     }
 
     @Test
+    fun codexGoalStatusFiltersPausedGoalFromActiveState() {
+        assertEquals("paused", parseCodexGoalStatus(org.json.JSONObject()
+            .put("goal", org.json.JSONObject().put("objective", "x").put("status", "paused"))))
+        assertEquals("active", parseCodexGoalStatus(org.json.JSONObject()
+            .put("goal", org.json.JSONObject().put("status", "active"))))
+        assertEquals("usageLimited", parseCodexGoalStatus(org.json.JSONObject().put("status", "usageLimited")))
+        assertNull(parseCodexGoalStatus(org.json.JSONObject().put("goal", org.json.JSONObject().put("objective", "x"))))
+        assertNull(parseCodexGoalStatus(null))
+    }
+
+    @Test
     fun claudeSessionListMergesCrossWorkspaceRecords() {
         val rich = org.json.JSONObject().put("sessionId", "same-id").put("cwd", "/home/agent/workspace/vela-ide")
             .put("firstPrompt", "继续调研 Vela IDE").put("lastModified", 200L)
@@ -382,6 +394,7 @@ class AgentProtocolAdaptationTest {
         assertEquals("目标已清除", claudeSyntheticGoalNotice(synthetic("Goal cleared after an unrecoverable error (boom)")))
         assertEquals("当前没有目标", claudeSyntheticGoalNotice(synthetic("No goal set")))
         assertEquals("目标进行中：修复登录问题 (3 turns)", claudeSyntheticGoalNotice(synthetic("Goal active: 修复登录问题 (3 turns)")))
+        assertEquals("目标已暂停", claudeSyntheticGoalNotice(synthetic("Goal paused: 修复登录问题")))
         assertNull(claudeSyntheticGoalNotice(synthetic("普通助手回答")))
         // 非合成模型即使文本相同也按正常回答处理。
         assertNull(claudeSyntheticGoalNotice(org.json.JSONObject().put("message", org.json.JSONObject()

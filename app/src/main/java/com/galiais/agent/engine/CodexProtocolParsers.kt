@@ -292,6 +292,12 @@ internal fun parseCodexGoalText(obj: JSONObject?): String? {
     return (obj.str("objective") ?: obj.str("goal"))?.takeIf { it.isNotBlank() }
 }
 
+/** goal 对象的状态字段（active/paused/completed/usageLimited），缺失按 null 处理。 */
+internal fun parseCodexGoalStatus(obj: JSONObject?): String? {
+    val goalObj = obj?.obj("goal") ?: return obj?.str("status")?.takeIf { it.isNotBlank() }
+    return goalObj.str("status")?.takeIf { it.isNotBlank() }
+}
+
 internal fun parseCodexPredictionText(obj: JSONObject?): String? {
     if (obj == null) return null
     val res = obj.obj("result")

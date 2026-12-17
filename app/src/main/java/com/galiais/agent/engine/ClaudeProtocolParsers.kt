@@ -216,6 +216,7 @@ internal fun claudeSyntheticGoalNotice(message: JSONObject, text: String? = null
         clean.startsWith("Goal cleared") -> "目标已清除"
         clean.startsWith("No goal set") -> "当前没有目标"
         clean.startsWith("Goal active: ") -> "目标进行中：" + clean.removePrefix("Goal active: ").trim()
+        clean.startsWith("Goal paused") -> "目标已暂停"
         else -> null
     }
 }

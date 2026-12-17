@@ -1257,9 +1257,19 @@ class CodexEngine(
                 repo.update(key) { it.copy(running = false, activeTurnId = null, turnStartedAt = null, focusText = null) }
                 turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException("已中断"))
             }
+            pauseActiveGoalOnStop(key)
             return
         }
+        pauseActiveGoalOnStop(key)
         call("turn/interrupt", jsonOf("threadId" to key.id, "turnId" to turnId))
+    }
+
+    /** 对齐 Orca：用户停止活跃 goal 时先暂停目标，否则 CLI 会在 interrupt 后自行续跑。 */
+    private suspend fun pauseActiveGoalOnStop(key: ConversationKey) {
+        if (repo.state(key)?.activeGoal.isNullOrBlank()) return
+        runCatching {
+            call("thread/goal/set", jsonOf("threadId" to key.id, "status" to "paused", "origin" to "user"))
+        }
     }
 
     private fun isLegacyTitleInstruction(title: String) = title == "生成简短具体的会话标题" ||
@@ -2853,7 +2863,8 @@ class CodexEngine(
             }
             "thread/goal/updated" -> threadKey?.let { key ->
                 val g = parseCodexGoalText(params)
-                repo.update(key) { it.copy(activeGoal = g?.takeIf { s -> s.isNotBlank() }) }
+                val status = parseCodexGoalStatus(params)
+                repo.update(key) { it.copy(activeGoal = g?.takeIf { s -> s.isNotBlank() && status != "paused" }) }
             }
             "thread/goal/cleared" -> threadKey?.let { key ->
                 repo.update(key) { it.copy(activeGoal = null) }
