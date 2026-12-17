@@ -191,6 +191,23 @@ class NetworkResilienceTest {
     }
 
     @Test
+    fun htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures() {
+        // 代理/网关用网页代替 API 响应：链路问题可重试，且提示可操作。
+        val proxyPage = "Unexpected token '<', \"<!DOCTYPE html>\" is not valid JSON"
+        assertTrue(isRetryableAgentNetworkError(proxyPage))
+        assertTrue(formatAgentNetworkReason(proxyPage).contains("网页"))
+        // 网页本身是登录失效页：按认证失败处理，不重试。
+        val signInPage = "<html><body>401 Unauthorized: token_revoked</body></html>"
+        assertFalse(isRetryableAgentNetworkError(signInPage))
+        assertTrue(formatAgentNetworkReason(signInPage).contains("重新登录"))
+        assertFalse(isRetryableAgentNetworkError("api_key_auth_disabled"))
+        assertTrue(formatAgentNetworkReason("api_key_auth_disabled").contains("重新登录"))
+        // 网页代替 API 响应不能当助手正文展示。
+        assertTrue(isSoftAgentErrorMessage("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"))
+        assertFalse(isSoftAgentErrorMessage("这是正常的 Markdown 回答，提到 <html> 标签。"))
+    }
+
+    @Test
     fun exhaustedNetworkRetriesParkOnlyWhenRevivalCanHelp() {
         // 用户主动中断、运行环境停止或错误本身不可重试时不能挂起，否则会无限复活。
         assertFalse(shouldParkNetworkRetry(userInterrupted = true, runtimeReady = true, errorDetail = "ECONNRESET"))

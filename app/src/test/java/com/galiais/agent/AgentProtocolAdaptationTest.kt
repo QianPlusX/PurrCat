@@ -7,6 +7,11 @@ import com.galiais.agent.engine.buildCodexGuardianAssessmentEvent
 import com.galiais.agent.engine.extractClaudeCacheWrite1h
 import com.galiais.agent.engine.formatClaudeStartupFailure
 import com.galiais.agent.engine.isClaudeMissingConversation
+import com.galiais.agent.engine.claudeAuthRetryStatus
+import com.galiais.agent.engine.claudeSyntheticGoalNotice
+import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
+import com.galiais.agent.engine.isClaudeAbortedTerminalReason
+import com.galiais.agent.engine.parseClaudeCompactionBoundary
 import com.galiais.agent.engine.hubSessionNeedsReloadOnReconnect
 import com.galiais.agent.engine.isToggleableCodexFeatureName
 import com.galiais.agent.engine.parseAntigravityUsageWindows
@@ -259,6 +264,73 @@ class AgentProtocolAdaptationTest {
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "").contains("后台任务占用"))
         assertTrue(formatClaudeStartupFailure("bypass_root", "").contains("Root"))
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "x").isNotBlank())
+    }
+
+    @Test
+    fun compactionBoundaryReadsLiveAndSavedShapes() {
+        val live = parseClaudeCompactionBoundary(org.json.JSONObject()
+            .put("compact_metadata", org.json.JSONObject().put("trigger", "auto").put("pre_tokens", 120_000L).put("post_tokens", 18_500L)))
+        assertEquals("上下文已自动压缩 · 120.0k → 18.5k tokens", live.label)
+        assertEquals(18_500L, live.postTokens)
+        // 保存的 transcript 用 camelCase，历史回放也要显示 token 变化。
+        val saved = parseClaudeCompactionBoundary(org.json.JSONObject()
+            .put("compactMetadata", org.json.JSONObject().put("trigger", "manual").put("preTokens", 50_000L).put("postTokens", 9_000L)))
+        assertEquals("上下文已压缩 · 50.0k → 9.0k tokens", saved.label)
+        assertEquals(9_000L, saved.postTokens)
+        assertEquals("上下文已压缩", parseClaudeCompactionBoundary(org.json.JSONObject()).label)
+    }
+
+    @Test
+    fun claudeAbortedTerminalReasonsAreUserStopsNotFailures() {
+        assertTrue(isClaudeAbortedTerminalReason("aborted_streaming"))
+        assertTrue(isClaudeAbortedTerminalReason("aborted_tools"))
+        assertTrue(isClaudeAbortedTerminalReason(" ABORTED_TOOLS "))
+        assertFalse(isClaudeAbortedTerminalReason("max_turns"))
+        assertFalse(isClaudeAbortedTerminalReason(null))
+    }
+
+    @Test
+    fun claudeHookOutcomeNoticesExplainBlockedPrompts() {
+        assertEquals("提示词被 hook 拦截：危险命令", formatClaudeHookOutcomeNotice("任意文本", "blocked_by_hook", "危险命令"))
+        assertEquals("提示词被 hook 停止", formatClaudeHookOutcomeNotice("x", "stopped_by_hook", null))
+        assertEquals("提示词被 hook 拦截：检查未通过", formatClaudeHookOutcomeNotice("Bash operation blocked by hook: 检查未通过"))
+        assertEquals("提示词被 hook 停止", formatClaudeHookOutcomeNotice("Operation stopped by hook:"))
+        assertEquals("提示词被 hook 拦截：原因", formatClaudeHookOutcomeNotice("Edit operation blocked by hook: 原因\n\nOriginal prompt:\n原始提示"))
+        assertNull(formatClaudeHookOutcomeNotice("普通 warning 文本"))
+        assertNull(formatClaudeHookOutcomeNotice(""))
+    }
+
+    @Test
+    fun claudeSyntheticGoalRepliesBecomeStatusRows() {
+        fun synthetic(text: String) = org.json.JSONObject().put("type", "assistant").put("message", org.json.JSONObject()
+            .put("model", "<synthetic>").put("content", org.json.JSONArray().put(org.json.JSONObject().put("type", "text").put("text", text))))
+        assertEquals("已设置目标：修复登录问题", claudeSyntheticGoalNotice(synthetic("Goal set: 修复登录问题")))
+        assertEquals("目标已清除", claudeSyntheticGoalNotice(synthetic("Goal cleared after an unrecoverable error (boom)")))
+        assertEquals("当前没有目标", claudeSyntheticGoalNotice(synthetic("No goal set")))
+        assertEquals("目标进行中：修复登录问题 (3 turns)", claudeSyntheticGoalNotice(synthetic("Goal active: 修复登录问题 (3 turns)")))
+        assertNull(claudeSyntheticGoalNotice(synthetic("普通助手回答")))
+        // 非合成模型即使文本相同也按正常回答处理。
+        assertNull(claudeSyntheticGoalNotice(org.json.JSONObject().put("message", org.json.JSONObject()
+            .put("model", "claude-sonnet-5-5").put("content", org.json.JSONArray().put(org.json.JSONObject().put("type", "text").put("text", "Goal set: x"))))))
+    }
+
+    @Test
+    fun claudeAuthRetryStopsBlindAuthLoops() {
+        fun retry(status: Int, attempt: Int, parent: String? = null) = org.json.JSONObject()
+            .put("type", "system").put("subtype", "api_retry")
+            .put("error_status", status).put("attempt", attempt)
+            .apply { parent?.let { put("parent_tool_use_id", it) } }
+        // 403 凭据被拒：重试无用，立即停止。
+        assertEquals(403, claudeAuthRetryStatus(retry(403, 1), externalAuth = false))
+        assertEquals(403, claudeAuthRetryStatus(retry(403, 1), externalAuth = true))
+        // 401：给 CLI 自己刷新一次的机会，第三次仍在重试即判定盲循环。
+        assertNull(claudeAuthRetryStatus(retry(401, 2), externalAuth = false))
+        assertEquals(401, claudeAuthRetryStatus(retry(401, 3), externalAuth = false))
+        // 外部认证（自定义服务商）的 401 可能是瞬态网关错误，不中断。
+        assertNull(claudeAuthRetryStatus(retry(401, 3), externalAuth = true))
+        // 子代理帧不影响主轮次判定。
+        assertNull(claudeAuthRetryStatus(retry(401, 5, parent = "toolu_1"), externalAuth = false))
+        assertNull(claudeAuthRetryStatus(org.json.JSONObject().put("type", "system").put("subtype", "status"), externalAuth = false))
     }
 
     @Test

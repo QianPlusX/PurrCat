@@ -332,9 +332,14 @@ export function extractHttpStatusFromSoftError(text) {
   return m ? Number(m[1]) : 0;
 }
 
+// 代理/网关用网页（登录页、错误页）代替 API 响应：属于链路问题，不能当成模型输出或登录失效。
+const AGENT_HTML_REPLY_RE = /<!doctype\s+html|^\s*<html\b|a web page, not an API reply|unexpected token\s*'?</i;
+const AGENT_AUTH_FAILURE_RE = /token_revoked|api_key_auth_disabled|not\s+logged\s+in|invalid[_\s-]?api[_\s-]?key|unauthorized|authentication\s*(error|failed)|\b401\b|\b403\b/i;
+
 export function isSoftNetworkReply(text) {
   const clean = String(text || "").trim();
   if (!clean || clean.length > 420) return false;
+  if (AGENT_HTML_REPLY_RE.test(clean)) return !AGENT_AUTH_FAILURE_RE.test(clean);
   if (isAgyRetryNotice(clean)) return true;
   if (isAgyMediaBudgetError(clean)) return false;
   if (isAgyQuotaNotice(clean)) return false;
@@ -364,6 +369,8 @@ export function isSoftAgentErrorReply(text) {
   const clean = String(text || "").trim();
   if (!clean || clean.length > 4000) return false;
   if (isSoftNetworkReply(clean)) return true;
+  // 网页代替 API 响应（含登录失效页）都不能当助手正文展示。
+  if (AGENT_HTML_REPLY_RE.test(clean)) return true;
   if (isAgyQuotaNotice(clean)) return true;
   if (isAgyMediaBudgetError(clean)) return true;
   if (isAgySessionLostNotice(clean)) return true;
@@ -437,6 +444,8 @@ export function isRetryableAcpError(errorOrMessage) {
   if (isAgyRetryNotice(msg)) return true;
   if (isAgySessionLostNotice(msg) || isAgyMediaBudgetError(msg) || isAgyQuotaNotice(msg) || isAgyQuotaWords(msg)) return false;
   if (isAgyVerificationError(msg) || isAgyPredictionPermissionDenied(msg)) return false;
+  // 网页代替 API 响应：链路/代理问题可重试；登录失效页按认证失败处理。
+  if (AGENT_HTML_REPLY_RE.test(msg)) return !AGENT_AUTH_FAILURE_RE.test(msg);
   if (NON_RETRYABLE_ACP_ERROR_RE.test(msg)) {
     return false;
   }
@@ -446,6 +455,9 @@ export function isRetryableAcpError(errorOrMessage) {
 export function formatAcpNetworkReason(raw) {
   const s = String(raw || "").trim();
   if (!s) return "网络波动";
+  if (AGENT_HTML_REPLY_RE.test(s)) {
+    return AGENT_AUTH_FAILURE_RE.test(s) ? "登录凭据已失效，请重新登录" : "代理或网关返回了网页而不是 API 响应";
+  }
   if (isAgyModelCatalogError(s)) return "后台断网导致模型配置未加载";
   if (/operation\s+not\s+permitted/i.test(s)) return "后台网络受限";
   if (/software\s+caused\s+connection\s+abort|ECONNABORTED/i.test(s)) return "网络连接被系统中断";

@@ -74,6 +74,8 @@ class ClaudeEngine(
     /** 重试预算耗尽后挂起的会话（key.id -> 最后一次错误），前台/网络恢复时重新调度，避免永久“看起来已结束”。 */
     private val parkedNetworkRetries = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val userInterruptedSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** 因 401/403 盲目重试被主动停止的会话：result/关闭事件不再重复报错。 */
+    private val authStoppedSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** 记录当前运行轮次是否收到 Claude 发出的用户中断合成标记（如 `[Request interrupted by user]`），防止随后到达的 `[ede_diagnostic]` 被误判为失败报错。 */
     private val turnSawUserInterruptMarker = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** 按会话记录每个 task_id 最新处理过的字典序 run_id，忽略恢复期迟到旧帧。 */
@@ -331,20 +333,11 @@ class ClaudeEngine(
                             }
                         }
                         "compact_boundary" -> {
-                            val meta = message.optJSONObject("compact_metadata")
-                            val triggerLabel = if (meta?.optString("trigger") == "auto") "上下文已自动压缩" else "上下文已压缩"
-                            val pre = meta?.optLong("pre_tokens", 0L) ?: 0L
-                            val post = meta?.optLong("post_tokens", 0L) ?: 0L
-                            fun fmtK(n: Long) = if (n >= 1000L) "%.1fk".format(n / 1000.0) else n.toString()
-                            val label = when {
-                                pre > 0L && post > 0L -> "$triggerLabel · ${fmtK(pre)} → ${fmtK(post)} tokens"
-                                pre > 0L -> "$triggerLabel · 压缩前 ${fmtK(pre)} tokens"
-                                else -> triggerLabel
-                            }
-                            upsertLocal(TimelineItem.Notice(message.optString("uuid", newId()), label))
+                            val boundary = parseClaudeCompactionBoundary(message)
+                            upsertLocal(TimelineItem.Notice(message.optString("uuid", newId()), boundary.label))
                             curTokenUsage = TokenUsage(
-                                totalTokens = post,
-                                inputTokens = post,
+                                totalTokens = boundary.postTokens,
+                                inputTokens = boundary.postTokens,
                                 cachedInputTokens = 0L,
                                 outputTokens = 0L,
                                 contextWindow = curTokenUsage?.contextWindow ?: inferModelContextWindow(curModel),
@@ -383,8 +376,11 @@ class ClaudeEngine(
                             when (blockType) {
                                 "text" -> {
                                     val txt = block.optString("text")
+                                    val goalNotice = claudeSyntheticGoalNotice(message, txt)
                                     if (isSyntheticInterruptMarkerText(txt)) {
                                         // 跳过纯合成中断/空响应占位文本（如 No response requested. / Request was aborted.）
+                                    } else if (goalNotice != null) {
+                                        upsertLocal(TimelineItem.Notice(id, goalNotice))
                                     } else if (isApiErr) {
                                         if (txt.isNotBlank()) upsertLocal(TimelineItem.Notice(id, stripSoftErrorPrefix(txt).ifBlank { txt.trim() }, error = true))
                                     } else {
@@ -1125,6 +1121,7 @@ class ClaudeEngine(
         userInterruptedSessions += key.id
         val hadPendingRetry = networkRetryJobs.remove(key.id)?.let { it.cancel(); true } == true
         parkedNetworkRetries.remove(key.id)
+        authStoppedSessions.remove(key.id)
         networkRetryCounts.remove(key.id)
         failureRetryCounts.remove(key.id)
         try {
@@ -2355,6 +2352,19 @@ class ClaudeEngine(
                         }
                     }
                 }
+                "informational" -> if (live) {
+                    // hook 拦截提示词等警示帧：转成状态行，否则用户只看到轮次莫名结束。
+                    if (message.optString("level") == "warning") {
+                        val text = message.str("content")?.trim().orEmpty()
+                        if (text.isNotEmpty()) {
+                            val outcome = message.optJSONObject("prompt_submit_outcome")
+                            val notice = formatClaudeHookOutcomeNotice(text, outcome?.str("kind"), outcome?.str("reason")) ?: text
+                            repo.upsertItem(key, TimelineItem.Notice(
+                                "informational-${message.str("uuid") ?: newId()}", notice, error = outcome != null,
+                            ))
+                        }
+                    }
+                }
                 "permission_denied" -> if (live) {
                     val tool = message.optString("tool_name", "工具")
                     val reasonType = when (message.str("decision_reason_type")) {
@@ -2413,22 +2423,13 @@ class ClaudeEngine(
                     }
                 }
                 "compact_boundary" -> {
-                    val meta = message.optJSONObject("compact_metadata")
-                    val triggerLabel = if (meta?.optString("trigger") == "auto") "上下文已自动压缩" else "上下文已压缩"
-                    val pre = meta?.optLong("pre_tokens", 0L) ?: 0L
-                    val post = meta?.optLong("post_tokens", 0L) ?: 0L
-                    fun fmtK(n: Long) = if (n >= 1000L) "%.1fk".format(n / 1000.0) else n.toString()
-                    val label = when {
-                        pre > 0L && post > 0L -> "$triggerLabel · ${fmtK(pre)} → ${fmtK(post)} tokens"
-                        pre > 0L -> "$triggerLabel · 压缩前 ${fmtK(pre)} tokens"
-                        else -> triggerLabel
-                    }
-                    repo.upsertItem(key, TimelineItem.Notice(message.optString("uuid", newId()), label))
+                    val boundary = parseClaudeCompactionBoundary(message)
+                    repo.upsertItem(key, TimelineItem.Notice(message.optString("uuid", newId()), boundary.label))
                     repo.update(key) { st ->
                         val prev = st.tokenUsage
                         st.copy(tokenUsage = TokenUsage(
-                            totalTokens = post,
-                            inputTokens = post,
+                            totalTokens = boundary.postTokens,
+                            inputTokens = boundary.postTokens,
                             cachedInputTokens = 0L,
                             outputTokens = 0L,
                             contextWindow = prev?.contextWindow ?: inferModelContextWindow(st.model),
@@ -2471,7 +2472,18 @@ class ClaudeEngine(
                     }
                 }
                 "api_retry" -> if (live) {
-                    evictUncommittedStreamItems(key, focusText = formatClaudeApiRetryFocus(message))
+                    // 401/403 的盲目重试永远清不掉：立即停止并提示重新登录，避免界面无限“重试中”。
+                    val authStatus = claudeAuthRetryStatus(message, externalAuth = repo.state(key)?.providerId != null)
+                    if (authStatus != null) {
+                        authStoppedSessions += key.id
+                        repo.scope.launch { runCatching { call("turn/interrupt", jsonOf("sessionId" to key.id)) } }
+                        repo.upsertItem(key, TimelineItem.Notice("auth-retry-stop-${newId()}",
+                            "登录凭据已失效（HTTP $authStatus），已停止自动重试，请重新登录后再试", error = true))
+                        repo.update(key) { it.copy(running = false, turnStartedAt = null, focusText = null) }
+                        turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException("登录凭据已失效（HTTP $authStatus）"))
+                    } else {
+                        evictUncommittedStreamItems(key, focusText = formatClaudeApiRetryFocus(message))
+                    }
                 }
                 "model_refusal_fallback" -> {
                     val retracted = message.optJSONArray("retracted_message_uuids")?.strings().orEmpty()
@@ -2820,6 +2832,10 @@ class ClaudeEngine(
                     }
                     return
                 }
+                claudeSyntheticGoalNotice(message)?.let { notice ->
+                    repo.upsertItem(key, TimelineItem.Notice("goal-" + (msgUuid ?: messageId), notice))
+                    return
+                }
                 val tracker = blockIdTrackers.getOrPut(key.id) { ClaudeBlockIdTracker() }
                 body.arr("content").objects().forEachIndexed { index, block ->
                     val blockType = block.optString("type")
@@ -2991,6 +3007,7 @@ class ClaudeEngine(
                 val isInterrupted = message.optBoolean("solbraidInterrupted") ||
                     message.optString("subtype").contains("interrupt", ignoreCase = true) ||
                     message.optString("subtype").contains("cancel", ignoreCase = true) ||
+                    isClaudeAbortedTerminalReason(message.str("terminal_reason")) ||
                     (live && (userInterruptedSessions.contains(key.id) || sawInterruptMarker))
                 if (live && awaitingFirstResult.remove(key.id)) refreshTitle(key)
                 val resUsage = message.optJSONObject("usage")
@@ -3135,6 +3152,8 @@ class ClaudeEngine(
                     if (!hasCurrentTurnNotice(repo.state(key)?.items.orEmpty(), "已中断", error = false)) {
                         repo.upsertItem(key, TimelineItem.Notice("interrupted-" + message.optString("uuid", newId()), "已中断"))
                     }
+                } else if (failed && live && authStoppedSessions.remove(key.id)) {
+                    // 已由 api_retry 写入认证失败提示，不再重复报错。
                 } else if (failed && live) {
                     val detail = message.optJSONArray("errors")?.strings()?.joinToString("\n")?.ifBlank { null } ?: message.str("result") ?: message.optString("subtype")
                     val startupFailure = message.str("startup_failure_reason")?.takeIf { it.isNotBlank() }
@@ -3184,6 +3203,7 @@ class ClaudeEngine(
                 if (live) {
                     networkRetryCounts.remove(key.id)
                     failureRetryCounts.remove(key.id)
+                    authStoppedSessions.remove(key.id)
                     if (!failed) parkedNetworkRetries.remove(key.id)
                     userInterruptedSessions.remove(key.id)
                     turnSawUserInterruptMarker.remove(key.id)
@@ -3784,6 +3804,7 @@ class ClaudeEngine(
                 }
                 networkRetryCounts.remove(key.id)
                 failureRetryCounts.remove(key.id)
+                val authStopped = authStoppedSessions.remove(key.id)
                 userInterruptedSessions.remove(key.id)
                 turnSawUserInterruptMarker.remove(key.id)
                 val noticeMsg = when {
@@ -3796,7 +3817,7 @@ class ClaudeEngine(
                     val cleaned = if (isErrorNotice) stripDuplicateErrorAgentMessages(st.items, rawReason) else stripCurrentTurnInterruptAgentMessages(st.items)
                     if (cleaned === st.items) st else st.copy(items = cleaned)
                 }
-                if (!hasCurrentTurnNotice(repo.state(key)?.items.orEmpty(), noticeMsg, error = isErrorNotice)) {
+                if (!authStopped && !hasCurrentTurnNotice(repo.state(key)?.items.orEmpty(), noticeMsg, error = isErrorNotice)) {
                     repo.upsertItem(key, TimelineItem.Notice("closed-" + newId(), noticeMsg, error = isErrorNotice))
                 }
                 taskBackgroundedById.remove(key.id)
@@ -3913,6 +3934,7 @@ class ClaudeEngine(
         failureRetryCounts.clear()
         userInterruptedSessions.clear()
         turnSawUserInterruptMarker.clear()
+        authStoppedSessions.clear()
         awaitingFirstResult.clear()
         newSessions.clear()
         brandNewLocalSessions.clear()

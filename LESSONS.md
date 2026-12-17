@@ -13,6 +13,15 @@
 - Python `RepositoryTest.test_staged_only` `RepositoryTest.test_staged_rename_and_unicode` `RepositoryTest.test_shared_theme` `RepositoryTest.test_registry_does_not_accept_a_helper_or_comment` `RepositoryTest.test_incomplete_suite_cannot_pass` `RepositoryTest.test_skipped_counter_cannot_pass` `RepositoryTest.test_node_needs_completion_and_each_registered_call` `DeviceReportTest.test_stale_packages_mode_and_wrong_target` `DeviceReportTest.test_ignored_failed_truncated_and_duplicate_events`
 - Node `tools/test-cli-watch.mjs` `tools/test-catalog-frames.mjs`
 
+## Claude 协议帧丢失导致的状态错乱
+
+2026-12-17 对照 Orca journal 层复查。用户停止产生的 error result 带 `terminal_reason=aborted_streaming/aborted_tools`，旧实现只认 subtype 与本地中断标记，重开后的轮次会被显示成「本轮失败」。代理/网关返回登录页或错误页时，网页正文被当成助手回答展示，或被当普通网络错误重试。Claude 对 401/403 的 `api_retry` 是盲目重试循环，旧实现只更新焦点文案，界面无限「重试中」。`/goal` 的合成回复（`model="<synthetic>"`）显示为助手气泡。hook 拦截提示词的信息帧完全没有处理，用户只看到轮次莫名结束。压缩边界只读 live 流的 snake_case 字段，保存的 transcript（camelCase）历史回放缺 token 变化。
+
+`terminal_reason` 提前结束按用户停止处理；网页代替 API 响应统一分类（链路问题可重试、登录页按认证失败、不当正文）；403 立即停止盲重试、401 第三次尝试停止，外部认证除外；`/goal` 与 hook 结果显示为状态行；压缩边界两种字段命名都读。
+
+- JVM `NetworkResilienceTest.htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures` `AgentProtocolAdaptationTest.claudeAuthRetryStopsBlindAuthLoops` `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows` `AgentProtocolAdaptationTest.claudeHookOutcomeNoticesExplainBlockedPrompts` `AgentProtocolAdaptationTest.claudeAbortedTerminalReasonsAreUserStopsNotFailures` `AgentProtocolAdaptationTest.compactionBoundaryReadsLiveAndSavedShapes`
+- Node `tools/self-test.mjs`
+
 ## 网络重试耗尽后永久停摆与原生会话丢失
 
 2026-12-17 对照 Orca #5049 复查。重试预算耗尽后引擎只写错误提示并清空运行状态，前台恢复、网络回调或代理变化都不会唤醒已退出的重试协程；后台 Doze 或隧道闪断烧完预算后，会话看起来已结束，只能手动重发。Claude CLI 报告 `No conversation found with session ID` / `resume_target_not_found` 时 resume 永远失败，会话无法再打开。SDK 的启动失败原因（后台占用、Root 跳过权限、工作树校验、代理无效、托管设置等）缺少可操作中文说明。此前只测了正常恢复与网络反弹。

@@ -271,7 +271,18 @@ private fun deduplicateTurnSlice(slice: List<TimelineItem>): List<TimelineItem> 
 }
 
 private val NON_RETRYABLE_ERROR_RE = Regex(
-    """\b(400|401|402|403|404|422)\b|invalid[_\s-]?api[_\s-]?key|unauthorized|forbidden|authentication\s*(error|failed)|permission[_\s-]?denied|insufficient[_\s-]?quota|credit\s*balance|billing|payment\s*required|context[_\s-]?length|maximum\s*context|prompt\s*is\s*too\s*long|invalid[_\s-]?request|model[_\s-]?not[_\s-]?found|not[_\s-]?found[_\s-]?error|user[_\s-]?(cancel|interrupt|abort)|aborted\s*by\s*user|turn\s*interrupted|session\s*interrupted|interrupted\s*by\s*user|cancelled\s*by\s*user|canceled\s*by\s*user""",
+    """\b(400|401|402|403|404|422)\b|invalid[_\s-]?api[_\s-]?key|unauthorized|forbidden|authentication\s*(error|failed)|token_revoked|api_key_auth_disabled|not\s+logged\s+in|permission[_\s-]?denied|insufficient[_\s-]?quota|credit\s*balance|billing|payment\s*required|context[_\s-]?length|maximum\s*context|prompt\s*is\s*too\s*long|invalid[_\s-]?request|model[_\s-]?not[_\s-]?found|not[_\s-]?found[_\s-]?error|user[_\s-]?(cancel|interrupt|abort)|aborted\s*by\s*user|turn\s*interrupted|session\s*interrupted|interrupted\s*by\s*user|cancelled\s*by\s*user|canceled\s*by\s*user""",
+    RegexOption.IGNORE_CASE,
+)
+
+/** 代理/网关用网页（登录页、错误页）代替 API 响应：属于链路问题，不能当成模型输出或登录失效。 */
+private val AGENT_HTML_REPLY_RE = Regex(
+    """<!doctype\s+html|^\s*<html\b|a web page, not an API reply|unexpected token\s*'?<""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val AGENT_AUTH_FAILURE_RE = Regex(
+    """token_revoked|api_key_auth_disabled|not\s+logged\s+in|invalid[_\s-]?api[_\s-]?key|unauthorized|authentication\s*(error|failed)|\b401\b|\b403\b""",
     RegexOption.IGNORE_CASE,
 )
 
@@ -460,6 +471,8 @@ internal fun isSoftAgentErrorMessage(text: String?): Boolean {
     if (isAgyQuotaNotice(clean) || isAgyMediaBudgetError(clean) || isAgySessionLostNotice(clean) || isAgyRetryNotice(clean)) return true
     if (isAgyVerificationError(clean) || isAgyPredictionPermissionDenied(clean)) return true
     if (clean.length <= 16384 && AGY_TURN_FAILURE_LEAD_RE.containsMatchIn(clean)) return true
+    // 代理/网关返回网页代替 API 响应：不能当助手正文展示。
+    if (clean.length <= 16384 && AGENT_HTML_REPLY_RE.containsMatchIn(clean)) return true
     if (SOFT_WARNING_START_RE.containsMatchIn(clean)) {
         val isBareWarning = clean.startsWith("⚠") && !clean.startsWith("⚠\uFE0F")
         val body = stripSoftErrorPrefix(clean)
@@ -812,6 +825,8 @@ internal fun isRetryableAgentNetworkError(message: String?): Boolean {
     if (isAgyRetryNotice(text) || isAgyModelCatalogErrorText(text)) return true
     if (isAgyQuotaNotice(text) || AGY_QUOTA_WORDS_RE.containsMatchIn(text)) return false
     if (isAgySessionLostNotice(text) || isAgyMediaBudgetError(text) || isAgyVerificationError(text) || isAgyPredictionPermissionDenied(text)) return false
+    // 网页代替 API 响应：链路/代理问题可重试；但网页本身是登录失效页时按认证失败处理。
+    if (AGENT_HTML_REPLY_RE.containsMatchIn(text)) return !AGENT_AUTH_FAILURE_RE.containsMatchIn(text)
     // 明确属于鉴权/计费/上下文超限/参数错误/用户主动取消的错误绝不自动重试。
     if (NON_RETRYABLE_ERROR_RE.containsMatchIn(text)) return false
     return RETRYABLE_NETWORK_ERROR_RE.containsMatchIn(text)
@@ -836,6 +851,12 @@ internal fun formatAgentNetworkReason(raw: String?): String {
     val s = raw?.trim().orEmpty()
     val lower = s.lowercase()
     return when {
+        AGENT_HTML_REPLY_RE.containsMatchIn(s) && AGENT_AUTH_FAILURE_RE.containsMatchIn(s) ->
+            "登录凭据已失效，请重新登录"
+        AGENT_HTML_REPLY_RE.containsMatchIn(s) ->
+            "代理或网关返回了网页而不是 API 响应，请检查代理设置"
+        Regex("""token_revoked|api_key_auth_disabled|not\s+logged\s+in""", RegexOption.IGNORE_CASE).containsMatchIn(s) ->
+            "登录凭据已失效，请重新登录"
         lower.contains("eperm") || lower.contains("operation not permitted") ->
             "网络访问受限，请检查省电设置和网络连接"
         lower.contains("enetunreach") || lower.contains("ehostunreach") || lower.contains("network is unreachable") || lower.contains("no route to host") ->

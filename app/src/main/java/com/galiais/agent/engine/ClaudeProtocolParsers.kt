@@ -96,6 +96,93 @@ internal fun extractClaudeCacheWrite1h(usage: JSONObject?): Long {
     return usage.optLong("cacheCreationEphemeral1hInputTokens", 0L).coerceAtLeast(0L)
 }
 
+/** 压缩边界提示：live 流用 snake_case，保存的 transcript 用 camelCase，两种都读。 */
+internal data class ClaudeCompactionBoundary(val label: String, val postTokens: Long)
+
+internal fun parseClaudeCompactionBoundary(message: JSONObject): ClaudeCompactionBoundary {
+    val meta = message.optJSONObject("compact_metadata") ?: message.optJSONObject("compactMetadata")
+    val triggerLabel = if (meta?.optString("trigger") == "auto") "上下文已自动压缩" else "上下文已压缩"
+    val pre = meta?.optLong("pre_tokens", meta.optLong("preTokens", 0L)) ?: 0L
+    val post = meta?.optLong("post_tokens", meta.optLong("postTokens", 0L)) ?: 0L
+    fun fmtK(n: Long) = if (n >= 1000L) "%.1fk".format(n / 1000.0) else n.toString()
+    val label = when {
+        pre > 0L && post > 0L -> "$triggerLabel · ${fmtK(pre)} → ${fmtK(post)} tokens"
+        pre > 0L -> "$triggerLabel · 压缩前 ${fmtK(pre)} tokens"
+        else -> triggerLabel
+    }
+    return ClaudeCompactionBoundary(label, post)
+}
+
+/** Claude result 的提前结束原因：用户停止也表现为 error result，不能当失败报错（对齐 Orca）。 */
+internal fun isClaudeAbortedTerminalReason(reason: String?): Boolean =
+    reason?.trim()?.lowercase() in setOf("aborted_streaming", "aborted_tools")
+
+/**
+ * Claude `/goal` 的合成回复（`model="<synthetic>"`）转成状态行，避免显示成助手气泡。
+ * [text] 为空时从消息 content 拼接。
+ */
+internal fun claudeSyntheticGoalNotice(message: JSONObject, text: String? = null): String? {
+    val body = message.optJSONObject("message") ?: return null
+    if (body.str("model") != "<synthetic>") return null
+    val bodyText = text ?: body.arr("content").objects()
+        .filter { it.optString("type") == "text" }
+        .joinToString("") { it.optString("text") }
+    val clean = bodyText.trim()
+    if (clean.isEmpty()) return null
+    return when {
+        clean.startsWith("Goal set: ") -> "已设置目标：" + clean.removePrefix("Goal set: ").trim()
+        clean.startsWith("Goal cleared") -> "目标已清除"
+        clean.startsWith("No goal set") -> "当前没有目标"
+        clean.startsWith("Goal active: ") -> "目标进行中：" + clean.removePrefix("Goal active: ").trim()
+        else -> null
+    }
+}
+
+/**
+ * Claude hook 拦截/停止提示词的信息帧转成状态行（对齐 Orca）：结构化 `prompt_submit_outcome`
+ * 优先，旧版 CLI 则从句子前缀识别。返回 null 表示不是 hook 结果，按普通 warning 显示。
+ */
+internal fun formatClaudeHookOutcomeNotice(text: String, outcomeKind: String? = null, reason: String? = null): String? {
+    val clean = text.trim()
+    if (clean.isEmpty()) return null
+    val structured = when (outcomeKind) {
+        "blocked_by_hook", "dropped_by_hook", "not_passed_on" -> "提示词被 hook 拦截"
+        "stopped_by_hook" -> "提示词被 hook 停止"
+        else -> null
+    }
+    if (structured != null) {
+        val detail = reason?.trim().orEmpty()
+        return structured + if (detail.isEmpty()) "" else "：$detail"
+    }
+    val sentences = listOf(
+        Regex("""^\S+\s+operation\s+blocked\s+by\s+hook:?\s*""", RegexOption.IGNORE_CASE) to "提示词被 hook 拦截",
+        Regex("""^operation\s+stopped\s+by\s+hook:?\s*""", RegexOption.IGNORE_CASE) to "提示词被 hook 停止",
+    )
+    // 旧版会在句子后附原始提示词副本，判断原因时截掉。
+    val sentencePart = clean.split(Regex("""\n+Original prompt:"""), limit = 2).first()
+    for ((pattern, label) in sentences) {
+        val match = pattern.find(sentencePart) ?: continue
+        val detail = sentencePart.replaceRange(match.range, "").trim()
+        return label + if (detail.isEmpty()) "" else "：$detail"
+    }
+    return null
+}
+
+/**
+ * Claude CLI 对 401/403 会盲目重试（`system/api_retry`），永远清不掉；对齐 Orca：
+ * 403 立即停止；401 在第三次尝试后停止。自定义服务商/外部认证的 401 不中断，
+ * 让瞬态网关错误自行恢复。
+ */
+internal fun claudeAuthRetryStatus(message: JSONObject, externalAuth: Boolean): Int? {
+    if (message.optString("type") != "system" || message.optString("subtype") != "api_retry") return null
+    if (!message.str("parent_tool_use_id").isNullOrBlank()) return null
+    val status = if (message.has("error_status") && !message.isNull("error_status")) message.optInt("error_status", 0) else 0
+    if (status == 403) return 403
+    if (externalAuth) return null
+    val attempt = message.optInt("attempt", 0)
+    return if (status == 401 && attempt >= 3) 401 else null
+}
+
 /** Claude CLI 报告“要恢复的原生会话记录已不存在”：只能改用新会话继续，而不是让会话永久打不开。 */
 internal fun isClaudeMissingConversation(message: String?): Boolean {
     val text = message.orEmpty()

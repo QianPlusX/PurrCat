@@ -3071,6 +3071,13 @@ async function testAntigravityResilienceAndWatchdog() {
   assert.equal(isSoftAgentErrorReply("⚠️ 注意：修改前请先备份数据库。"), false);
   assert.equal(isSoftAgentErrorReply("### 排查结论\n\n⚠ 这是正常 Markdown 说明文档"), false);
   assert.equal(isSoftAgentErrorReply("从截图看，状态栏显示：\n```text\n⚠ 完全访问 ▾\n```"), false);
+  // 2b-html. 代理/网关网页代替 API 响应：可重试且不展示为正文；登录失效页按认证失败处理。
+  assert.equal(isSoftAgentErrorReply("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"), true);
+  assert.equal(isSoftAgentErrorReply("这是正常回答，提到 <html> 标签。"), false);
+  assert.equal(isRetryableAcpError("Unexpected token '<', \"<!DOCTYPE html>\" is not valid JSON"), true);
+  assert.equal(isRetryableAcpError("<html><body>401 Unauthorized: token_revoked</body></html>"), false);
+  assert.equal(formatAcpNetworkReason("<!DOCTYPE html><html>502</html>"), "代理或网关返回了网页而不是 API 响应");
+  assert.equal(formatAcpNetworkReason("<html>401 token_revoked</html>"), "登录凭据已失效，请重新登录");
   assert.equal(
     stripSoftErrorPrefix("\n⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n"),
     "FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
