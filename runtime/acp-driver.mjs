@@ -1365,6 +1365,7 @@ export class AcpDriver {
         lastProgressAt: Date.now(),
         activeTools: new Set(),
         stallTimer: null,
+        terminalHeld: false,
       };
       this.promptWatchers.set(id, watcher);
       if (stallTimeoutMs > 0) {
@@ -1377,8 +1378,16 @@ export class AcpDriver {
             }
             // 等待用户审批/提问或正在执行工具（如编译/命令）时不判定为模型流卡死
             if (this.activeClientRequests > 0 || watcher.activeTools.size > 0 || this.hasRunningTerminal()) {
+              watcher.terminalHeld = true;
               watcher.lastProgressAt = Date.now();
               scheduleStallCheck(Math.min(stallTimeoutMs, 30_000));
+              return;
+            }
+            // 工具刚退出视为一次进展：给足完整的一轮安静窗口，避免在退出边界立刻判卡死。
+            if (watcher.terminalHeld) {
+              watcher.terminalHeld = false;
+              watcher.lastProgressAt = Date.now();
+              scheduleStallCheck(stallTimeoutMs);
               return;
             }
             const elapsed = Date.now() - watcher.lastProgressAt;

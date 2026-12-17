@@ -462,6 +462,10 @@ class RuntimeClient(val app: Application) {
 
     fun applyKeepAlive(keep: Boolean) { service?.applyKeepAlive(keep) }
 
+    /** 前台恢复时的 hub 半开探活；失败时服务端断开并按保活策略重连。 */
+    fun probeAgentHub(): java.util.concurrent.CompletableFuture<Boolean> =
+        runCatching { service?.probeAgentHub() }.getOrNull() ?: java.util.concurrent.CompletableFuture.completedFuture(false)
+
     fun setActiveTurnRunning(active: Boolean) { service?.setActiveTurnRunning(active) }
 
     fun setAppForeground(foreground: Boolean) {

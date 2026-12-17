@@ -115,7 +115,7 @@
     "binary": "magpie/magpie-linux-arm64",
     "abi": "arm64-v8a",
     "size": 112525472,
-    "sha256": "1896c99821d20e790c48bc63a439051c6d2303eca4b708d0f6417849a0385012"
+    "sha256": "b785acd7b3a83d19909499f366a21cbeb9491924291ab19c7667b578be3120c2"
   },
   "terminal": [
     {

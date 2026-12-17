@@ -288,6 +288,34 @@ class VmRuntimeService : Service() {
         broadcastPowerStateToMux()
     }
 
+    /**
+     * 前台恢复时的 hub 半开探活（对齐 Orca #5049）：连接层可能因 Doze/隧道闪断留下半开管道，
+     * 不会收到 onclose；主动发 network/poke，超时即断开并复用 hubDisconnected 的保活重连路径。
+     */
+    fun probeAgentHub(timeoutMs: Long = 5_000): CompletableFuture<Boolean> {
+        val future = CompletableFuture<Boolean>()
+        val hub = agentHub
+        if (hub == null || state != "ready" || stopping.get() || maintaining) {
+            future.complete(false)
+            return future
+        }
+        worker.execute {
+            val ok = try {
+                hub.request("network/poke", JSONObject(), timeoutMs).get(timeoutMs + 1_000, TimeUnit.MILLISECONDS)
+                true
+            } catch (error: Exception) {
+                android.util.Log.w("VmRuntimeService", "Agent Hub 前台探活失败：${error.message}")
+                false
+            }
+            if (!ok && !stopping.get() && agentHub === hub) {
+                runCatching { hub.close() }
+                hubDisconnected("Agent 服务无响应")
+            }
+            future.complete(ok)
+        }
+        return future
+    }
+
     private fun broadcastPowerStateToMux() {
         if (state != "ready" || stopping.get()) return
         val payload = JSONObject()

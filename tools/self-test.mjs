@@ -4051,9 +4051,15 @@ async function testCacheStabilityAndTelemetryFixes() {
     assert.equal(rOai.headers.get("x-codex-turn-state"), "sticky-state-v1");
     assert.equal(rOai.headers.get("x-reasoning-included"), "true");
     assert.equal((await rOai.json()).output?.[0]?.content?.[0]?.text, "codex-sess-xyz|req-state-0|win-9");
-    await new Promise(r => setTimeout(r, 80));
-    const gwLedger = fs.readFileSync(path.join(tmpHome, ".galiais", "usage", "ledger.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
-    const oaiRec = gwLedger.find(x => x.providerId === "p_oai");
+    // 账本异步落盘：轮询到 p_oai 记录出现再断言，避免固定 80ms 在高负载下抢跑。
+    let oaiRec = null;
+    const ledgerDeadline = Date.now() + 5_000;
+    while (Date.now() < ledgerDeadline) {
+      const gwLedger = fs.readFileSync(path.join(tmpHome, ".galiais", "usage", "ledger.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l));
+      oaiRec = gwLedger.find(x => x.providerId === "p_oai") || null;
+      if (oaiRec) break;
+      await new Promise(r => setTimeout(r, 40));
+    }
     assert.equal(oaiRec?.cacheRead, 60);
     assert.equal(oaiRec?.cacheWrite, 25);
 
@@ -4414,19 +4420,33 @@ async function testCacheStabilityAndTelemetryFixes() {
 
     // 发起 prompt（此时 probePort 关闭，第 1 次 resume 返回空模型表 -> 应进入网络等待而非向 0 模型进程发 prompt）
     const promptPromise = lockRpc("sessions/prompt", {agentId: "antigravity", sessionId: lockSid, text: "continue work"});
-    await new Promise(r => setTimeout(r, 350));
-    const midLogs = fs.existsSync(lockRpcLog)
-      ? fs.readFileSync(lockRpcLog, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l))
-      : [];
+    // 固定 350ms 在高负载回归机上会早于 resume 落日志；轮询到首次 resume 出现即可，断言不变。
+    let midLogs = [];
+    const resumeDeadline = Date.now() + 10_000;
+    while (Date.now() < resumeDeadline) {
+      await new Promise(r => setTimeout(r, 50));
+      midLogs = fs.existsSync(lockRpcLog)
+        ? fs.readFileSync(lockRpcLog, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l))
+        : [];
+      if (midLogs.some(x => x.method === "session/resume")) break;
+    }
     assert.equal(midLogs.filter(x => x.method === "session/resume").length, 1, "First resume must have run");
     assert.equal(midLogs.filter(x => x.method === "session/prompt").length, 0, "Must NEVER send session/prompt to a 0-model cold-boot agy process");
 
-    // 模拟锁屏解锁/网络恢复：开启 probePort 并由宿主发送 network/poke 立即唤醒等待
-    unlockedSrv = net.createServer(sock => sock.end());
-    await new Promise(r => unlockedSrv.listen(probePort, "127.0.0.1", r));
-    const pokeRes = await lockRpc("network/poke");
+    // poke 必须在 probePort 仍关闭时命中：此时会话必然处于网络等待窗口。
+    // 先验证 network/poke 能唤醒等待者（重试直到等待者注册，断言仍是 woken>=1）。
+    let pokeRes = {ok: true, woken: 0};
+    const pokeDeadline = Date.now() + 10_000;
+    while (Date.now() < pokeDeadline && !(pokeRes.woken >= 1)) {
+      pokeRes = await lockRpc("network/poke");
+      if (!(pokeRes.woken >= 1)) await new Promise(r => setTimeout(r, 100));
+    }
     assert.equal(pokeRes.ok, true);
     assert.ok(pokeRes.woken >= 1, `Expected network/poke to wake waiting session, got ${JSON.stringify(pokeRes)}`);
+    // 模拟锁屏解锁：开启 probePort，后续探针/重连即可成功
+    unlockedSrv = net.createServer(sock => sock.end());
+    await new Promise(r => unlockedSrv.listen(probePort, "127.0.0.1", r));
+    await lockRpc("network/poke").catch(() => {});
 
     const finalRes = await promptPromise;
     assert.equal(finalRes.text, "RECOVERED_AFTER_UNLOCK_OK");

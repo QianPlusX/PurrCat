@@ -304,7 +304,8 @@ class AgentHubController(val repo: ConversationRepository) {
         repo.reviveParkedNetworkRetries()
         repo.scope.launch {
             if (runtime.hubAvailable) {
-                runCatching { runtime.hubRequest("network/poke", JSONObject(), 5_000) }
+                // 半开探活：连接层没有 onclose 时主动 ping，超时由服务端断开并按保活策略重连。
+                runtime.probeAgentHub()
             }
             if (runtime.gatewayEndpoint != null) {
                 runCatching { runtime.gatewayRequest("network/reset", JSONObject()) }

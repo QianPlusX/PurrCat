@@ -430,7 +430,8 @@ async function testCliTimeouts(fixtureHome) {
     });
     try {
       const start = Date.now();
-      const result = await driver.prompt("stream", mode, {cwd: fixtureHome, idleTimeoutMs: 220});
+      // 冷启动到首条输出属于启动开销：给 1200ms 启动宽限，静默断言仍按 220ms 计。
+      const result = await driver.prompt("stream", mode, {cwd: fixtureHome, idleTimeoutMs: 220, startupGraceMs: 1200});
       assert.equal(result.stopReason, "end_turn");
       assert.equal(result.text, mode === "stderr" ? "done" : mode === "partial" ? "partial output done" : "chunk;".repeat(7));
       assert.ok(Date.now() - start > 450, "Active output must outlive the idle timeout");

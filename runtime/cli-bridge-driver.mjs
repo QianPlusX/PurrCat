@@ -92,6 +92,10 @@ export class CliBridgeDriver {
     let protocolError = null;
     let timedOut = false;
     const idleTimeoutMs = opts.idleTimeoutMs === 0 ? 0 : (Number(opts.idleTimeoutMs) > 0 ? Number(opts.idleTimeoutMs) : 24 * 60 * 1000);
+    // 进程冷启动到首条输出是启动开销而非模型停滞；首个输出前给一段可配宽限，默认 0 保持既有语义。
+    const startupGraceMs = Number(opts.startupGraceMs) > 0 ? Number(opts.startupGraceMs) : 0;
+    let sawOutput = false;
+    const idleWindow = () => (sawOutput || startupGraceMs <= 0 ? idleTimeoutMs : Math.max(idleTimeoutMs, startupGraceMs));
     const hardTimeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 0;
     const onTimeout = () => { timedOut = true; void this.cancel(sessionId); };
     let idleTimer = null;
@@ -99,7 +103,7 @@ export class CliBridgeDriver {
     const touchIdleTimer = () => {
       this.lastActivity = Date.now();
       if (idleTimer) clearTimeout(idleTimer);
-      if (idleTimeoutMs > 0 && !timedOut) idleTimer = setTimeout(onTimeout, idleTimeoutMs);
+      if (idleTimeoutMs > 0 && !timedOut) idleTimer = setTimeout(onTimeout, idleWindow());
     };
     const clearTimers = () => {
       if (idleTimer) clearTimeout(idleTimer);
@@ -108,6 +112,7 @@ export class CliBridgeDriver {
     touchIdleTimer();
     let outputBytes = 0;
     child.stdout.on("data", chunk => {
+      sawOutput = true;
       touchIdleTimer();
       outputBytes += Buffer.byteLength(chunk);
       if (outputBytes > 16 * 1024 * 1024 && !protocolError) {
@@ -237,6 +242,7 @@ export class CliBridgeDriver {
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", chunk => {
+      sawOutput = true;
       touchIdleTimer();
       stderrBuf = (stderrBuf + stripAnsi(chunk)).slice(-8192);
     });
