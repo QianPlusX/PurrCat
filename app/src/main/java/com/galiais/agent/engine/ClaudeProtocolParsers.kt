@@ -96,6 +96,14 @@ internal fun extractClaudeCacheWrite1h(usage: JSONObject?): Long {
     return usage.optLong("cacheCreationEphemeral1hInputTokens", 0L).coerceAtLeast(0L)
 }
 
+/** Claude CLI 报告“要恢复的原生会话记录已不存在”：只能改用新会话继续，而不是让会话永久打不开。 */
+internal fun isClaudeMissingConversation(message: String?): Boolean {
+    val text = message.orEmpty()
+    if (text.isEmpty()) return false
+    return Regex("No conversation found with session ID", RegexOption.IGNORE_CASE).containsMatchIn(text) ||
+        Regex("resume_target_not_found", RegexOption.IGNORE_CASE).containsMatchIn(text)
+}
+
 internal fun formatClaudeStartupFailure(
     reason: String,
     detail: String,
@@ -113,6 +121,20 @@ internal fun formatClaudeStartupFailure(
                 if (cleanDetail.isNotBlank()) "\n$cleanDetail" else ""
         "resume_target_not_found" ->
             "找不到 Claude Code 会话，请检查目录权限或新建会话。"
+        "session_held_by_background" ->
+            "该会话正被后台任务占用，请等待后台任务结束或停止它后再继续。"
+        "worktree_resume_refused" ->
+            "Git 工作树校验未通过，无法恢复此会话；请确认工作树状态或改用新会话。"
+        "worktree_unverified" ->
+            "Git 工作树存在未验证改动，恢复被拒绝；请先检查并提交或回滚改动。"
+        "bypass_root" ->
+            "Root 环境下不允许完全跳过权限，请改用 default/acceptEdits 权限模式。"
+        "proxy_invalid" ->
+            "代理配置无效，请在设置 → 网络中修正代理地址与端口。"
+        "managed_settings_invalid", "managed_settings_not_delivered" ->
+            "托管策略设置无法应用，请联系管理员或检查 .claude/managed-settings.json。"
+        "remote_settings_required_unavailable" ->
+            "该组织要求托管远程设置，但当前无法访问；请检查网络后重试。"
         "sideload_flags_disabled" ->
             "组织策略限制外部插件和 MCP，请停用自定义插件或 MCP 后重试。"
         "config_file_invalid" -> {

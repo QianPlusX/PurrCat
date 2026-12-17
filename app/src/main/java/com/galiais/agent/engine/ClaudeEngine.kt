@@ -71,6 +71,8 @@ class ClaudeEngine(
     private val networkRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val failureRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val networkRetryJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    /** 重试预算耗尽后挂起的会话（key.id -> 最后一次错误），前台/网络恢复时重新调度，避免永久“看起来已结束”。 */
+    private val parkedNetworkRetries = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val userInterruptedSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** 记录当前运行轮次是否收到 Claude 发出的用户中断合成标记（如 `[Request interrupted by user]`），防止随后到达的 `[ede_diagnostic]` 被误判为失败报错。 */
     private val turnSawUserInterruptMarker = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -690,7 +692,17 @@ class ClaudeEngine(
         repo.envSsh.syncBeforeLaunch()
         val delegation = settings.state.value.delegationEnabled && repo.state(key)?.summary?.parent == null
         submission?.checkPreparing()
-        val opened = call("session/open", opts.put("allowDelegation", delegation))
+        var reopenedFresh = false
+        val opened = try {
+            call("session/open", opts.put("allowDelegation", delegation))
+        } catch (error: Exception) {
+            // 原生 transcript 已被清理：resume 永远失败；改用同 ID 新会话继续，保留本地时间线。
+            if (!isClaudeMissingConversation(error.message)) throw error
+            reopenedFresh = true
+            call("session/open", JSONObject(opts.toString()).apply { remove("resume") }
+                .put("sessionId", key.id).put("allowDelegation", delegation))
+        }
+        if (reopenedFresh) newSessions += key.id
         connected += key.id
         repo.update(key) { it.copy(providerId = providerId) }
         applyInitMetadata(key, opened.optJSONObject("initialization"))
@@ -827,6 +839,9 @@ class ClaudeEngine(
                 if (!recovered || userInterruptedSessions.contains(key.id)) {
                     if (!userInterruptedSessions.contains(key.id)) {
                         val failMsg = "${reason}，等待网络恢复超时，请检查网络后重试"
+                        if (shouldParkNetworkRetry(false, runtime.snapshot.value.ready, errorDetail)) {
+                            parkedNetworkRetries[key.id] = errorDetail
+                        }
                         repo.upsertItem(key, TimelineItem.Notice("net-retry-fail-${newId()}", failMsg, error = true))
                         repo.update(key) { it.copy(running = false, turnStartedAt = null, focusText = null) }
                         turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException(failMsg))
@@ -871,6 +886,10 @@ class ClaudeEngine(
                     counts.remove(key.id)
                     val finalMsg = if (failureRetry) "Claude Code 本轮失败，已自动重试 $sentAttempts 次仍失败：$msg"
                         else "${formatAgentNetworkReason(msg)}，已自动重试 $sentAttempts 次仍失败：$msg"
+                    // 网络类失败耗尽后挂起，前台/网络恢复时自动续跑，而不是要求用户手动重发。
+                    if (shouldParkNetworkRetry(userInterruptedSessions.contains(key.id), runtime.snapshot.value.ready, msg)) {
+                        parkedNetworkRetries[key.id] = msg
+                    }
                     repo.upsertItem(key, TimelineItem.Notice("net-retry-fail-${newId()}", finalMsg, error = true))
                     repo.update(key) { it.copy(running = false, turnStartedAt = null, focusText = null) }
                     turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException(finalMsg))
@@ -882,6 +901,26 @@ class ClaudeEngine(
     }
 
     internal fun isConnected(key: ConversationKey): Boolean = key.id in connected
+
+    /** 前台恢复或网络恢复时重新调度已耗尽预算的网络重试（对齐 Orca #5049 的 notifyForeground 复活）。 */
+    internal fun reviveParkedNetworkRetries(): Int {
+        if (parkedNetworkRetries.isEmpty() || !runtime.snapshot.value.ready) return 0
+        var revived = 0
+        for ((sessionId, detail) in parkedNetworkRetries.entries.toList()) {
+            val key = key(sessionId)
+            if (repo.state(key)?.running == true || userInterruptedSessions.contains(sessionId)) {
+                parkedNetworkRetries.remove(sessionId)
+                continue
+            }
+            if (!shouldParkNetworkRetry(false, runtime.snapshot.value.ready, detail)) continue
+            if (parkedNetworkRetries.remove(sessionId, detail)) {
+                networkRetryCounts[sessionId] = 0
+                scheduleNetworkRetry(key, detail, 0, reconnectSession = true)
+                revived++
+            }
+        }
+        return revived
+    }
 
     override suspend fun send(key: ConversationKey, text: String, attachments: List<ImageAttachment>) =
         sendInternal(key, preInsertedClientId = null, text = text, attachments = attachments)
@@ -1085,6 +1124,7 @@ class ClaudeEngine(
         if (pendingSubmits[key]?.cancelBeforeDispatch() == true) return
         userInterruptedSessions += key.id
         val hadPendingRetry = networkRetryJobs.remove(key.id)?.let { it.cancel(); true } == true
+        parkedNetworkRetries.remove(key.id)
         networkRetryCounts.remove(key.id)
         failureRetryCounts.remove(key.id)
         try {
@@ -3144,6 +3184,7 @@ class ClaudeEngine(
                 if (live) {
                     networkRetryCounts.remove(key.id)
                     failureRetryCounts.remove(key.id)
+                    if (!failed) parkedNetworkRetries.remove(key.id)
                     userInterruptedSessions.remove(key.id)
                     turnSawUserInterruptMarker.remove(key.id)
                     streaming.remove(key.id)

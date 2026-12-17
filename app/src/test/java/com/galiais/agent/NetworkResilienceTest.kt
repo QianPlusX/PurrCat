@@ -11,6 +11,7 @@ import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.MAX_AGENT_FAILURE_RETRIES
 import com.galiais.agent.engine.NETWORK_CONTINUATION_PROMPT
 import com.galiais.agent.engine.NetworkRecoveryGate
+import com.galiais.agent.engine.shouldParkNetworkRetry
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.collectClaudeRetractedMessageUuids
 import com.galiais.agent.engine.computeAgentRetryDelayMs
@@ -187,6 +188,15 @@ class NetworkResilienceTest {
         for (sample in normalSamples) {
             assertFalse("Expected normal focus preserved: $sample", isTransientNetworkStatusFocus(sample))
         }
+    }
+
+    @Test
+    fun exhaustedNetworkRetriesParkOnlyWhenRevivalCanHelp() {
+        // 用户主动中断、运行环境停止或错误本身不可重试时不能挂起，否则会无限复活。
+        assertFalse(shouldParkNetworkRetry(userInterrupted = true, runtimeReady = true, errorDetail = "ECONNRESET"))
+        assertFalse(shouldParkNetworkRetry(userInterrupted = false, runtimeReady = false, errorDetail = "ECONNRESET"))
+        assertFalse(shouldParkNetworkRetry(userInterrupted = false, runtimeReady = true, errorDetail = "invalid_api_key"))
+        assertTrue(shouldParkNetworkRetry(userInterrupted = false, runtimeReady = true, errorDetail = "socket hang up"))
     }
 
     @Test

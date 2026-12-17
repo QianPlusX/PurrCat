@@ -1065,6 +1065,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
     }
 
+    /** 前台恢复或网络恢复：复活已耗尽重试预算的 Claude / Codex 会话，避免“看起来已结束”只能手动重发。 */
+    internal fun reviveParkedNetworkRetries(): Int =
+        claude.reviveParkedNetworkRetries() + codex.reviveParkedNetworkRetries()
+
     fun remove(key: ConversationKey) {
         pendingDeltas.remove(key)
         lastFlushAtMs.remove(key)

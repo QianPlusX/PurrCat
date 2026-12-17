@@ -66,6 +66,8 @@ class CodexEngine(
     /** 按线程串行化网关路由与模型选项变更，避免 setProvider 与 setServiceTier/setEffort 并发覆盖。 */
     private val threadRouteLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val networkRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    /** 重试预算耗尽后挂起的线程（threadId -> 最后一次错误），前台/网络恢复时重新调度。 */
+    private val parkedNetworkRetries = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val networkRetryJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val userInterruptedThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val lastTurnIds = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -879,6 +881,7 @@ class CodexEngine(
 
     private fun cancelNetworkRetry(threadId: String, clearCount: Boolean = true) {
         networkRetryJobs.remove(threadId)?.cancel()
+        parkedNetworkRetries.remove(threadId)
         if (clearCount) networkRetryCounts.remove(threadId)
     }
 
@@ -950,6 +953,9 @@ class CodexEngine(
                 if (!recovered || userInterruptedThreads.contains(key.id)) {
                     if (!userInterruptedThreads.contains(key.id)) {
                         val failMsg = "${reason}，等待网络恢复超时，请检查网络后重试"
+                        if (shouldParkNetworkRetry(false, runtime.snapshot.value.ready, errorMsg)) {
+                            parkedNetworkRetries[key.id] = errorMsg
+                        }
                         repo.upsertItem(key, TimelineItem.Notice("net-retry-fail-${newId()}", failMsg, error = true))
                         repo.update(key) { it.copy(running = false, activeTurnId = null, turnStartedAt = null, focusText = null) }
                         turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException(failMsg))
@@ -978,6 +984,9 @@ class CodexEngine(
                 } else {
                     networkRetryCounts.remove(key.id)
                     val finalMsg = "${formatAgentNetworkReason(msg)}，已自动重试 $sentAttempts 次仍失败：$msg"
+                    if (shouldParkNetworkRetry(userInterruptedThreads.contains(key.id), runtime.snapshot.value.ready, msg)) {
+                        parkedNetworkRetries[key.id] = msg
+                    }
                     repo.upsertItem(key, TimelineItem.Notice("net-retry-fail-${newId()}", finalMsg, error = true))
                     repo.update(key) { it.copy(running = false, activeTurnId = null, turnStartedAt = null, focusText = null) }
                     turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException(finalMsg))
@@ -989,6 +998,26 @@ class CodexEngine(
     }
 
     internal fun isAttached(key: ConversationKey): Boolean = key.id in attached
+
+    /** 前台恢复或网络恢复时重新调度已耗尽预算的网络重试（对齐 Orca #5049 的 notifyForeground 复活）。 */
+    internal fun reviveParkedNetworkRetries(): Int {
+        if (parkedNetworkRetries.isEmpty() || !runtime.snapshot.value.ready) return 0
+        var revived = 0
+        for ((threadId, detail) in parkedNetworkRetries.entries.toList()) {
+            val key = key(threadId)
+            if (repo.state(key)?.running == true || userInterruptedThreads.contains(threadId)) {
+                parkedNetworkRetries.remove(threadId)
+                continue
+            }
+            if (!shouldParkNetworkRetry(false, runtime.snapshot.value.ready, detail)) continue
+            if (parkedNetworkRetries.remove(threadId, detail)) {
+                networkRetryCounts[threadId] = 0
+                scheduleNetworkRetry(key, detail, 0)
+                revived++
+            }
+        }
+        return revived
+    }
 
     override suspend fun send(key: ConversationKey, text: String, attachments: List<ImageAttachment>) =
         sendInternal(key, preInsertedClientId = null, text = text, attachments = attachments)
@@ -1207,6 +1236,7 @@ class CodexEngine(
         if (submission?.cancelBeforeDispatch() == true) return
         userInterruptedThreads += key.id
         val hadPendingRetry = networkRetryJobs.remove(key.id)?.let { it.cancel(); true } == true
+        parkedNetworkRetries.remove(key.id)
         networkRetryCounts.remove(key.id)
         var turnId = submission?.acceptedTurnId ?: repo.state(key)?.activeTurnId
         if (turnId == null) {
@@ -2687,6 +2717,7 @@ class CodexEngine(
                     return
                 }
                 networkRetryCounts.remove(key.id)
+                if (error == null) parkedNetworkRetries.remove(key.id)
                 userInterruptedThreads.remove(key.id)
                 inFlightStreamItemIds.remove(key.id)
                 if (error != null) {

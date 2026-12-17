@@ -256,7 +256,7 @@ async function testUsageLedger() {
     });
     void res;
   } finally {
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -480,7 +480,7 @@ async function testProviderGatewayE2E() {
   } finally {
     gw.kill("SIGTERM");
     upstream.close();
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -545,7 +545,7 @@ async function testExtensionSyncClaudeHooks() {
       child.on("close", code => code === 0 ? resolve() : reject(new Error(err || `exit ${code}`)));
     });
   } finally {
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -765,7 +765,7 @@ async function testGuestMux() {
   c3.send({jsonrpc: "2.0", id: "99", method: "shutdownTest"});
   c3.close();
   await new Promise(r => setTimeout(r, 200));
-  fs.rmSync(tmpDir, {recursive: true, force: true});
+  fs.rmSync(tmpDir, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
 }
 
 async function testDevToolsAndDelegateMcp() {
@@ -1124,7 +1124,7 @@ async function testPluginKernel() {
     await kernel.dispose();
     assert.deepEqual(disposalOrder, ["second", "first"]);
   } finally {
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -1277,7 +1277,7 @@ async function testStaticSecurityReviewerAndExtensionUpgrades() {
   } finally {
     process.env.HOME = prevHome;
     await kernel.dispose();
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -1619,7 +1619,7 @@ async function testSelfEvolvingPluginPipeline() {
     mcpProc.kill();
     await ctlSrv.close();
     await kernel.dispose();
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -1859,7 +1859,7 @@ async function testPhase4CeilingCapabilities() {
     mcpProc.kill();
     await ctlSrv.close();
     await kernel.dispose();
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -2108,7 +2108,7 @@ async function testAuditRegressionAndCrossProcessE2E() {
     mcpProc.kill();
     await ctlSrv.close();
     await kernel.dispose();
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -2327,7 +2327,7 @@ async function testOrphanedHotPluginResourcesE2E() {
     backupSrv.close();
     await gwCtl.close();
     await gwKernel.dispose();
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -2727,12 +2727,12 @@ async function test14AuditIssuesRegression() {
       assert.equal(oldCount, 0, "old_agent records should be cleared");
       assert.equal(keepCount, 35, `Cross-process clear must NOT lose concurrent records (expected 35, got ${keepCount})`);
     } finally {
-      fs.rmSync(ledgerHome, {recursive: true, force: true});
+      fs.rmSync(ledgerHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
     }
   } finally {
     await kernel.dispose();
-    fs.rmSync(tmpHome, {recursive: true, force: true});
-    fs.rmSync(outsideDir, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
+    fs.rmSync(outsideDir, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -2862,7 +2862,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
         gw.kill("SIGTERM");
       });
     }
-    fs.rmSync(gwTmpHome, {recursive: true, force: true});
+    fs.rmSync(gwTmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 
   // 4. guest-mux 实测：子进程启动即崩溃时，必须快速以非零退出并透出 stderr 诊断信息而非吞没
@@ -2893,7 +2893,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
       `guest-mux must surface daemon crash stderr, got: ${muxRes.stderr}`,
     );
   } finally {
-    fs.rmSync(muxTmp, {recursive: true, force: true});
+    fs.rmSync(muxTmp, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 
   // 5. 本机 ARM64 APK 自迭代闭环：默认关闭 + 全自由配置持久化 + Agent 权限护栏 + 防命令注入
@@ -3009,7 +3009,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
       "self-build-apk.sh must enable auto-expiring Gradle daemon",
     );
   } finally {
-    fs.rmSync(sbHome, {recursive: true, force: true});
+    fs.rmSync(sbHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -3655,7 +3655,7 @@ async function testPerfectReadEditCreateRuntime() {
       await testKernel.dispose();
     }
   } finally {
-    fs.rmSync(tmp, {recursive: true, force: true});
+    fs.rmSync(tmp, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -3766,7 +3766,7 @@ async function testMobileUseAndDualModeParity() {
   } finally {
     await srv.close();
     await kernel.dispose();
-    fs.rmSync(tmp, {recursive: true, force: true});
+    fs.rmSync(tmp, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -4069,7 +4069,7 @@ async function testCacheStabilityAndTelemetryFixes() {
   } finally {
     gw.kill("SIGTERM");
     upstream.close();
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 
   // 4. extension-sync 幂等写入：重复同步相同配置不改写 config.toml 且返回 codexConfigChanged=false
@@ -4101,7 +4101,7 @@ async function testCacheStabilityAndTelemetryFixes() {
       child.on("close", code => code === 0 ? resolve() : reject(new Error(err || `exit ${code}`)));
     });
   } finally {
-    fs.rmSync(extHome, {recursive: true, force: true});
+    fs.rmSync(extHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 
   // 5. AcpDriver.resumeSession 在不支持 loadSession 时必须抛出错误而非静默吞错返回 null
@@ -4297,7 +4297,7 @@ async function testCacheStabilityAndTelemetryFixes() {
   } finally {
     agyHub.kill("SIGTERM");
     await new Promise(r => setTimeout(r, 150));
-    fs.rmSync(agyHome, {recursive: true, force: true});
+    fs.rmSync(agyHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 
   // 7. 锁屏/后台断网冷启防护 E2E：
@@ -4436,7 +4436,7 @@ async function testCacheStabilityAndTelemetryFixes() {
     if (unlockedSrv) await new Promise(r => unlockedSrv.close(r));
     lockHub.kill("SIGTERM");
     await new Promise(r => setTimeout(r, 150));
-    fs.rmSync(lockHome, {recursive: true, force: true});
+    fs.rmSync(lockHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -4626,8 +4626,8 @@ async function testComputerUseEndToEnd() {
     if (relayApp) await relayApp.stop().catch(() => {});
     await pcApp.stop().catch(() => {});
     relaySrv.close();
-    fs.rmSync(tmpPhoneHome, {recursive: true, force: true});
-    fs.rmSync(tmpPcCfg, {recursive: true, force: true});
+    fs.rmSync(tmpPhoneHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
+    fs.rmSync(tmpPcCfg, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -4746,7 +4746,7 @@ async function testToolchainAndDepsHub() {
     assert.ok(scanned.compileTargets.some(t => t.ecosystem === "go" && t.crossCompile));
 
     // 4. 真实单文件 Go 交叉编译验证（若宿主机装有 Go，移除假 go/bin 避免遮蔽真实 go）
-    fs.rmSync(path.join(tmpHome, ".galiais", "toolchains", "go"), {recursive: true, force: true});
+    fs.rmSync(path.join(tmpHome, ".galiais", "toolchains", "go"), {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
     const hostTc = await tcMod.listToolchains(tmpHome);
     if (hostTc.toolchains.find(t => t.id === "go")?.installed) {
       const goProj = path.join(tmpHome, "workspace", "hello-go");
@@ -4774,7 +4774,7 @@ async function testToolchainAndDepsHub() {
       assert.ok(mcpSrc.includes(`name: "${toolName}"`), `Missing MCP tool ${toolName}`);
     }
   } finally {
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -4856,7 +4856,7 @@ async function testThreeAgentProtocolParity() {
     assert.ok(blocks[0].resource.uri.endsWith("/src/app.ts"));
     assert.ok(blocks[0].resource.text.includes("answer = 42"));
   } finally {
-    fs.rmSync(tmpRoot, {recursive: true, force: true});
+    fs.rmSync(tmpRoot, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -5024,7 +5024,7 @@ async function testAccountPoolHiddenRouterAndSessionTelemetry() {
     assert.equal(recorded.length, 1);
     assert.equal(recorded[0].dedupeKey, `claude:${claudeSid}:msg:msg_01ABC`);
   } finally {
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 
@@ -5315,7 +5315,7 @@ async function testLiveUsageAndTelemetryRealtime() {
     });
     assert.ok(ledgerCheck.includes("LEDGER_REALTIME_OK"));
   } finally {
-    fs.rmSync(tmpHome, {recursive: true, force: true});
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
 }
 

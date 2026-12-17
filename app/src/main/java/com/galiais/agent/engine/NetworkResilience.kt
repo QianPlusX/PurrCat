@@ -865,6 +865,16 @@ internal fun formatAgentNetworkReason(raw: String?): String {
 }
 
 /**
+ * 重试预算耗尽后是否应挂起等待前台/网络恢复（对齐 Orca #5049 的 parked reconnect）。
+ * 用户主动中断、运行环境不可用、或错误本身不可重试时不应复活，避免无限重试循环。
+ */
+internal fun shouldParkNetworkRetry(
+    userInterrupted: Boolean,
+    runtimeReady: Boolean,
+    errorDetail: String,
+): Boolean = !userInterrupted && runtimeReady && isRetryableAgentNetworkError(errorDetail)
+
+/**
  * 统一跨引擎网络恢复门控：系统网络回调、代理变化或前台恢复时调用 [notifyRecovered]，
  * 立即唤醒正在等待断网恢复的 Codex / Claude Code 等原生引擎重试协程。
  */

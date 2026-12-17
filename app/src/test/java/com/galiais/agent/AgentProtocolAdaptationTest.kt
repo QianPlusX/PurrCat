@@ -6,6 +6,7 @@ import com.galiais.agent.engine.claudeToolResultText
 import com.galiais.agent.engine.buildCodexGuardianAssessmentEvent
 import com.galiais.agent.engine.extractClaudeCacheWrite1h
 import com.galiais.agent.engine.formatClaudeStartupFailure
+import com.galiais.agent.engine.isClaudeMissingConversation
 import com.galiais.agent.engine.isToggleableCodexFeatureName
 import com.galiais.agent.engine.parseAntigravityUsageWindows
 import com.galiais.agent.engine.parseClaudeRateLimitWindows
@@ -254,6 +255,17 @@ class AgentProtocolAdaptationTest {
         )
         assertTrue(badCfg.contains("/home/agent/.claude.json"))
         assertTrue(badCfg.contains(".bak"))
+        assertTrue(formatClaudeStartupFailure("session_held_by_background", "").contains("后台任务占用"))
+        assertTrue(formatClaudeStartupFailure("bypass_root", "").contains("Root"))
+        assertTrue(formatClaudeStartupFailure("session_held_by_background", "x").isNotBlank())
+    }
+
+    @Test
+    fun claudeMissingConversationIsDetectedForFreshReopen() {
+        assertTrue(isClaudeMissingConversation("Error: No conversation found with session ID: 2b3c4d5e-0000-0000-0000-000000000000"))
+        assertTrue(isClaudeMissingConversation("startup_failure_reason=resume_target_not_found"))
+        assertFalse(isClaudeMissingConversation("authentication failed"))
+        assertFalse(isClaudeMissingConversation(null))
     }
 
     @Test

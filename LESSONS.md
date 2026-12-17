@@ -13,6 +13,14 @@
 - Python `RepositoryTest.test_staged_only` `RepositoryTest.test_staged_rename_and_unicode` `RepositoryTest.test_shared_theme` `RepositoryTest.test_registry_does_not_accept_a_helper_or_comment` `RepositoryTest.test_incomplete_suite_cannot_pass` `RepositoryTest.test_skipped_counter_cannot_pass` `RepositoryTest.test_node_needs_completion_and_each_registered_call` `DeviceReportTest.test_stale_packages_mode_and_wrong_target` `DeviceReportTest.test_ignored_failed_truncated_and_duplicate_events`
 - Node `tools/test-cli-watch.mjs` `tools/test-catalog-frames.mjs`
 
+## 网络重试耗尽后永久停摆与原生会话丢失
+
+2026-12-17 对照 Orca #5049 复查。重试预算耗尽后引擎只写错误提示并清空运行状态，前台恢复、网络回调或代理变化都不会唤醒已退出的重试协程；后台 Doze 或隧道闪断烧完预算后，会话看起来已结束，只能手动重发。Claude CLI 报告 `No conversation found with session ID` / `resume_target_not_found` 时 resume 永远失败，会话无法再打开。SDK 的启动失败原因（后台占用、Root 跳过权限、工作树校验、代理无效、托管设置等）缺少可操作中文说明。此前只测了正常恢复与网络反弹。
+
+网络类失败耗尽后把会话挂起，前台/网络恢复时重置预算并立刻重试；用户中断、运行环境停止或不可重试错误不得挂起。Claude 打开会话遇到原生记录丢失时，去掉 resume 用同一 ID 新建并保留本地时间线。启动失败原因全部给出可操作文案。
+
+- JVM `NetworkResilienceTest.exhaustedNetworkRetriesParkOnlyWhenRevivalCanHelp` `AgentProtocolAdaptationTest.claudeMissingConversationIsDetectedForFreshReopen`
+
 ## 刷新覆盖本地会话内容与历史游标失效
 
 2026-12-17 复查。发送异常或重试后 `reconcileSubmission` 触发 `open(reload=true)`，权威历史页只返回尾窗或临时为空时，`mergeHistoryItems` 直接用该页替换本地时间线，已加载的更早轮次被清空。列表刷新用引擎摘要覆盖本地刚写入的首条预览与重命名标题。分页游标 `"<index>:<messageId>"` 在原生会话重建或消息重排后直接抛「会话历史已变更」，旧历史永久打不开。Claude 历史读取只按本地 cwd 解析 transcript 目录，cwd 记录过期时读到空历史。此前只测了正常全量加载与稳定游标。

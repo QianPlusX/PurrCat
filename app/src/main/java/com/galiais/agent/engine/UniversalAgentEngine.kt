@@ -300,6 +300,8 @@ class AgentHubController(val repo: ConversationRepository) {
     /** 应用回到前台或系统网络恢复时立即通知 Agent Hub、协议网关与原生引擎唤醒重连任务并清理过期连接池。 */
     fun notifyNetworkRecovered() {
         NetworkRecoveryGate.notifyRecovered()
+        // 重试预算已耗尽的会话在前台/网络恢复时重新调度，否则会一直停在错误提示上（Orca #5049 同类问题）。
+        repo.reviveParkedNetworkRetries()
         repo.scope.launch {
             if (runtime.hubAvailable) {
                 runCatching { runtime.hubRequest("network/poke", JSONObject(), 5_000) }
