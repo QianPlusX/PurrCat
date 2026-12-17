@@ -332,6 +332,13 @@ class ClaudeEngine(
                                 upsertLocal(TimelineItem.Notice(cid, outText.take(3000)))
                             }
                         }
+                        "local_command" -> {
+                            val parsed = parseClaudeLocalCommandOutput(message)
+                            if (parsed != null && !Regex("""^(Goal set|Goal cleared|No goal set|Goal active|Goal paused)""", RegexOption.IGNORE_CASE)
+                                    .containsMatchIn(parsed.first)) {
+                                upsertLocal(TimelineItem.Notice(message.str("uuid") ?: "local-cmd-hist-$index", parsed.first, error = parsed.second))
+                            }
+                        }
                         "compact_boundary" -> {
                             val boundary = parseClaudeCompactionBoundary(message)
                             upsertLocal(TimelineItem.Notice(message.optString("uuid", newId()), boundary.label))
@@ -2518,6 +2525,16 @@ class ClaudeEngine(
                     if (outText.isNotBlank()) {
                         val cid = message.str("uuid") ?: "cmd-out-${newId()}"
                         repo.upsertItem(key, TimelineItem.Notice(cid, outText.take(3000)))
+                    }
+                }
+                "local_command" -> {
+                    // /goal、/cost 等本地斜杠命令的唯一可见反馈（<local-command-stdout>）。
+                    // goal 行已由合成助手回复显示，避免重复。
+                    val parsed = parseClaudeLocalCommandOutput(message)
+                    if (parsed != null && !Regex("""^(Goal set|Goal cleared|No goal set|Goal active|Goal paused)""", RegexOption.IGNORE_CASE)
+                            .containsMatchIn(parsed.first)) {
+                        val cid = message.str("uuid") ?: "local-cmd-${newId()}"
+                        repo.upsertItem(key, TimelineItem.Notice(cid, parsed.first, error = parsed.second))
                     }
                 }
                 "commands_changed" -> if (live) {

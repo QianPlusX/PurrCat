@@ -586,7 +586,8 @@ class CodexEngine(
         repo.update(key, restoringHistory = true) { state ->
             val turnChanged = state.activeTurnId != before?.activeTurnId || state.running != (before?.running == true)
             val loadedSummary = summary(thread, state.summary.parent, state.summary.parentKind)
-            state.copy(summary = if (before?.summary?.title == state.summary.title) loadedSummary else loadedSummary.copy(title = state.summary.title),
+            // 本地非占位标题（首条预览、用户重命名）不被线程标题覆盖。
+            state.copy(summary = loadedSummary.copy(title = mergeListedTitle(state.summary.title, loadedSummary.title)),
                 items = state.mergeHistoryItems(before, page.items), loaded = true,
                 historyCursor = mergeHistoryCursor(state.items, state.historyCursor, page.items, page.nextCursor),
                 running = if (turnChanged) state.running else page.activeTurnId != null,

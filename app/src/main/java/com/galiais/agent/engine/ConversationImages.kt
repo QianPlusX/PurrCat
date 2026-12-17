@@ -68,14 +68,15 @@ internal fun claudeUserMessage(message: JSONObject): TimelineItem.UserMessage? {
     val content = message.optJSONObject("message")?.opt("content") ?: return null
     val id = message.str("uuid") ?: newId()
     if (content is String) {
-        return content.takeIf { it.isNotBlank() && !isSyntheticNonUserTimelineMessage(it) }
+        val commandText = parseClaudeCommandMessageText(content)
+        return (commandText ?: content).takeIf { it.isNotBlank() && !isSyntheticNonUserTimelineMessage(it) }
             ?.let { TimelineItem.UserMessage(id, it) }
     }
     val blocks = (content as? JSONArray)?.objects() ?: return null
     val images = blocks.filter { it.optString("type") == "image" }
     val visibleTexts = blocks
         .filter { it.optString("type") == "text" }
-        .map { it.optString("text") }
+        .map { block -> parseClaudeCommandMessageText(block.optString("text")) ?: block.optString("text") }
         .filter { it.isNotBlank() && !isSyntheticNonUserTimelineMessage(it) }
     val joinedText = visibleTexts.joinToString("\n")
     val cleanedText = joinedText.takeUnless { isSyntheticNonUserTimelineMessage(it) }.orEmpty()

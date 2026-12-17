@@ -96,6 +96,38 @@ internal fun extractClaudeCacheWrite1h(usage: JSONObject?): Long {
     return usage.optLong("cacheCreationEphemeral1hInputTokens", 0L).coerceAtLeast(0L)
 }
 
+/**
+ * 本地斜杠命令输出帧（`system/local_command`，content 为
+ * `<local-command-stdout>…</local-command-stdout>`）：/goal、/cost 等的唯一可见反馈，
+ * 必须转成状态行。返回 (文本, 是否错误)。
+ */
+internal fun parseClaudeLocalCommandOutput(message: JSONObject): Pair<String, Boolean>? {
+    val raw = message.str("content") ?: message.str("output") ?: message.str("stdout") ?: return null
+    val stdout = Regex("""<local-command-stdout>([\s\S]*?)</local-command-stdout>""", RegexOption.IGNORE_CASE)
+        .find(raw)?.groupValues?.get(1)
+    val stderr = Regex("""<local-command-stderr>([\s\S]*?)</local-command-stderr>""", RegexOption.IGNORE_CASE)
+        .find(raw)?.groupValues?.get(1)
+    val body = (stdout ?: stderr)?.trim().orEmpty()
+    if (body.isEmpty()) return null
+    return body.take(3000) to (stderr != null && stdout == null)
+}
+
+/**
+ * 已展开斜杠命令的 user 消息（`<command-name>/goal</command-name>` + 可选
+ * `<command-args>…</command-args>`）：恢复为 `/命令 参数`，不显示 XML 标签。
+ * 返回 null 表示不是命令包装。
+ */
+internal fun parseClaudeCommandMessageText(text: String): String? {
+    if (!text.contains("<command-name>")) return null
+    val name = Regex("""<command-name>([\s\S]*?)</command-name>""", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.get(1)?.trim() ?: return null
+    if (name.isEmpty()) return null
+    val args = Regex("""<command-args>([\s\S]*?)</command-args>""", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.get(1)?.trim().orEmpty()
+    val cleanName = if (name.startsWith("/")) name else "/$name"
+    return (cleanName + if (args.isEmpty()) "" else " $args").take(4096)
+}
+
 /** Claude 后台任务完成通知帧：`origin.kind=="task-notification"`（对齐 Orca），绝不能显示成用户气泡。 */
 internal fun isClaudeTaskNotificationFrame(message: JSONObject): Boolean =
     message.optJSONObject("origin")?.str("kind") == "task-notification"

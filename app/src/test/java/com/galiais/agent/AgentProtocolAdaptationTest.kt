@@ -12,6 +12,8 @@ import com.galiais.agent.engine.claudeSyntheticGoalNotice
 import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
+import com.galiais.agent.engine.parseClaudeLocalCommandOutput
+import com.galiais.agent.engine.parseClaudeCommandMessageText
 import com.galiais.agent.engine.hasUncheckedClaudeActions
 import com.galiais.agent.engine.claudeUserMessage
 import com.galiais.agent.engine.isClaudeTaskNotificationFrame
@@ -269,6 +271,21 @@ class AgentProtocolAdaptationTest {
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "").contains("后台任务占用"))
         assertTrue(formatClaudeStartupFailure("bypass_root", "").contains("Root"))
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "x").isNotBlank())
+    }
+
+    @Test
+    fun localCommandOutputAndCommandMessagesBecomeReadableRows() {
+        val stdout = org.json.JSONObject().put("type", "system").put("subtype", "local_command")
+            .put("content", "<local-command-stdout>Goal set: 调研</local-command-stdout>")
+        assertEquals("Goal set: 调研" to false, parseClaudeLocalCommandOutput(stdout))
+        assertEquals("boom" to true, parseClaudeLocalCommandOutput(org.json.JSONObject()
+            .put("content", "<local-command-stderr>boom</local-command-stderr>")))
+        assertNull(parseClaudeLocalCommandOutput(org.json.JSONObject().put("content", "plain")))
+        // 展开后的斜杠命令消息恢复为「/命令 参数」，不显示 XML 标签。
+        assertEquals("/goal 调研 orca",
+            parseClaudeCommandMessageText("<command-name>/goal</command-name>\n<command-args>调研 orca</command-args>"))
+        assertEquals("/cost", parseClaudeCommandMessageText("<command-name>/cost</command-name>"))
+        assertNull(parseClaudeCommandMessageText("普通文本"))
     }
 
     @Test
