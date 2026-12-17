@@ -7,6 +7,7 @@ import com.galiais.agent.engine.mobile.MOBILE_BACKEND_AUTO
 import com.galiais.agent.engine.mobile.MOBILE_BACKEND_ROOT
 import com.galiais.agent.engine.mobile.MOBILE_BACKEND_SHIZUKU
 import com.galiais.agent.engine.mobile.MOBILE_SAFETY_STRICT
+import com.galiais.agent.engine.mobile.AccessibilityShizukuController
 import com.galiais.agent.engine.mobile.MobileBackendKind
 import com.galiais.agent.engine.mobile.MobileUseConfig
 import com.galiais.agent.engine.mobile.MobileUseLogic
@@ -188,5 +189,53 @@ class MobileUseAndParityTest {
         assertNotNull(MobileUseLogic.checkDangerousHostCommand("dd if=/dev/zero of=/dev/block/sda"))
         assertNotNull(MobileUseLogic.checkDangerousHostCommand("reboot bootloader"))
         assertNull(MobileUseLogic.checkDangerousHostCommand("dumpsys battery"))
+    }
+
+    @Test
+    fun shizukuAccessibilityScriptsKeepOtherServicesIntact() {
+        val component = "com.galiais.agent/com.galiais.agent.engine.mobile.SolbraidAccessibilityService"
+        val shortForm = "com.galiais.agent/.engine.mobile.SolbraidAccessibilityService"
+
+        // 未写入时返回 null 占位，需要忽略
+        assertTrue(AccessibilityShizukuController.parseEnabledServices("null").isEmpty())
+        assertTrue(AccessibilityShizukuController.parseEnabledServices("").isEmpty())
+        assertEquals(
+            listOf("com.other/.Svc", "com.third/.Svc"),
+            AccessibilityShizukuController.parseEnabledServices("com.other/.Svc:com.third/.Svc\n"),
+        )
+
+        // 短名与全名视为同一个服务，合并幂等且不丢其他服务
+        val merged = AccessibilityShizukuController.mergeEnabledServices(listOf("com.other/.Svc"), component)
+        assertEquals(2, merged.size)
+        assertEquals(merged, AccessibilityShizukuController.mergeEnabledServices(merged, component))
+        assertEquals(merged, AccessibilityShizukuController.mergeEnabledServices(merged, shortForm))
+
+        // 移除只影响目标服务
+        assertEquals(listOf("com.other/.Svc"), AccessibilityShizukuController.removeEnabledService(merged, shortForm))
+
+        // 启用脚本写入组件列表并打开无障碍总开关
+        val enable = AccessibilityShizukuController.buildEnableScript(component, listOf("com.other/.Svc"))
+        assertTrue(enable.contains("settings put secure enabled_accessibility_services"))
+        assertTrue(enable.contains(component))
+        assertTrue(enable.contains("settings put secure accessibility_enabled 1"))
+
+        // 仍有其他无障碍服务时，停用脚本只改列表并保留总开关
+        val disableKeepOthers = AccessibilityShizukuController.buildDisableScript(component, merged)
+        assertFalse(disableKeepOthers.contains("accessibility_enabled"))
+        assertTrue(disableKeepOthers.contains("com.other/.Svc"))
+        assertFalse(disableKeepOthers.contains(component))
+
+        // 列表变空时，停用脚本删除设置键并关闭总开关
+        val disableLast = AccessibilityShizukuController.buildDisableScript(component, listOf(component))
+        assertTrue(disableLast.contains("settings delete secure enabled_accessibility_services"))
+        assertTrue(disableLast.contains("settings put secure accessibility_enabled 0"))
+    }
+
+    @Test
+    fun mobileUseConfigKeepsShizukuAccessibilityFlag() {
+        val enabled = MobileUseConfig(enableAccessibilityViaShizuku = true).validated()
+        assertTrue(MobileUseConfig.fromJson(enabled.toJson().toString()).enableAccessibilityViaShizuku)
+        assertFalse(MobileUseConfig.fromJson("{\"enableAccessibilityViaShizuku\":false}").enableAccessibilityViaShizuku)
+        assertFalse(MobileUseConfig.fromJson("{\"enabled\":true}").enableAccessibilityViaShizuku)
     }
 }

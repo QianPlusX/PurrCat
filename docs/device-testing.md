@@ -105,6 +105,62 @@ adb shell am instrument -w -e class "$suite.ToolImagePreviewTest" "$runner"
 - The image test uses a virtual display and a 250-row activity trace. It checks lazy composition, thumbnail expansion, the full-screen image, zoom, a missing file, retry and temporary file cleanup. Frame metrics in `files/preview-test.json` are diagnostic measurements of the instrumented build.
 - Optional `-e installOfficial codex`, `claude`, `antigravity` or `pi` downloads **one** Agent into the test installation. Set `expected` to the previously installed IDs. These cases require unmetered networking and can download several hundred megabytes. For a prefilled, verified native cache use `-e installCached claude` instead. Test the next boot with the new ID included in `expected`.
 
+## Shizuku accessibility switch
+
+The "Enable accessibility through Shizuku" switch in Settings writes `enabled_accessibility_services` and `accessibility_enabled` through the Shizuku shell. It needs a real device with Shizuku started by wireless debugging and this application authorized. The switch is a device-only path and is not part of the instrumented suite.
+
+Check the following on the device:
+
+- Enable the switch while Shizuku is authorized. The accessibility status row reports a connected service and the system accessibility page lists the application service.
+- Disable the switch. The service leaves `enabled_accessibility_services`. Other enabled accessibility services stay untouched and the global accessibility switch keeps its previous state.
+- Enable the switch before Shizuku is authorized. The application records the intent, reports that Shizuku is not ready and enables the service as soon as Shizuku becomes available.
+- Leave the switch off and enable the service from the system settings. Turning the switch on and off again must not remove accessibility services the user configured outside this switch.
+
+Compare the written settings with the device state:
+
+```sh
+adb shell settings get secure enabled_accessibility_services
+adb shell settings get secure accessibility_enabled
+```
+
+## Modal window stacking and chat expansion height
+
+Both paths are Compose window and layout behaviour, so they need a real device to confirm.
+
+Modal stacking:
+
+- Open the file sheet, then open the trash view and trigger "Permanently empty trash?". The confirmation dialog must render on top of the sheet instead of being covered by it.
+- Open a second sheet while the first one is still open. The later sheet must fully cover the earlier one; no content of the covered sheet may show through.
+- Close the topmost sheet. The covered sheet must become visible and interactive again.
+
+Chat expansion height:
+
+- Open Settings, General settings, "Chat expanded content height" and choose "Expand all". Expanding an execution trace shows every record without a height limit.
+- Switch to "Maximum height" and pick "Specific height value". Enter a value in dp. The expanded trace stops at that height and scrolls inside the container.
+- Switch to "Maximum height" and pick "Percentage of page height". The expanded trace height follows the percentage of the actual chat page height, including after a rotation or a keyboard resize.
+- Values outside the allowed range are clamped: dp between 120 and 4000, percent between 10 and 100.
+
+## Built-in magpie gateway
+
+The application bundles the arm64 magpie binary (`app/src/main/assets/magpie/magpie-linux-arm64`) and installs it into the active Linux root (`linux-proot` or `linux`) on first start. This path needs an arm64 device with a provisioned PRoot or Root environment.
+
+Check the following on the device:
+
+- Open Settings, "Collaboration and environment", "magpie gateway". With the runtime stopped, the page offers "Start runtime first" and does not try to install the binary.
+- Start the runtime, then start magpie. The first start copies the binary to `/opt/magpie/magpie`, creates `/opt/magpie/data` (portable mode) and reports "magpie gateway running".
+- The gateway answers on `127.0.0.1:3425`; the embedded web console opens `http://127.0.0.1:3430/?k=<generated key>` without a manual sign-in.
+- Settings, "Providers" lists a built-in provider named `magpie` with base URL `http://127.0.0.1:3425/v1`, Bearer auth and key `magpie`. After the gateway is running, the provider model list is filled from `/v1/models`.
+- Stop magpie. The web console panel is replaced by the diagnostic log and the provider entry stays configured.
+- Disable "Start with the runtime" and restart the runtime. magpie stays stopped until started manually.
+- On an x86_64 device the page reports that the bundled binary only supports arm64 instead of attempting to run it.
+
+Compare the guest installation with the host:
+
+```sh
+adb shell ls -l /data/user/0/com.galiais.agent/files/linux-proot/opt/magpie
+adb shell curl -s http://127.0.0.1:3425/api/hello
+```
+
 ## Run
 
 Keep the device unlocked and let the tests control its foreground application. To collect screenshots and a JSON result on the build machine, start the receiver in a separate terminal:

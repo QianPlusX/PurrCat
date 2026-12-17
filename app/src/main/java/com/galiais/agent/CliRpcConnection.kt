@@ -101,7 +101,11 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
             val initializeTimeoutMs = if (emulatedGuest) 120_000L else 30_000L
             val result = request("initialize", JSONObject().put("clientInfo", JSONObject()
                 .put("name", "solbraid_android").put("title", "$APP_NAME Android").put("version", BuildConfig.VERSION_NAME))
-                .put("capabilities", JSONObject().put("experimentalApi", true))
+                .put("capabilities", JSONObject()
+                    .put("experimentalApi", true)
+                    .put("requestAttestation", false)
+                    .put("mcpServerOpenaiFormElicitation", false)
+                    .put("extensions", JSONObject().put("openai/standard-form-input", JSONObject())))
                 .put("galiaisKeepAlive", (context.applicationContext as GaliaisApplication).settings.state.value.keepRuntimeOnExit), initializeTimeoutMs).get()
             notify("initialized", JSONObject())
             started.set(true)

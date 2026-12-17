@@ -47,13 +47,16 @@ internal class MessageImageStore(private val directory: File) {
 
     private fun documentEntries(key: ConversationKey, id: String): List<JSONObject> {
         val index = File(documentDirectory(key, id), "index.json")
-        return if (index.exists()) JSONArray(index.readText()).objects() else emptyList()
+        // 与图片 manifest 一致：损坏的索引只让该消息的文档附件失效，不能拦住整段会话加载。
+        return if (index.exists()) runCatching { JSONArray(index.readText()).objects() }.getOrDefault(emptyList()) else emptyList()
     }
 
     @Synchronized
     fun restoreDocuments(key: ConversationKey, message: TimelineItem.UserMessage): List<PendingClaudeDocument> {
         val entries = documentEntries(key, message.id)
-        val expected = message.documents.ifEmpty { entries.map { MessageDocument(it.getString("name"), it.getString("mimeType")) } }
+        val expected = message.documents.ifEmpty { entries.mapNotNull { e ->
+            e.optString("name").takeIf { it.isNotEmpty() }?.let { MessageDocument(it, e.optString("mimeType")) }
+        } }
         if (expected.isEmpty() && message.text.startsWith("[文档：")) {
             error("请重新选择文档附件：" + message.text.substringAfter("[文档：").substringBefore(']'))
         }
@@ -110,7 +113,9 @@ internal class MessageImageStore(private val directory: File) {
             atomicWrite(manifest(key, message.id), json.toString().toByteArray())
         }
         val entries = documentEntries(key, message.id)
-        val refs = entries.map { MessageDocument(it.getString("name"), it.getString("mimeType"), it.str("sha256")) }
+        val refs = entries.mapNotNull { e ->
+            e.optString("name").takeIf { it.isNotEmpty() }?.let { MessageDocument(it, e.optString("mimeType"), e.str("sha256")) }
+        }
         if (entries.isEmpty() && message.documents.isNotEmpty()) {
             val markers = JSONArray().apply { message.documents.forEach { doc ->
                 put(JSONObject().put("name", doc.name).put("mimeType", doc.mimeType))

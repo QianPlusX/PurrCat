@@ -16,9 +16,10 @@ export function toolValueText(value) {
   if (type === "content") return toolValueText(value.content ?? value.text);
   if (type === "resource") return toolValueText(value.resource?.text ?? value.resource?.uri);
   if (type === "text" && typeof value.text === "string") return value.text;
-  if ((typeof value.stdout === "string" || typeof value.stderr === "string") &&
-      Object.keys(value).every(key => ["stdout", "stderr", "exitCode", "exit_code"].includes(key))) {
-    return [value.stdout, value.stderr ? `stderr:\n${value.stderr}` : ""].filter(Boolean).join("\n");
+  if ((typeof value.stdout === "string" || typeof value.stderr === "string" ||
+       typeof value.combinedOutput === "string" || typeof value.combined_output === "string") &&
+      Object.keys(value).every(key => ["stdout", "stderr", "combinedOutput", "combined_output", "exitCode", "exit_code"].includes(key))) {
+    return [value.stdout ?? value.combinedOutput ?? value.combined_output, value.stderr ? `stderr:\n${value.stderr}` : ""].filter(Boolean).join("\n");
   }
   if (Object.keys(value).length === 1 && ["text", "output", "content", "message"].some(k => Object.hasOwn(value, k))) {
     return toolValueText(Object.values(value)[0]);

@@ -290,7 +290,7 @@ fun SuperAgentBoardSheet(
     }
 
     fun executeWithTrust(cwd: String, usesClaude: Boolean, action: () -> Unit) {
-        if (usesClaude && cwd !in app.settings.state.value.trustedProjects) {
+        if (usesClaude && !app.settings.state.value.claudeAlwaysTrust && cwd !in app.settings.state.value.trustedProjects) {
             trustAction = ProjectTrustAction(cwd, action)
         } else {
             action()
@@ -709,6 +709,97 @@ fun SuperAgentBoardSheet(
                 }
             }
         }
+
+        diffTicket?.let { t ->
+            val parsed by rememberBackgroundValue(emptyList<com.galiais.agent.engine.FileDiff>(), t.diffText) { splitMultiFileDiff(t.diffText) }
+            DiffOverviewSheet(
+                turnDiff = if (parsed.isEmpty()) t.diffText else null,
+                edits = parsed,
+                cwd = t.worktreePath,
+                onDismiss = { diffTicket = null },
+            )
+        }
+
+        reviseTarget?.let { (t, _) ->
+            GaliaisAlertDialog(
+                title = if (t.stage == TicketStage.AWAITING_REVIEW) "要求工单返工" else "追加指令并重试",
+                onDismissRequest = { reviseTarget = null },
+                confirmText = "派发返工",
+                confirmEnabled = runtime.ready && reviseInput.isNotBlank(),
+                dismissText = "取消",
+                onConfirm = {
+                    val feedback = reviseInput.trim()
+                    reviseTarget = null
+                    executeWithTrust(t.repoCwd, EngineKind.of(t.engineId).isClaudeFamily) {
+                        app.superAgent.reviseTicket(t.id, feedback)
+                    }
+                },
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "将在原隔离目录与原会话中继续修改「${t.title}」，保留已有上下文。",
+                        style = SolTheme.typography.bodySmall,
+                        color = G.inkMuted,
+                    )
+                    GaliaisTextField(
+                        value = reviseInput,
+                        onValueChange = { reviseInput = it },
+                        label = { Text("修改意见或补充要求") },
+                        minLines = 3,
+                        maxLines = 7,
+                        shape = D.fieldShape,
+                        colors = galiaisTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        acceptanceId?.let { id -> TicketDeliveryHost(app, id) { acceptanceId = null } }
+
+        cleanupTarget?.let { ticket ->
+            GaliaisConfirmDialog(
+                title = "清理已合并工单？",
+                message = "将删除隔离目录、临时分支和工单记录。目录可能含未合并的编辑或暂存内容，请先备份。\n\n" + ticket.worktreePath,
+                confirmText = "删除隔离目录",
+                danger = true,
+                onConfirm = {
+                    cleanupTarget = null
+                    scope.launch { app.superAgent.removeTicket(ticket.id) }
+                },
+                onDismiss = { cleanupTarget = null },
+            )
+        }
+
+        confirmDiscardTicket?.let { t ->
+            GaliaisConfirmDialog(
+                title = "丢弃工单与隔离改动？",
+                message = if (t.isolated) "将停止下游任务并删除「${t.title}」的隔离目录与临时分支，未合并的修改无法恢复。"
+                    else "将停止「${t.title}」及下游任务，当前目录的修改会保留。",
+                confirmText = "确认丢弃",
+                danger = true,
+                onConfirm = {
+                    confirmDiscardTicket = null
+                    scope.launch { app.superAgent.discardTicket(t.id) }
+                },
+                onDismiss = { confirmDiscardTicket = null },
+            )
+        }
+
+        trustAction?.let { pending ->
+            GaliaisConfirmDialog(
+                title = "信任此项目？",
+                message = "Claude 将加载此项目及其工单隔离目录中的配置和钩子。请确认项目来源可信。\n\n${pending.cwd}",
+                confirmText = "信任并执行",
+                confirmEnabled = runtime.ready,
+                onConfirm = {
+                    app.settings.trust(pending.cwd)
+                    trustAction = null
+                    pending.execute()
+                },
+                onDismiss = { trustAction = null },
+            )
+        }
     }
 
     if (showGitWorkbench) {
@@ -723,91 +814,12 @@ fun SuperAgentBoardSheet(
         )
     }
 
-    diffTicket?.let { t ->
-        val parsed by rememberBackgroundValue(emptyList<com.galiais.agent.engine.FileDiff>(), t.diffText) { splitMultiFileDiff(t.diffText) }
-        DiffOverviewSheet(
-            turnDiff = if (parsed.isEmpty()) t.diffText else null,
-            edits = parsed,
-            cwd = t.worktreePath,
-            onDismiss = { diffTicket = null },
-        )
-    }
 
-    reviseTarget?.let { (t, _) ->
-        GaliaisAlertDialog(
-            title = if (t.stage == TicketStage.AWAITING_REVIEW) "要求工单返工" else "追加指令并重试",
-            onDismissRequest = { reviseTarget = null },
-            confirmText = "派发返工",
-            confirmEnabled = runtime.ready && reviseInput.isNotBlank(),
-            dismissText = "取消",
-            onConfirm = {
-                val feedback = reviseInput.trim()
-                reviseTarget = null
-                executeWithTrust(t.repoCwd, EngineKind.of(t.engineId).isClaudeFamily) {
-                    app.superAgent.reviseTicket(t.id, feedback)
-                }
-            },
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "将在原隔离目录与原会话中继续修改「${t.title}」，保留已有上下文。",
-                    style = SolTheme.typography.bodySmall,
-                    color = G.inkMuted,
-                )
-                GaliaisTextField(
-                    value = reviseInput,
-                    onValueChange = { reviseInput = it },
-                    label = { Text("修改意见或补充要求") },
-                    minLines = 3,
-                    maxLines = 7,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-    }
 
-    acceptanceId?.let { id -> TicketDeliveryHost(app, id) { acceptanceId = null } }
-    cleanupTarget?.let { ticket ->
-        GaliaisConfirmDialog(
-            title = "清理已合并工单？",
-            message = "将删除隔离目录、临时分支和工单记录。目录可能含未合并的编辑或暂存内容，请先备份。\n\n" + ticket.worktreePath,
-            confirmText = "删除隔离目录",
-            danger = true,
-            onConfirm = {
-                cleanupTarget = null
-                scope.launch { app.superAgent.removeTicket(ticket.id) }
-            },
-            onDismiss = { cleanupTarget = null },
-        )
-    }
-    confirmDiscardTicket?.let { t ->
-        GaliaisConfirmDialog(
-            title = "丢弃工单与隔离改动？",
-            message = if (t.isolated) "将停止下游任务并删除「${t.title}」的隔离目录与临时分支，未合并的修改无法恢复。"
-                else "将停止「${t.title}」及下游任务，当前目录的修改会保留。",
-            confirmText = "确认丢弃",
-            danger = true,
-            onConfirm = {
-                confirmDiscardTicket = null
-                scope.launch { app.superAgent.discardTicket(t.id) }
-            },
-            onDismiss = { confirmDiscardTicket = null },
-        )
-    }
-    trustAction?.let { pending ->
-        GaliaisConfirmDialog(
-            title = "信任此项目？",
-            message = "Claude 将加载此项目及其工单隔离目录中的配置和钩子。请确认项目来源可信。\n\n${pending.cwd}",
-            confirmText = "信任并执行",
-            confirmEnabled = runtime.ready,
-            onConfirm = {
-                app.settings.trust(pending.cwd)
-                trustAction = null
-                pending.execute()
-            },
-            onDismiss = { trustAction = null },
-        )
-    }
+
+
+
+
+
+
 }

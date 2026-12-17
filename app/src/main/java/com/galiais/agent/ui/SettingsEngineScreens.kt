@@ -2114,6 +2114,13 @@ fun ClaudeSettingsScreen(
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("信任后可加载目录内的项目配置与钩子。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("始终信任", style = SolTheme.typography.bodyMedium, color = G.ink, fontWeight = FontWeight.SemiBold)
+                        Text("开启后所有项目目录自动信任，无需手动逐个添加。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                    }
+                    GaliaisSwitch(checked = settings.claudeAlwaysTrust, onCheckedChange = { app.settings.setClaudeAlwaysTrust(it) })
+                }
                 if (settings.trustedProjects.isEmpty()) {
                     Text("暂无已信任的目录。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
                 } else {

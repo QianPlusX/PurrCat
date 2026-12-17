@@ -224,52 +224,60 @@ internal fun RemoteVfsBrowserSheet(
                 }
             }
         }
+
+        if (showAddMount || editingMount != null) {
+            RemoteMountEditorDialog(
+                app = app,
+                initial = editingMount,
+                onSaved = { cfg -> app.remoteStorageStore.upsert(cfg); showAddMount = false; editingMount = null },
+                onDismiss = { showAddMount = false; editingMount = null },
+            )
+        }
+
+        if (showMkdir && activeMount != null) {
+            var dirName by remember { mutableStateOf("") }
+            GaliaisAlertDialog(
+                onDismissRequest = { showMkdir = false },
+                title = "远程新建目录",
+                text = { GaliaisTextField(value = dirName, onValueChange = { dirName = it }, label = { Text("目录名") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth()) },
+                confirmButton = {
+                    CompactActionButton("创建", primary = true, enabled = dirName.isNotBlank(), onClick = {
+                        val m = activeMount ?: return@CompactActionButton
+                        val target = remotePath.trimEnd('/') + "/" + dirName.trim()
+                        showMkdir = false
+                        scope.launch {
+                            runCatching { app.remoteVfs.mkdir(m, target) }
+                                .onSuccess { reloadNonce++ }
+                                .onFailure { app.conversations.notify("创建失败：${it.message}") }
+                        }
+                    })
+                },
+                dismissButton = { CompactActionButton("取消", ghost = true, onClick = { showMkdir = false }) },
+            )
+        }
+
+        previewText?.let { (name, body) ->
+            GaliaisAlertDialog(
+                onDismissRequest = { previewText = null },
+                title = name,
+                text = {
+                    Box(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                        SelectionContainer { Text(body.take(32_000), style = SolTextRole.CodeCaption.style(), color = G.ink) }
+                    }
+                },
+                confirmButton = { CompactActionButton("关闭", primary = true, onClick = { previewText = null }) },
+            )
+        }
+
+        streamUrlPair?.let { (name, url) ->
+            LocalStreamMediaDialog(name = name, url = url, onDismiss = { streamUrlPair = null })
+        }
     }
 
-    if (showAddMount || editingMount != null) {
-        RemoteMountEditorDialog(
-            app = app,
-            initial = editingMount,
-            onSaved = { cfg -> app.remoteStorageStore.upsert(cfg); showAddMount = false; editingMount = null },
-            onDismiss = { showAddMount = false; editingMount = null },
-        )
-    }
-    if (showMkdir && activeMount != null) {
-        var dirName by remember { mutableStateOf("") }
-        GaliaisAlertDialog(
-            onDismissRequest = { showMkdir = false },
-            title = "远程新建目录",
-            text = { GaliaisTextField(value = dirName, onValueChange = { dirName = it }, label = { Text("目录名") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth()) },
-            confirmButton = {
-                CompactActionButton("创建", primary = true, enabled = dirName.isNotBlank(), onClick = {
-                    val m = activeMount ?: return@CompactActionButton
-                    val target = remotePath.trimEnd('/') + "/" + dirName.trim()
-                    showMkdir = false
-                    scope.launch {
-                        runCatching { app.remoteVfs.mkdir(m, target) }
-                            .onSuccess { reloadNonce++ }
-                            .onFailure { app.conversations.notify("创建失败：${it.message}") }
-                    }
-                })
-            },
-            dismissButton = { CompactActionButton("取消", ghost = true, onClick = { showMkdir = false }) },
-        )
-    }
-    previewText?.let { (name, body) ->
-        GaliaisAlertDialog(
-            onDismissRequest = { previewText = null },
-            title = name,
-            text = {
-                Box(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                    SelectionContainer { Text(body.take(32_000), style = SolTextRole.CodeCaption.style(), color = G.ink) }
-                }
-            },
-            confirmButton = { CompactActionButton("关闭", primary = true, onClick = { previewText = null }) },
-        )
-    }
-    streamUrlPair?.let { (name, url) ->
-        LocalStreamMediaDialog(name = name, url = url, onDismiss = { streamUrlPair = null })
-    }
+
+
+
+
 }
 
 @Composable

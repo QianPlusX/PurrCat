@@ -1425,31 +1425,32 @@ fun ModelPickerSheet(
                 }
             }
         }
-    }
-    targetProvider?.let { target ->
-        val validModel = targetModel.isNotBlank()
-        GaliaisAlertDialog(title = "切换到${target.name}", confirmText = "切换", confirmEnabled = validModel,
-            onDismissRequest = { targetProvider = null }, onConfirm = {
-                onSelectProvider(target.id, targetModel.trim())
-                targetProvider = null
-            }) {
-            GaliaisTextField(
-                value = targetModel,
-                onValueChange = { targetModel = it },
-                label = { Text("模型 ID") },
-                singleLine = true,
-                shape = D.fieldShape,
-                colors = galiaisTextFieldColors(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            val matches = remember(target, targetModel) {
-                target.models.filter { it.contains(targetModel.trim(), ignoreCase = true) }
-            }
-            if (matches.isNotEmpty()) {
-                androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxWidth().heightIn(max = 240.dp)) {
-                    items(matches.size, key = { matches[it] }, contentType = { "model" }) { index ->
-                        val id = matches[index]
-                        ModelOptionRow(id, "", id == targetModel, null) { targetModel = id }
+
+        targetProvider?.let { target ->
+            val validModel = targetModel.isNotBlank()
+            GaliaisAlertDialog(title = "切换到${target.name}", confirmText = "切换", confirmEnabled = validModel,
+                onDismissRequest = { targetProvider = null }, onConfirm = {
+                    onSelectProvider(target.id, targetModel.trim())
+                    targetProvider = null
+                }) {
+                GaliaisTextField(
+                    value = targetModel,
+                    onValueChange = { targetModel = it },
+                    label = { Text("模型 ID") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val matches = remember(target, targetModel) {
+                    target.models.filter { it.contains(targetModel.trim(), ignoreCase = true) }
+                }
+                if (matches.isNotEmpty()) {
+                    androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxWidth().heightIn(max = 240.dp)) {
+                        items(matches.size, key = { matches[it] }, contentType = { "model" }) { index ->
+                            val id = matches[index]
+                            ModelOptionRow(id, "", id == targetModel, null) { targetModel = id }
+                        }
                     }
                 }
             }

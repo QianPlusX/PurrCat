@@ -29,6 +29,7 @@ import com.galiais.agent.BuildConfig
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
+import com.galiais.agent.engine.magpie.MagpiePhase
 import com.galiais.agent.ui.ds.solVerticalScrollFade
 
 internal data class SettingsSearchEntry(
@@ -100,6 +101,9 @@ private val settingsSearchCatalog = listOf(
     SettingsSearchEntry("settings/mobile-server", "移动服务器", "协作与环境", listOf(
         "MCP", "server", "Web", "LAN", "局域网", "扫码快传", "剪贴板", "ACL", "Token", "Bearer", "Web工作台", "文件管理",
     )),
+    SettingsSearchEntry("settings/magpie", "magpie 网关", "协作与环境", listOf(
+        "magpie", "gateway", "网关", "聚合", "模型池", "订阅池", "网页控制台", "3425", "3430", "本地网关", "OpenAI", "Claude", "Gemini",
+    )),
     SettingsSearchEntry("settings/debug", "调试工具箱", "协作与环境", listOf(
         "debug", "devtools", "toolbox", "调试", "工具箱", "体检", "诊断", "logcat", "日志", "dmesg", "journalctl", "EventLog",
         "进程", "端口", "服务", "网络", "DNS", "TCP", "TLS", "HTTP", "电池", "电流", "功耗", "刷新率", "HUD",
@@ -145,6 +149,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
     val tcSnap by app.toolchains.snapshot.collectAsState()
     val islandCaps by app.dynamicIsland.capabilities.collectAsState()
     val mobileServerSnap by app.mobileServers.snapshot.collectAsState()
+    val magpieState by app.magpie.state.collectAsState()
     androidx.compose.runtime.LaunchedEffect(runtime.ready, runtime.mode) {
         app.mobileUse.refreshStatus()
         if (runtime.ready) {
@@ -189,6 +194,15 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
             append(if (settings.delegationEnabled) "跨 Agent 委派已开启" else "跨 Agent 委派已关闭")
             append(" · ")
             append(settings.defaultCwd)
+        }
+    }
+
+    val magpieSummary = remember(magpieState.phase, magpieState.message) {
+        when (magpieState.phase) {
+            MagpiePhase.RUNNING -> "运行中 · 网关 3425 / 网页 3430"
+            MagpiePhase.INSTALLING, MagpiePhase.STARTING -> magpieState.message
+            MagpiePhase.ERROR -> "启动异常 · 点按查看"
+            MagpiePhase.STOPPED -> "本地聚合网关与网页控制台"
         }
     }
 
@@ -697,6 +711,28 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                         iconTint = if (mobileServerSnap.mcpRunning || mobileServerSnap.webRunning) G.success else G.accent,
                         iconBg = if (mobileServerSnap.mcpRunning || mobileServerSnap.webRunning) G.successTint else G.accentContainer,
                         onClick = { onNavigate("settings/mobile-server") },
+                    )
+                    Hairline(Modifier.padding(start = 66.dp))
+                    SettingsNavRow(
+                        icon = GaliaisIcons.Globe,
+                        title = "magpie 网关",
+                        subtitle = magpieSummary,
+                        badge = when (magpieState.phase) {
+                            MagpiePhase.RUNNING -> "运行中"
+                            MagpiePhase.ERROR -> "异常"
+                            else -> null
+                        },
+                        iconTint = when (magpieState.phase) {
+                            MagpiePhase.RUNNING -> G.success
+                            MagpiePhase.ERROR -> G.danger
+                            else -> G.accent
+                        },
+                        iconBg = when (magpieState.phase) {
+                            MagpiePhase.RUNNING -> G.successTint
+                            MagpiePhase.ERROR -> G.dangerTint
+                            else -> G.accentContainer
+                        },
+                        onClick = { onNavigate("settings/magpie") },
                     )
                     Hairline(Modifier.padding(start = 66.dp))
                     SettingsNavRow(

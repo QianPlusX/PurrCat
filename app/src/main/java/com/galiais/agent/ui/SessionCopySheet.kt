@@ -52,7 +52,8 @@ fun SessionCopyDialog(
     val targetBase = remember(targetAgentId, settings.agentProfiles) { AgentCatalog.baseEngineOf(targetAgentId) }
     val sameBaseEngine = sourceBase == targetBase
 
-    var selectedMode by remember(sameBaseEngine) {
+    // 按目标 Agent 重置：切回同引擎时恢复原生忠实复制，避免残留跨引擎的上下文桥接模式。
+    var selectedMode by remember(targetAgentId) {
         mutableStateOf(if (sameBaseEngine) SessionCopyMode.NATIVE_FIDELITY else SessionCopyMode.CONTEXT_BRIDGE)
     }
     var targetLinuxEnvId by remember(targetAgentId) {
@@ -127,8 +128,10 @@ fun SessionCopyDialog(
                     selected = targetAgentId == m.id,
                     onClick = {
                         targetAgentId = m.id
-                        if (AgentCatalog.baseEngineOf(m.id) != sourceBase) {
-                            selectedMode = SessionCopyMode.CONTEXT_BRIDGE
+                        selectedMode = if (AgentCatalog.baseEngineOf(m.id) != sourceBase) {
+                            SessionCopyMode.CONTEXT_BRIDGE
+                        } else {
+                            SessionCopyMode.NATIVE_FIDELITY
                         }
                     },
                 )

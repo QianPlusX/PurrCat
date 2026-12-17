@@ -90,6 +90,23 @@ class ConversationImagesTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun brokenDocumentIndexDoesNotBreakConversationLoad() {
+        assertThrows(Exception::class.java) { org.json.JSONArray("{\"name\":") }
+        val directory = Files.createTempDirectory("message-images-").toFile()
+        try {
+            val store = MessageImageStore(directory)
+            store.saveDocuments(key, "u", listOf(PendingClaudeDocument("a.txt", "text/plain", "hello", false)))
+            directory.walkTopDown().first { it.name == "index.json" }.writeText("{\"name\":")
+            val message = TimelineItem.UserMessage("u", "with docs", 0, documents = listOf(MessageDocument("a.txt", "text/plain")))
+            assertEquals(message.documents, store.retain(key, message).documents)
+            val error = runCatching { store.restoreDocuments(key, message) }.exceptionOrNull()
+            assertTrue(error is IllegalStateException && error.message!!.contains("文档附件缺失"))
+            val promptOnly = message.copy(documents = emptyList(), text = "[文档：a.txt]")
+            val promptError = runCatching { store.restoreDocuments(key, promptOnly) }.exceptionOrNull()
+            assertTrue(promptError is IllegalStateException && promptError.message!!.contains("重新选择"))
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun brokenHistoricalImageDoesNotHideOtherContent() {
         val directory = Files.createTempDirectory("message-images-").toFile()
         try {

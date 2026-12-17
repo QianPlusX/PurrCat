@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,12 +74,14 @@ import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.SubagentInspectTarget
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.ui.ds.solPressScale
+import com.galiais.agent.ui.ds.solVerticalScrollFade
 import com.galiais.agent.engine.extractArtifactsFromItems
 import com.galiais.agent.engine.isMidTurnTraceNotice
 import com.galiais.agent.engine.isSyntheticNonUserTimelineMessage
 import com.galiais.agent.engine.normalizeSoftErrorTimelineItems
 import com.galiais.agent.engine.stripSoftErrorPrefix
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 private val TIMELINE_WS_RE = Regex("\\s+")
@@ -287,7 +292,6 @@ private fun buildSingleTurnBlock(
                     it is TimelineItem.CommandRun || it is TimelineItem.FileEdit || it is TimelineItem.ToolCall || it is TimelineItem.Delegation
                 }
                 if (!hasWorkAfter && lastMsg.phase != "commentary") lastMsg
-                else if (!inProgress) lastMsg
                 else null
             }
         }
@@ -296,17 +300,22 @@ private fun buildSingleTurnBlock(
     // 仅将真正位于轮次末端的致命报错提升到 trailingNotices（底部红色告警卡）；
     // 轮次执行过程中产生的后台任务通知、单次权限/Hook 拦截或后续仍有继续执行步骤的通知一律留在 traceItems 原始时间位，
     // 防止长任务期间底部堆积成片红框、顺序倒置或把最终成功的轮次误标为失败。
-    val trailingNotices = cleaned.withIndex().mapNotNull { (idx, item) ->
-        if (item !is TimelineItem.Notice || !item.error || isMidTurnTraceNotice(item)) return@mapNotNull null
-        val hasWorkAfter = cleaned.drop(idx + 1).any { next ->
-            next is TimelineItem.CommandRun ||
-                next is TimelineItem.FileEdit ||
-                next is TimelineItem.ToolCall ||
-                next is TimelineItem.Delegation ||
-                next is TimelineItem.Reasoning ||
-                (next is TimelineItem.AgentMessage && (next.text.isNotBlank() || next.streaming))
+    val trailingNotices = run {
+        // 从尾部一次反向扫描：只有位于末尾（其后没有任何执行/思考/正文工作项）的错误 Notice 才提升到底部告警卡，避免 O(N²)。
+        val out = ArrayList<TimelineItem.Notice>()
+        var workAfter = false
+        for (idx in cleaned.indices.reversed()) {
+            val item = cleaned[idx]
+            when {
+                item is TimelineItem.Notice && item.error && !isMidTurnTraceNotice(item) -> if (!workAfter) out += item
+                item is TimelineItem.CommandRun || item is TimelineItem.FileEdit ||
+                    item is TimelineItem.ToolCall || item is TimelineItem.Delegation ||
+                    item is TimelineItem.Reasoning ||
+                    (item is TimelineItem.AgentMessage && (item.text.isNotBlank() || item.streaming)) -> workAfter = true
+            }
         }
-        if (hasWorkAfter) null else item
+        out.reverse()
+        out
     }
     val planItems = cleaned.filterIsInstance<TimelineItem.Plan>().filter { it.text.isNotBlank() || it.streaming }
     val visualTools = cleaned.filter(::isVisualToolCallWithArtifact).filterIsInstance<TimelineItem.ToolCall>()
@@ -428,6 +437,9 @@ fun LazyListScope.turnBlockItems(
     traceExpanded: Boolean,
     onTraceExpansionChange: (String, Boolean) -> Unit,
     actions: ChatTimelineActions,
+    expandedContentMaxHeight: Dp? = null,
+    /** 定高折叠区的滚动状态回报：true=在底部（恢复整页跟随），false=手动滑到别处（暂停跟随）。 */
+    onTraceFollowChange: ((Boolean) -> Unit)? = null,
 ) {
     val editableUser = block.userMessage?.takeIf { !it.id.startsWith("steer-") }
     block.userMessage?.let { user ->
@@ -470,19 +482,83 @@ fun LazyListScope.turnBlockItems(
             )
         }
         if (traceExpanded) {
-            // Tools are independent lazy items: long executions must not compose every row at once.
-            items(block.traceItems, key = { "trace-${block.id}-${it.id}" }, contentType = { "trace-${it.javaClass.simpleName}" }) { traceItem ->
-                TraceItemRow(
-                    item = traceItem,
-                    cwd = cwd,
-                    expandThinking = expandByDefault,
-                    onOpenConversation = actions.onOpenConversation,
-                    onCancelDelegation = actions.onCancelDelegation,
-                    onOpenArtifact = actions.onOpenArtifact,
-                    onInspectSubagent = actions.onInspectSubagent,
-                    turnRunning = block.inProgress,
-                    awaitingApproval = awaitingApproval,
-                )
+            val cap = expandedContentMaxHeight
+            if (cap != null) {
+                // 受限模式：整段执行记录收进定高滚动容器，展开后不再把整页对话顶出屏幕。
+                item(key = "trace-body-${block.id}", contentType = "turn_trace_body") {
+                    val traceScroll = rememberScrollState()
+                    // 展开后停在底部（最新一步）；内容增长时若已贴底继续贴底。
+                    // 同时把“是否在底部”上报：手动滑到其它位置即暂停整页跟随，滑回底部自动恢复。
+                    LaunchedEffect(traceScroll) {
+                        var pinned = false
+                        snapshotFlow { traceScroll.maxValue to traceScroll.value }
+                            .collect { (max, value) ->
+                                if (max <= 0) return@collect
+                                val atBottom = value >= max - 1
+                                if (!pinned) {
+                                    pinned = true
+                                    traceScroll.scrollTo(max)
+                                    onTraceFollowChange?.invoke(true)
+                                } else {
+                                    if (atBottom) traceScroll.scrollTo(max)
+                                    onTraceFollowChange?.invoke(atBottom)
+                                }
+                            }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = cap),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = cap)
+                                // 还能滑动时上下各压一层「不透明→透明」的覆盖渐变，提示上下还有内容；
+                                // 滚到顶部/底部时强度归零，覆盖自动隐藏。
+                                .solVerticalScrollFade(
+                                    state = traceScroll,
+                                    topFadeHeight = 20.dp,
+                                    bottomFadeHeight = 24.dp,
+                                    rampDistance = 20.dp,
+                                    overlay = G.surface,
+                                )
+                                .verticalScroll(traceScroll),
+                            verticalArrangement = Arrangement.spacedBy(ChatTimelineItemSpacing),
+                        ) {
+                            block.traceItems.forEach { traceItem ->
+                                key(traceItem.id) {
+                                    TraceItemRow(
+                                        item = traceItem,
+                                        cwd = cwd,
+                                        expandThinking = expandByDefault,
+                                        onOpenConversation = actions.onOpenConversation,
+                                        onCancelDelegation = actions.onCancelDelegation,
+                                        onOpenArtifact = actions.onOpenArtifact,
+                                        onInspectSubagent = actions.onInspectSubagent,
+                                        turnRunning = block.inProgress,
+                                        awaitingApproval = awaitingApproval,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Tools are independent lazy items: long executions must not compose every row at once.
+                items(block.traceItems, key = { "trace-${block.id}-${it.id}" }, contentType = { "trace-${it.javaClass.simpleName}" }) { traceItem ->
+                    TraceItemRow(
+                        item = traceItem,
+                        cwd = cwd,
+                        expandThinking = expandByDefault,
+                        onOpenConversation = actions.onOpenConversation,
+                        onCancelDelegation = actions.onCancelDelegation,
+                        onOpenArtifact = actions.onOpenArtifact,
+                        onInspectSubagent = actions.onInspectSubagent,
+                        turnRunning = block.inProgress,
+                        awaitingApproval = awaitingApproval,
+                    )
+                }
             }
         }
     }

@@ -8,7 +8,9 @@ import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.TimelineItem
+import com.galiais.agent.engine.mergeHistoryCursor
 import com.galiais.agent.engine.mergeHistoryItems
+import com.galiais.agent.engine.mergeListedTitle
 import java.nio.file.Files
 import com.galiais.agent.ui.SyntaxHighlight
 import com.galiais.agent.ui.TurnBlockIncrementalCache
@@ -19,6 +21,7 @@ import com.galiais.agent.ui.reasoningPreview
 import com.galiais.agent.ui.splitMarkdownVirtualChunks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -168,6 +171,62 @@ class PerfAndFlickerTest {
         assertTrue(UiTimeFormat.formatTimeSec(millis).count { it == ':' } == 2)
         assertTrue(UiTimeFormat.formatFullDateTime(millis).startsWith(sampleDay))
         assertEquals(null, UiTimeFormat.parseDateIso("not-a-date"))
+    }
+
+    @Test
+    fun historyCursorIsNotRestoredWhenLocalHistoryIsComplete() {
+        val u1 = TimelineItem.UserMessage("u1", "一")
+        val u2 = TimelineItem.UserMessage("u2", "二")
+        // 本地已翻完（cursor=null）且权威尾窗内容都在本地时，不写回新游标，避免重复加载。
+        assertNull(mergeHistoryCursor(listOf(u1, u2), null, listOf(u2), "1:u2"))
+        assertNull(mergeHistoryCursor(listOf(u1, u2), null, listOf(u1, u2), null))
+        // 权威页含本地没有的更早内容时保留游标。
+        assertEquals("0:old", mergeHistoryCursor(listOf(u2), null, listOf(u1, u2), "0:old"))
+        // 本地仍有更早历史未读完时沿用权威页游标（本地旧游标可能已因重排失效）。
+        assertEquals("1:u2", mergeHistoryCursor(listOf(u2), "3:u4", listOf(u2), "1:u2"))
+    }
+
+    @Test
+    fun listedTitleNeverReplacesLocalPreviewOrRename() {
+        assertEquals("修复登录流程", mergeListedTitle("修复登录流程", "未命名会话"))
+        assertEquals("我改的名字", mergeListedTitle("我改的名字", "引擎旧标题"))
+        assertEquals("引擎标题", mergeListedTitle("新会话", "引擎标题"))
+        assertEquals("未命名会话", mergeListedTitle("未命名会话", ""))
+    }
+
+    @Test
+    fun mergeHistoryItemsKeepsEarlierLocalPagesWhenAuthoritativePageIsTailWindow() {
+        val key = ConversationKey(EngineKind.CODEX, "thread")
+        val earlier = TimelineItem.UserMessage("u1", "第一轮")
+        val a1 = TimelineItem.AgentMessage("a1", "回答一", streaming = false)
+        val tailUser = TimelineItem.UserMessage("u2", "第二轮")
+        val live = ConversationState(
+            summary = ConversationSummary(key, "测试", "", "/tmp", 1L),
+            items = listOf(earlier, a1, tailUser),
+            loaded = true,
+            historyCursor = "2:u2",
+        )
+        val tailPage = listOf(tailUser.copy(), TimelineItem.AgentMessage("a2", "回答二", streaming = false))
+        val merged = live.mergeHistoryItems(live, tailPage)
+        assertEquals(listOf("u1", "a1", "u2", "a2"), merged.map { it.id })
+        assertEquals(live.items, live.mergeHistoryItems(live, emptyList()))
+    }
+
+    @Test
+    fun snapshotSliceTrimsToByteBudgetWithoutBreakingTurns() {
+        val big = "x".repeat(3 * 1024 * 1024)
+        val items = listOf(
+            TimelineItem.UserMessage("u1", "一"),
+            TimelineItem.CommandRun("c1", "cmd", null, big, 0, ItemStatus.COMPLETED),
+            TimelineItem.UserMessage("u2", "二"),
+            TimelineItem.CommandRun("c2", "cmd", null, big, 0, ItemStatus.COMPLETED),
+            TimelineItem.UserMessage("u3", "三"),
+            TimelineItem.CommandRun("c3", "cmd", null, big, 0, ItemStatus.COMPLETED),
+        )
+        val slice = ConversationSnapshotCache.alignSnapshotSlice(items)
+        assertTrue(slice.first() is TimelineItem.UserMessage)
+        assertTrue(slice.size in 2 until items.size)
+        assertEquals("u3", slice.first().id)
     }
 
     @Test

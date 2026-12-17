@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -155,6 +156,16 @@ fun GaliaisSheet(
         ),
     ) {
         SyncTransparentModalDialogWindow()
+        // 独立窗口弹窗登记到全局栈：后显示的弹窗必须完全盖住先显示的弹窗。
+        val windowKey = remember {
+            val key = Any()
+            ModalWindowStack.push(key)
+            key
+        }
+        DisposableEffect(windowKey) {
+            onDispose { ModalWindowStack.pop(windowKey) }
+        }
+        val windowOnTop = ModalWindowStack.isTop(windowKey)
         val scrimMaxAlpha = if (G.dark) 0.56f else 0.34f
         InWindowModalHost {
             Box(
@@ -162,10 +173,12 @@ fun GaliaisSheet(
                     .fillMaxSize()
                     .graphicsLayer {
                         val dragFrac = if (sheetHeightPx > 0f) (1f - (dragOffsetPx.value / sheetHeightPx)).coerceIn(0f, 1f) else 1f
-                        alpha = (reveal.value * dragFrac).coerceIn(0f, 1f)
+                        alpha = if (windowOnTop) (reveal.value * dragFrac).coerceIn(0f, 1f) else 0f
                     }
                     .background(Color.Black.copy(alpha = scrimMaxAlpha))
-                    .pointerInput(Unit) {
+                    .pointerInput(windowOnTop) {
+                        // 被后显示的弹窗覆盖时不再响应点击，避免误触关闭不可见窗口。
+                        if (!windowOnTop) return@pointerInput
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             down.consume()
@@ -182,8 +195,11 @@ fun GaliaisSheet(
                     .graphicsLayer {
                         val baseH = if (sheetHeightPx > 0f) sheetHeightPx else size.height
                         translationY = (1f - reveal.value) * baseH + dragOffsetPx.value
+                        alpha = if (windowOnTop) 1f else 0f
                     }
-                    .pointerInput(Unit) {
+                    .pointerInput(windowOnTop) {
+                        // 被后显示的弹窗覆盖时不再吞事件，交由上层弹窗处理。
+                        if (!windowOnTop) return@pointerInput
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
                         }

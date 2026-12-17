@@ -519,19 +519,20 @@ fun FileBookmarksAndTrashSheet(
                 }
             }
         }
-    }
-    if (confirmEmptyTrash) {
-        GaliaisConfirmDialog(
-            title = "永久清空回收站？",
-            message = "将永久删除回收站中的 ${trash.size} 项，操作无法撤销。",
-            confirmText = "永久清空",
-            danger = true,
-            onConfirm = {
-                confirmEmptyTrash = false
-                scope.launch { fm.emptyTrash(); app.conversations.notify("已清空回收站") }
-            },
-            onDismiss = { confirmEmptyTrash = false },
-        )
+        // 确认框必须与抽屉在同一窗口渲染，否则会被抽屉窗口遮住。
+        if (confirmEmptyTrash) {
+            GaliaisConfirmDialog(
+                title = "永久清空回收站？",
+                message = "将永久删除回收站中的 ${trash.size} 项，操作无法撤销。",
+                confirmText = "永久清空",
+                danger = true,
+                onConfirm = {
+                    confirmEmptyTrash = false
+                    scope.launch { fm.emptyTrash(); app.conversations.notify("已清空回收站") }
+                },
+                onDismiss = { confirmEmptyTrash = false },
+            )
+        }
     }
 }
 

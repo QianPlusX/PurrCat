@@ -37,6 +37,10 @@ function readManifest(file) {
       !/^[A-Za-z0-9+/]{86}==$/.test(data.sdk?.sha512)) throw new Error('Invalid runtime component manifest');
   if (typeof data.plan?.version !== 'string' || !version.test(data.plan.version) || typeof data.plan?.archive !== 'string' ||
       !filename.test(data.plan.archive) || !/^[a-f0-9]{64}$/.test(data.plan?.sha256)) throw new Error('Invalid official Plan component');
+  if (typeof data.magpie?.version !== 'string' || !version.test(data.magpie.version) ||
+      typeof data.magpie?.binary !== 'string' || !data.magpie.binary.split('/').every(part => /^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$/.test(part)) ||
+      !['arm64-v8a'].includes(data.magpie?.abi) || !Number.isSafeInteger(data.magpie?.size) || data.magpie.size <= 0 ||
+      !/^[a-f0-9]{64}$/.test(data.magpie?.sha256)) throw new Error('Invalid bundled magpie component');
   if (!Array.isArray(data.runtimeFiles) || !data.runtimeFiles.length || new Set(data.runtimeFiles).size !== data.runtimeFiles.length ||
       data.runtimeFiles.some(name => typeof name !== 'string' || !filename.test(name))) throw new Error('Invalid runtime file list');
   if (!Array.isArray(data.terminal) || data.terminal.length !== 4 || data.terminal.some(pkg =>

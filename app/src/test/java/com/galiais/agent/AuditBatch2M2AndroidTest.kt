@@ -20,6 +20,23 @@ class AuditBatch2M2AndroidTest {
         try { block(dir) } finally { dir.deleteRecursively() }
     }
 
+    @Test fun damagedInflightManifestDoesNotBreakDraftRecoveryOrPurge() = temporary { root ->
+        val live = File(root, "live")
+        val store = DraftAttachmentStore(live)
+        store.save(claude.route, listOf(image), null)
+        store.beginSend(claude.route, "op", listOf(image), null, "client")
+        val inflight = live.walkTopDown().first {
+            it.isFile && it.name == "manifest.json" && it.parentFile.parentFile.name == "inflight"
+        }
+        inflight.writeText("{\"operationId\":")
+        val cold = File(root, "cold")
+        live.copyRecursively(cold)
+        val reopened = DraftAttachmentStore(cold)
+        assertEquals(DraftAttachments(), reopened.load(claude.route))
+        reopened.confirmHistory(claude.route, "client")
+        reopened.purgeEngine(claude.engine.id)
+    }
+
     @Test fun processDeathRecoversPendingPayloadWithoutOverwritingNewDraft() = temporary { root ->
         val live = File(root, "live")
         val store = DraftAttachmentStore(live)
@@ -66,6 +83,16 @@ class AuditBatch2M2AndroidTest {
         assertTrue(restartAffects(EngineKind.HUB, EngineKind.of("ag_fixture")))
         assertEquals("session/history", historyMethod(claude.engine))
         assertEquals("sessions/load", historyMethod(EngineKind.of("ag_fixture")))
+    }
+
+    @Test fun engineDisconnectDoesNotEndATurnThatMayStillBeRunning() {
+        // 仅 App 侧 RPC 连接断开：guest 里的引擎可能仍在执行，不得宣告轮次结束。
+        assertFalse(engineDisconnectEndsTurn(disconnected = true, giveUp = false))
+        // 自动重连彻底失败：结果已不可知，必须结束。
+        assertTrue(engineDisconnectEndsTurn(disconnected = true, giveUp = true))
+        // 引擎守护进程确实重启：同样结束。
+        assertTrue(engineDisconnectEndsTurn(disconnected = false, giveUp = false))
+        assertTrue(engineDisconnectEndsTurn(disconnected = false, giveUp = true))
     }
 
     @Test fun lostReceiptRemainsSeparateFromExplicitRejection() {

@@ -915,6 +915,8 @@ fun MemoryAndGoalSheet(
 ) {
     val scope = rememberCoroutineScope()
     var goalInput by remember(currentGoal) { mutableStateOf(currentGoal.orEmpty()) }
+    // 输入框上方展示的“当前已保存目标”：随打开时的 currentGoal 初始化，由 getGoal/save/clear 回写。
+    var savedGoal by remember(currentGoal) { mutableStateOf(currentGoal.orEmpty()) }
     var memory by remember { mutableStateOf<MemoryStatusSummary?>(null) }
     var loading by remember { mutableStateOf(true) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -924,7 +926,10 @@ fun MemoryAndGoalSheet(
             loading = true
             if (key.engine.isCodexFamily) {
                 val codex = app.conversations.codexFor(key.engine)
-                runCatching { codex.getGoal(key) }.getOrNull()?.let { if (goalInput.isBlank()) goalInput = it }
+                runCatching { codex.getGoal(key) }.getOrNull()?.let {
+                    savedGoal = it
+                    if (goalInput.isBlank()) goalInput = it
+                }
                 memory = runCatching { codex.memoryStatus(key) }.getOrNull()
             }
             loading = false
@@ -944,17 +949,43 @@ fun MemoryAndGoalSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("长期记忆与目标锚点", style = SolTheme.typography.titleLarge, color = G.ink)
+            if (!key.engine.isCodexFamily) {
+                // 非 Codex 引擎没有目标面板：只读展示当前会话目标。
+                CrispCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("会话目标", style = SolTheme.typography.titleSmall, color = G.ink)
+                        Text(
+                            savedGoal.ifBlank { "尚未设置目标" },
+                            style = if (savedGoal.isBlank()) SolTheme.typography.bodySmall else SolTheme.typography.bodyMedium,
+                            color = if (savedGoal.isBlank()) G.inkSubtle else G.ink,
+                        )
+                        if (savedGoal.isNotBlank()) {
+                            Text("用 /goal <内容> 可更新目标。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        }
+                    }
+                }
+            }
             if (key.engine.isCodexFamily) {
                 val codex = app.conversations.codexFor(key.engine)
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("会话目标锚点", style = SolTheme.typography.titleSmall, color = G.ink)
+                        Text(
+                            "当前目标",
+                            style = SolTheme.typography.bodySmall,
+                            color = G.inkMuted,
+                        )
+                        Text(
+                            savedGoal.ifBlank { "尚未设置目标" },
+                            style = if (savedGoal.isBlank()) SolTheme.typography.bodySmall else SolTheme.typography.bodyMedium,
+                            color = if (savedGoal.isBlank()) G.inkSubtle else G.ink,
+                        )
                         GaliaisTextField(value = goalInput, onValueChange = { goalInput = it }, placeholder = "为当前长任务设定明确目标…")
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             PrimaryPillButton("保存目标", enabled = goalInput.isNotBlank(), onClick = {
                                 scope.launch {
                                     runCatching { codex.setGoal(key, goalInput) }
-                                        .onSuccess { app.conversations.notify("已更新会话目标") }
+                                        .onSuccess { savedGoal = goalInput; app.conversations.notify("已更新会话目标") }
                                         .onFailure { app.conversations.notify("设置目标失败：${it.message}") }
                                 }
                             })
@@ -962,7 +993,7 @@ fun MemoryAndGoalSheet(
                                 SecondaryPillButton("清除目标", onClick = {
                                     scope.launch {
                                         runCatching { codex.clearGoal(key) }
-                                            .onSuccess { goalInput = ""; app.conversations.notify("已清除会话目标") }
+                                            .onSuccess { goalInput = ""; savedGoal = ""; app.conversations.notify("已清除会话目标") }
                                             .onFailure { app.conversations.notify("清除失败：${it.message}") }
                                     }
                                 })
@@ -1013,25 +1044,26 @@ fun MemoryAndGoalSheet(
                 }
             }
         }
+
+        if (confirmReset) {
+            GaliaisConfirmDialog(
+                title = "重置 Codex 长期记忆？",
+                message = "此操作将清空所有已整合的跨会话记忆索引，不会删除对话记录。",
+                confirmText = "确认重置",
+                danger = true,
+                onConfirm = {
+                    confirmReset = false
+                    scope.launch {
+                        runCatching { app.conversations.codexFor(key.engine).resetMemory() }
+                            .onSuccess { app.conversations.notify("已重置 Codex 长期记忆") }
+                            .onFailure { app.conversations.notify("重置失败：${it.message}") }
+                    }
+                },
+                onDismiss = { confirmReset = false },
+            )
+        }
     }
 
-    if (confirmReset) {
-        GaliaisConfirmDialog(
-            title = "重置 Codex 长期记忆？",
-            message = "此操作将清空所有已整合的跨会话记忆索引，不会删除对话记录。",
-            confirmText = "确认重置",
-            danger = true,
-            onConfirm = {
-                confirmReset = false
-                scope.launch {
-                    runCatching { app.conversations.codexFor(key.engine).resetMemory() }
-                        .onSuccess { app.conversations.notify("已重置 Codex 长期记忆") }
-                        .onFailure { app.conversations.notify("重置失败：${it.message}") }
-                }
-            },
-            onDismiss = { confirmReset = false },
-        )
-    }
 }
 
 private val SUBAGENT_WS_RE = Regex("\\s+")

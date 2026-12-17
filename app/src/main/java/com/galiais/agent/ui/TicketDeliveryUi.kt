@@ -50,7 +50,7 @@ internal fun TicketDeliveryHost(app: GaliaisApplication, ticketId: String, onDis
         onDismiss = onDismiss,
         onShowDiff = { showDiff = true },
         onCheck = { preview, squash, file ->
-            if (file.isNotBlank() && ticket.repoCwd !in settings.trustedProjects) {
+            if (file.isNotBlank() && !settings.claudeAlwaysTrust && ticket.repoCwd !in settings.trustedProjects) {
                 askTrust = true
             } else {
                 scope.launch { app.superAgent.verifyTicket(ticketId, preview, squash, file) }

@@ -120,25 +120,26 @@ fun KnownHostsSheet(app: GaliaisApplication, onDismiss: () -> Unit) {
                 }
             }
         }
-    }
-    deleting?.let { entry ->
-        GaliaisConfirmDialog(
-            title = "移除此主机指纹？",
-            message = "下次连接将重新记录主机密钥。请先核对服务器身份，避免信任被替换的主机。",
-            confirmText = "移除",
-            danger = true,
-            confirmEnabled = !removing,
-            onConfirm = {
-                removing = true
-                scope.launch {
-                    try { app.envSsh.removeKnownHost(entry.id); deleting = null; nonce++ }
-                    catch (cancel: CancellationException) { throw cancel }
-                    catch (e: Exception) { error = e.message ?: "移除失败"; deleting = null }
-                    finally { removing = false }
-                }
-            },
-            onDismiss = { if (!removing) deleting = null },
-        )
+
+        deleting?.let { entry ->
+            GaliaisConfirmDialog(
+                title = "移除此主机指纹？",
+                message = "下次连接将重新记录主机密钥。请先核对服务器身份，避免信任被替换的主机。",
+                confirmText = "移除",
+                danger = true,
+                confirmEnabled = !removing,
+                onConfirm = {
+                    removing = true
+                    scope.launch {
+                        try { app.envSsh.removeKnownHost(entry.id); deleting = null; nonce++ }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (e: Exception) { error = e.message ?: "移除失败"; deleting = null }
+                        finally { removing = false }
+                    }
+                },
+                onDismiss = { if (!removing) deleting = null },
+            )
+        }
     }
 }
 

@@ -95,46 +95,47 @@ internal fun CustomSyntaxManagerSheet(
                 }
             }
         }
-    }
 
-    if (showImport) {
-        var jsonInput by remember {
-            mutableStateOf(
-                """{"id":"my_dsl","name":"MyDSL","extensions":["mydsl"],"lineComment":"//","keywords":["fn","let","return"],"types":["Int","Str"]}""",
+        if (showImport) {
+            var jsonInput by remember {
+                mutableStateOf(
+                    """{"id":"my_dsl","name":"MyDSL","extensions":["mydsl"],"lineComment":"//","keywords":["fn","let","return"],"types":["Int","Str"]}""",
+                )
+            }
+            var err by remember { mutableStateOf<String?>(null) }
+            GaliaisAlertDialog(
+                onDismissRequest = { showImport = false },
+                title = "导入声明式 JSON 语法",
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        GaliaisTextField(
+                            value = jsonInput,
+                            onValueChange = { jsonInput = it },
+                            label = { Text("JSON 语法定义") },
+                            maxLines = 10,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        err?.let { Text(it, color = G.danger, style = SolTheme.typography.labelSmall) }
+                    }
+                },
+                confirmButton = {
+                    CompactActionButton("校验并保存", primary = true, onClick = {
+                        runCatching {
+                            val saved = CustomSyntaxLoader.saveUserGrammar(syntaxDirs.first(), jsonInput)
+                            reload()
+                            saved
+                        }.onSuccess { g ->
+                            showImport = false
+                            app.conversations.notify("已加载语法：${g.name}")
+                        }.onFailure { err = it.message ?: "语法 JSON 无效" }
+                    })
+                },
+                dismissButton = { CompactActionButton("取消", ghost = true, onClick = { showImport = false }) },
             )
         }
-        var err by remember { mutableStateOf<String?>(null) }
-        GaliaisAlertDialog(
-            onDismissRequest = { showImport = false },
-            title = "导入声明式 JSON 语法",
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    GaliaisTextField(
-                        value = jsonInput,
-                        onValueChange = { jsonInput = it },
-                        label = { Text("JSON 语法定义") },
-                        maxLines = 10,
-                        shape = D.fieldShape,
-                        colors = galiaisTextFieldColors(),
-                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    err?.let { Text(it, color = G.danger, style = SolTheme.typography.labelSmall) }
-                }
-            },
-            confirmButton = {
-                CompactActionButton("校验并保存", primary = true, onClick = {
-                    runCatching {
-                        val saved = CustomSyntaxLoader.saveUserGrammar(syntaxDirs.first(), jsonInput)
-                        reload()
-                        saved
-                    }.onSuccess { g ->
-                        showImport = false
-                        app.conversations.notify("已加载语法：${g.name}")
-                    }.onFailure { err = it.message ?: "语法 JSON 无效" }
-                })
-            },
-            dismissButton = { CompactActionButton("取消", ghost = true, onClick = { showImport = false }) },
-        )
     }
+
 }

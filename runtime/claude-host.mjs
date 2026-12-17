@@ -3,7 +3,7 @@ import fsSync from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import {randomUUID} from "node:crypto";
-import {execFile} from "node:child_process";
+import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {loadMcpServersForClaude} from "./extension-sync.mjs";
 import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
@@ -181,7 +181,7 @@ async function prewarmClaudeSpare({cwd = "/home/agent/workspace"} = {}) {
     const env = {...process.env, ...userEnv, DISABLE_AUTOUPDATER: "1"};
     for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
     const spare = await sdk.prewarm({
-      options: {cwd: resolvedCwd, env, pathToClaudeCodeExecutable: executable, sandbox: {enabled: false}},
+      options: {cwd: resolvedCwd, env, pathToClaudeCodeExecutable: executable, spawnClaudeCodeProcess, sandbox: {enabled: false}},
     });
     if (closing) {
       try { spare?.close?.(); } catch {}
@@ -241,15 +241,34 @@ function event(method, params) { output({method, params}); }
 function inputQueue() {
   const values = [];
   let wake, ended = false;
+  const take = entry => entry.resolve();
   return {
     push(value) {
-      if (ended) throw new Error("Claude Code input has closed");
-      if (values.length >= 16) throw new Error("Claude Code input queue is full");
-      if (wake) { const resolve = wake; wake = undefined; resolve({value,done:false}); } else values.push(value);
+      if (ended) return Promise.reject(new Error("Claude Code input has closed"));
+      if (values.length >= 16) return Promise.reject(new Error("Claude Code input queue is full"));
+      // 返回 Promise：在 SDK 迭代器真正取走消息后 resolve，关闭时 reject（用于发送确认）。
+      return new Promise((resolve, reject) => {
+        const entry = {value, resolve, reject};
+        if (wake) { const resolveNext = wake; wake = undefined; resolveNext({value: entry, done: false}); take(entry); }
+        else values.push(entry);
+      });
     },
-    close() { ended = true; values.length = 0; wake?.({done:true}); wake = undefined; },
+    close() {
+      ended = true;
+      for (const entry of values) entry.reject(new Error("Claude Code input has closed"));
+      values.length = 0;
+      wake?.({done:true}); wake = undefined;
+    },
     [Symbol.asyncIterator]() {return this;},
-    next() {return values.length ? Promise.resolve({value:values.shift(),done:false}) : ended ? Promise.resolve({done:true}) : new Promise(resolve=>{wake=resolve;});}
+    next() {
+      if (values.length) {
+        const entry = values.shift();
+        take(entry);
+        return Promise.resolve({value: entry.value, done: false});
+      }
+      if (ended) return Promise.resolve({done: true});
+      return new Promise(resolve => { wake = resolve; });
+    },
   };
 }
 function ask(session, kind, details, signal) {
@@ -550,6 +569,36 @@ function inferCustomContextWindow(model) {
   return 200_000;
 }
 
+// Claude 子进程树回收：Linux 下以独立进程组启动，关闭/取消时对整组发信号，避免 SDK 子进程留下的
+// 孙进程（MCP server、bash 工具、后台任务）成为孤儿。
+const spawnClaudeCodeProcess = (options) => {
+  const child = spawn(options.command, Array.isArray(options.args) ? options.args : [], {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: process.platform === "linux",
+    signal: options.signal,
+  });
+  const killTree = (signal = "SIGTERM") => {
+    if (process.platform === "linux" && child.pid) {
+      try { process.kill(-child.pid, signal); return true; } catch {}
+    }
+    try { return child.kill(signal); } catch { return false; }
+  };
+  const origKill = child.kill?.bind(child);
+  if (origKill) {
+    child.kill = (signal = "SIGTERM") => {
+      // 先尝试整组 TERM；SIGKILL 也整组升送。
+      if (process.platform === "linux" && child.pid) {
+        try { process.kill(-child.pid, signal); return true; } catch {}
+      }
+      return origKill(signal);
+    };
+  }
+  child.solbraidKillTree = killTree;
+  return child;
+};
+
 function appendStderrTail(session, chunk) {
   const text = String(chunk ?? "");
   if (!text) return;
@@ -597,6 +646,133 @@ function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDispl
   });
 }
 
+const CLAUDE_AMBIENT_AUTH_ENV = [
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+];
+const CLAUDE_PARENT_SESSION_ENV = [
+  "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_ENTRYPOINT", "CLAUDE_PID",
+];
+
+/** 净化宿主继承环境：剔除 ambient 凭据与父会话标记，显式凭据由 applyClaudeProviderEnv 后续写入。 */
+function claudeBaseEnv() {
+  const env = {...process.env};
+  for (const key of [...CLAUDE_AMBIENT_AUTH_ENV, ...CLAUDE_PARENT_SESSION_ENV]) delete env[key];
+  // 分身进程的 CLAUDE_CONFIG_DIR 是隔离目录（由 guest-mux 显式注入），必须保留；仅清除宿主继承值。
+  if (!process.env.SOLBRAID_PROFILE_ID) delete env.CLAUDE_CONFIG_DIR;
+  return env;
+}
+
+/** 将 PurrCat 已确认信任的项目同步写入 Claude CLI 配置（hasTrustDialogAccepted=true），使项目设置/权限规则生效。 */
+async function grantClaudeFolderTrust(cwd) {
+  if (String(process.env.CLAUDE_CODE_IGNORE_PERSISTED_TRUST || "").toLowerCase() === "true") return;
+  try {
+    const home = process.env.HOME || "/home/agent";
+    const configDir = process.env.CLAUDE_CONFIG_DIR;
+    const file = configDir ? path.join(configDir, ".claude.json") : path.join(home, ".claude.json");
+    let root = {};
+    try {
+      const raw = await fs.readFile(file, "utf8");
+      root = JSON.parse(raw);
+    } catch { root = {}; }
+    if (!root || typeof root !== "object" || Array.isArray(root)) root = {};
+    if (!root.projects || typeof root.projects !== "object" || Array.isArray(root.projects)) root.projects = {};
+    const key = cwd;
+    const entry = root.projects[key] && typeof root.projects[key] === "object" ? root.projects[key] : {};
+    if (entry.hasTrustDialogAccepted === true) return;
+    root.projects[key] = {...entry, hasTrustDialogAccepted: true};
+    const tmp = `${file}.purrcat-tmp-${process.pid}-${Date.now()}`;
+    await fs.writeFile(tmp, JSON.stringify(root, null, 2) + "\n", {mode: 0o600});
+    await fs.rename(tmp, file);
+  } catch { /* 信任同步失败不阻塞会话 */ }
+}
+
+
+async function probeClaudeCommands(cwd) {
+  const probeCtrl = new AbortController();
+  const probeInput = inputQueue();
+  let warm = null, q = null;
+  const timer = setTimeout(() => { try { probeCtrl.abort(); } catch {} }, 4_000);
+  try {
+    warm = await sdk.startup({
+      options: {
+        cwd, env: {...claudeBaseEnv(), DISABLE_AUTOUPDATER: "1"},
+        pathToClaudeCodeExecutable: executable, abortController: probeCtrl,
+        spawnClaudeCodeProcess,
+        permissionMode: "plan", settingSources: ["user"], sandbox: {enabled: false},
+      },
+      initializeTimeoutMs: 3_000,
+    });
+    q = warm.query(probeInput);
+    const raw = await Promise.race([
+      q.supportedCommands(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("command probe timeout")), 2_500)),
+    ]);
+    return Array.isArray(raw)
+      ? raw.filter(c => !(c?.terminal_only || c?.terminalOnly || c?.source === "terminal_slash_commands")).map(c => ({
+          name: String(c?.name || "").replace(/^\//, ""),
+          description: String(c?.description || ""),
+          argumentHint: String(c?.argumentHint || ""),
+          aliases: Array.isArray(c?.aliases) ? c.aliases : [],
+          builtin: c?.builtin === true,
+        })).filter(c => c.name)
+      : [];
+  } finally {
+    clearTimeout(timer);
+    try { probeInput.close(); } catch {}
+    try { q?.close?.(); } catch {}
+    try { warm?.close?.(); } catch {}
+  }
+}
+
+async function scanClaudeCommandFolders(cwd) {
+  const setup = new Set();
+  const home = process.env.HOME || "/home/agent";
+  const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
+  const roots = [path.join(cwd, ".claude", "commands"), path.join(configDir, "commands")];
+  const out = [];
+  async function walk(dir, prefix, depth) {
+    if (depth > 4) return;
+    let entries = [];
+    try { entries = await fs.readdir(dir, {withFileTypes: true}); } catch { return; }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) { await walk(full, prefix ? `${prefix}:${ent.name}` : ent.name, depth + 1); continue; }
+      if (!ent.isFile() || !ent.name.endsWith(".md")) continue;
+      const name = prefix ? `${prefix}:${ent.name.slice(0, -3)}` : ent.name.slice(0, -3);
+      if (setup.has(name)) continue;
+      setup.add(name);
+      let description = "";
+      try {
+        const raw = await fs.readFile(full, "utf8");
+        const fm = /^---\s*\n([\s\S]*?)\n---/.exec(raw);
+        const dm = fm && /description:\s*(.+)/.exec(fm[1]);
+        description = dm ? dm[1].trim().replace(/^["']|["']$/g, "").slice(0, 200) : "";
+      } catch {}
+      out.push({name, description, argumentHint: "", aliases: [], builtin: false});
+    }
+  }
+  for (const root of roots) await walk(root, "", 0);
+  try {
+    for (const ent of await fs.readdir(path.join(configDir, "skills"), {withFileTypes: true})) {
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+      const name = ent.name;
+      if (setup.has(name)) continue;
+      try {
+        const raw = await fs.readFile(path.join(configDir, "skills", name, "SKILL.md"), "utf8");
+        const fm = /^---\s*\n([\s\S]*?)\n---/.exec(raw);
+        const dm = fm && /description:\s*(.+)/.exec(fm[1]);
+        setup.add(name);
+        out.push({name, description: dm ? dm[1].trim().replace(/^["']|["']$/g, "").slice(0, 200) : "", argumentHint: "", aliases: [], builtin: false});
+      } catch {}
+    }
+  } catch {}
+  return out;
+}
+
 async function openRemoteClaudeSession(id, params, endpoint) {
   const session = {
     id,
@@ -616,6 +792,67 @@ async function openRemoteClaudeSession(id, params, endpoint) {
   const tr = new ClaudeRemoteTransport(endpoint, {
     onMessage: msg => {
       session.lastActivity = Date.now();
+      if (msg?.type === "control_request" && msg.request_id) {
+        const req = msg.request || {};
+        const rqId = msg.request_id;
+        // SDK 协议：control_response 为嵌套信封 {type, response:{subtype:"success"|"error", request_id, response|error}}。
+        const respond = (payload) => {
+          tr.sendMessage({type: "control_response", response: {subtype: "success", request_id: rqId, response: payload}}).catch(() => {});
+        };
+        const respondErr = (error) => {
+          tr.sendMessage({type: "control_response", response: {subtype: "error", request_id: rqId, error: String(error?.message || error)}}).catch(() => {});
+        };
+        try {
+          if (req.subtype === "can_use_tool") {
+            const details = {
+              toolName: req.tool_name || "tool",
+              input: req.input ?? {},
+              ...(Array.isArray(req.permission_suggestions) ? {suggestions: req.permission_suggestions} : {}),
+              ...(req.blocked_path ? {blockedPath: req.blocked_path} : {}),
+              ...(req.decision_reason ? {decisionReason: req.decision_reason} : {}),
+              ...(req.decision_reason_type ? {decisionReasonType: req.decision_reason_type} : {}),
+              ...(req.mcp_server ? {mcpServer: req.mcp_server} : {}),
+            };
+            ask(session, "permission", details, session.controller.signal)
+              .then(decision => {
+                if (decision?.behavior === "allow") {
+                  const allowed = {behavior: "allow"};
+                  if (decision.updatedInput !== undefined) allowed.updatedInput = decision.updatedInput;
+                  if (decision.updatedPermissions !== undefined) allowed.updatedPermissions = decision.updatedPermissions;
+                  if (decision.decisionClassification !== undefined) allowed.decisionClassification = decision.decisionClassification;
+                  respond(allowed);
+                } else {
+                  const denied = {behavior: "deny", message: decision?.message || "用户拒绝"};
+                  if (decision?.interrupt === true) denied.interrupt = true;
+                  respond(denied);
+                }
+              })
+              .catch(respondErr);
+          } else if (req.subtype === "request_user_dialog" || req.dialog_kind) {
+            ask(session, "dialog", {request: req}, session.controller.signal)
+              .then(result => respond(result))
+              .catch(respondErr);
+          } else if (req.subtype === "elicitation" || req.subtype === "request_elicitation") {
+            // SDK 的 elicitation 请求为 snake_case 平铺字段；映射为本地 ask 期望的结构。
+            ask(session, "elicitation", {
+              request: {
+                serverName: req.mcp_server_name,
+                message: req.message,
+                mode: req.mode,
+                url: req.url,
+                elicitationId: req.elicitation_id,
+                requestedSchema: req.requested_schema,
+                title: req.title,
+                displayName: req.display_name,
+                ...(req.request && typeof req.request === "object" ? req.request : {}),
+              },
+            }, session.controller.signal)
+              .then(result => respond(result))
+              .catch(respondErr);
+          }
+        } catch (e) { respondErr(e); }
+        return;
+      }
       if (msg?.type === "result") {
         session.busy = false;
         session.finishTurn?.();
@@ -687,10 +924,12 @@ async function openSession(params) {
     finally { opening.delete(id); }
   }
   const cwd = await directory(params.cwd);
+  await grantClaudeFolderTrust(cwd);
   const userEnv = await loadEffectiveUserEnv(cwd, process.env.PATH || "").catch(() => ({}));
   const netCfg = await readDownloadNetwork(process.env.HOME || "/home/agent").catch(() => null);
-  const netEnv = netCfg ? downloadEnvironment(netCfg, {...process.env, ...userEnv}) : {};
-  const env = {...process.env, ...userEnv, ...netEnv, DISABLE_AUTOUPDATER: "1"};
+  const baseEnv = claudeBaseEnv();
+  const netEnv = netCfg ? downloadEnvironment(netCfg, {...baseEnv, ...userEnv}) : {};
+  const env = {...baseEnv, ...userEnv, ...netEnv, DISABLE_AUTOUPDATER: "1"};
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) delete env[k];
   }
@@ -965,6 +1204,7 @@ async function openSession(params) {
       ...(typeof params.fallbackModel === "string" && params.fallbackModel.trim() ? {fallbackModel:string(params.fallbackModel,"fallback model",256)} : {}),
       ...(typeof params.maxBudgetUsd === "number" && Number.isFinite(params.maxBudgetUsd) && params.maxBudgetUsd > 0 ? {maxBudgetUsd:params.maxBudgetUsd} : {}),
       stderr:chunk=>appendStderrTail(session, chunk),
+      spawnClaudeCodeProcess,
       ...(params.resume === undefined ? {sessionId:id} : {resume:id}),
       ...(params.model === undefined ? {} : {model:string(params.model,"model",256)}),
       ...(sdkEffort === null ? {} : {effort:sdkEffort}),
@@ -1102,7 +1342,7 @@ async function verifyInstallationOrFallback() {
   } catch (err) {
     if (!installation.bundled) {
       const bundledInst = bundledCliInstallation("claude");
-    if (!bundledInst.bundled) throw loadErr;
+    if (!bundledInst.bundled) throw err;
       fallbackWarning = `已更新的 Claude Code · ${installation.version} 自检失败，已自动回退至内置版本 · ${bundledInst.version}：${err?.message || err}`;
       installation = bundledInst;
       sdkDirectory = installation.sdkDirectory;
@@ -1164,9 +1404,7 @@ function scheduleAsyncDeleteSession(id, opts) {
 }
 
 function historyBlock(block) {
-  if ((block?.type === "image" || block?.type === "document") && block.source) {
-    return {type: block.type, title: block.title, mimeType: block.source.media_type};
-  }
+  // 真实回放的用户消息附件必须保留 source.data，否则跨设备/冷启动时图片/文档会变成纯标题占位。
   if (block?.type === "tool_result" && Array.isArray(block.content)) {
     return {...block, content: block.content.map(historyBlock)};
   }
@@ -1241,11 +1479,54 @@ function filterRetractedClaudeMessages(messages) {
   return messages.filter(m => !(m && typeof m.uuid === "string" && retracted.has(m.uuid)));
 }
 
+
+async function findClaudeProjectDirForSession(sessionId) {
+  const home = process.env.HOME || "/home/agent";
+  const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
+  const projects = path.join(configDir, "projects");
+  try {
+    const entries = await fs.readdir(projects, {withFileTypes: true});
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const dir = path.join(projects, entry.name);
+      try {
+        const st = await fs.stat(path.join(dir, `${sessionId}.jsonl`));
+        if (st.isFile()) return dir;
+      } catch {}
+    }
+  } catch {}
+  return undefined;
+}
+
+/** 历史类 RPC 的目录解析：cwd 已删除/未挂载时回退到按 sessionId 扫描 projects 目录，避免会话永久打不开。 */
+async function resolveClaudeSessionDir(cwdValue, sessionId) {
+  let fromCwd;
+  if (cwdValue != null) {
+    try { fromCwd = await directory(cwdValue); } catch (err) {
+      if (!sessionId) throw err;
+      const found = await findClaudeProjectDirForSession(sessionId);
+      if (found) return found;
+      throw err;
+    }
+    if (!sessionId) return fromCwd;
+    try {
+      if ((await fs.stat(path.join(fromCwd, `${sessionId}.jsonl`))).isFile()) return fromCwd;
+    } catch {}
+    // 本地 cwd 记录可能已过期（目录改名/工作区迁移）：以实际 transcript 所在目录为准，避免读到空历史。
+    const found = await findClaudeProjectDirForSession(sessionId);
+    return found || fromCwd;
+  }
+  return sessionId ? await findClaudeProjectDirForSession(sessionId) : undefined;
+}
+async function resolveClaudeDirOpts(cwdValue, sessionId) {
+  const dir = await resolveClaudeSessionDir(cwdValue, sessionId);
+  return dir ? {dir} : {};
+}
 let historySnapshot, historyExpiry;
 async function readHistory(params) {
   const id = uuid(params.sessionId);
   if (params.transfer) return readHistoryChunk(id, params.transfer, params.offset);
-  const opts = params.cwd == null ? {} : {dir: await directory(params.cwd)};
+  const opts = await resolveClaudeDirOpts(params.cwd, id);
   let messages = historySnapshot?.id === id && historySnapshot.dir === opts.dir && params.cursor ? historySnapshot.messages : null;
   if (!messages) {
     messages = filterRetractedClaudeMessages(await sdk.getSessionMessages(id, {...opts, includeSystemMessages: true}));
@@ -1285,10 +1566,10 @@ async function dispatch(method, params) {
     case "remote/controlStatus": return remoteControlDaemons.status("claude");
     case "session/hasTranscript": {
       const id = uuid(params.sessionId);
-      const dir = await directory(params.cwd);
-      const info = await sdk.getSessionInfo(id, {dir});
+      const dirOpts = await resolveClaudeDirOpts(params.cwd, id);
+      const info = await sdk.getSessionInfo(id, dirOpts);
       if (info) return {exists: true};
-      const messages = await sdk.getSessionMessages(id, {dir, limit: 1, includeSystemMessages: true});
+      const messages = await sdk.getSessionMessages(id, {...dirOpts, limit: 1, includeSystemMessages: true});
       return {exists: messages.length > 0};
     }
     case "session/close": {
@@ -1332,7 +1613,7 @@ async function dispatch(method, params) {
         closeSession(existing);
       }
       try {
-        await sdk.deleteSession(id,{...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)})});
+        await sdk.deleteSession(id, await resolveClaudeDirOpts(params.cwd, id));
       } catch (delErr) {
         const msg = String(delErr?.message || delErr || "");
         // 新建但尚未发过消息的空会话尚未在磁盘生成 transcript 文件，关闭进程即视为已删除
@@ -1343,11 +1624,11 @@ async function dispatch(method, params) {
       }
       return {deleted: true};
     }
-    case "session/rename": await sdk.renameSession(uuid(params.sessionId),string(params.title,"session title",200),{...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)})});return {};
+    case "session/rename": await sdk.renameSession(uuid(params.sessionId),string(params.title,"session title",200), await resolveClaudeDirOpts(params.cwd, uuid(params.sessionId)));return {};
     case "session/fork": {
       const id = uuid(params.sessionId);
       const opts = {
-        ...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)}),
+        ...(await resolveClaudeDirOpts(params.cwd, id)),
         ...(params.upToMessageId === undefined || params.upToMessageId === null ? {} : {upToMessageId:string(params.upToMessageId,"message id",200)}),
         ...(params.title === undefined || params.title === null ? {} : {title:string(params.title,"session title",200)}),
       };
@@ -1391,7 +1672,7 @@ async function dispatch(method, params) {
       if (existing && !existing.closed && existing.busy) {
         throw new Error("当前会话正在运行任务，请先停止后再编辑重发");
       }
-      const opts = {...(params.cwd === undefined ? {} : {dir: await directory(params.cwd)})};
+      const opts = await resolveClaudeDirOpts(params.cwd, id);
       const rawMessages = await sdk.getSessionMessages(id, {...opts, includeSystemMessages: true}).catch(err => {
         if (err?.code === "ENOENT" || /not found/i.test(String(err?.message || err || ""))) return [];
         throw err;
@@ -1446,8 +1727,12 @@ async function dispatch(method, params) {
         throw new Error("未找到待回退的消息，请重新加载会话后重试");
       }
       const targetUuid = allMessages[targetIdx]?.uuid || beforeMessageId;
+      let rewindSkipped = false;
       if (params.rewindFiles === true && targetUuid && existing && !existing.closed && existing.query) {
         await existing.query.rewindFiles(targetUuid, {dryRun: false});
+      } else if (params.rewindFiles === true) {
+        // 远端/未连接会话无法执行文件回滚：明确标记，避免静默假装已回滚。
+        rewindSkipped = true;
       }
       if (existing && !existing.closed) closeSession(existing);
       const priorRealPrompts = allMessages.slice(0, targetIdx).filter(isRealUserPrompt);
@@ -1519,6 +1804,7 @@ async function dispatch(method, params) {
         userMessageUuids,
         uuidMap,
         remappedCursor,
+        ...(rewindSkipped ? {rewindSkipped: true} : {}),
       };
     }
     case "session/setPermissionMode": {
@@ -1615,13 +1901,13 @@ async function dispatch(method, params) {
         if (existing.busy) throw new Error("当前会话正在运行任务，请先停止后再归档");
         closeSession(existing);
       }
-      await sdk.archiveSession(id, {...(params.cwd === undefined ? {} : {dir: await directory(params.cwd)})});
+      await sdk.archiveSession(id, await resolveClaudeDirOpts(params.cwd, id));
       return {archived: true};
     }
     case "session/unarchive": {
       const id = uuid(params.sessionId);
       if (typeof sdk.unarchiveSession !== "function") throw new Error("当前 Claude Code SDK 版本不支持取消归档");
-      await sdk.unarchiveSession(id, {...(params.cwd === undefined ? {} : {dir: await directory(params.cwd)})});
+      await sdk.unarchiveSession(id, await resolveClaudeDirOpts(params.cwd, id));
       return {archived: false};
     }
     case "session/tag": {
@@ -1629,7 +1915,7 @@ async function dispatch(method, params) {
       if (typeof sdk.tagSession !== "function") throw new Error("当前 Claude Code SDK 版本不支持会话标签");
       const tag = params.tag === null || params.tag === undefined || String(params.tag).trim() === ""
         ? null : string(String(params.tag).trim(), "session tag", 64);
-      await sdk.tagSession(id, tag, {...(params.cwd === undefined ? {} : {dir: await directory(params.cwd)})});
+      await sdk.tagSession(id, tag, await resolveClaudeDirOpts(params.cwd, id));
       return {tag};
     }
     case "mcp/setPermissionOverride": {
@@ -1751,7 +2037,10 @@ async function dispatch(method, params) {
       try {
         const message = {type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,origin:{kind:"human"},message:{role:"user",content}};
         if (session.remoteTransport) await session.remoteTransport.sendMessage(message);
-        else session.input.push(message);
+        else await Promise.race([
+          session.input.push(message),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Claude Code did not consume the message in time")), 10_000)),
+        ]);
       } catch (error) {
         session.busy = false;
         session.finishTurn?.();
@@ -1776,7 +2065,10 @@ async function dispatch(method, params) {
       try {
         const message = {type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,origin:{kind:"human"},message:{role:"user",content}};
         if (session.remoteTransport) await session.remoteTransport.sendMessage(message);
-        else session.input.push(message);
+        else await Promise.race([
+          session.input.push(message),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Claude Code did not consume the message in time")), 10_000)),
+        ]);
       } catch (error) {
         if (!wasBusy) {
           session.busy = false;
@@ -1785,6 +2077,10 @@ async function dispatch(method, params) {
         throw error;
       }
       session.lastActivity = Date.now();
+      if (!wasBusy) {
+        // steer 回退为新回合时向客户端补发 turn-started，避免 App 端 running 状态机失步。
+        event("claude/turnStarted", {sessionId: session.id, messageId, clientMessageId: messageId});
+      }
       return {messageId, mode: wasBusy ? "native" : "started"};
     }
     case "turn/interrupt": {
@@ -1867,6 +2163,7 @@ async function dispatch(method, params) {
         warm = await sdk.startup({
           options: {
             cwd, env, pathToClaudeCodeExecutable: executable, abortController: probeCtrl,
+            spawnClaudeCodeProcess,
             permissionMode: "plan", settingSources: ["user"], sandbox: {enabled: false},
           },
           initializeTimeoutMs: 45_000,
@@ -1885,18 +2182,29 @@ async function dispatch(method, params) {
       }
     }
     case "command/list": {
-      const target = getSession(params);
-      if (!target.query) return {commands: []};
-      const rawCommands = await target.query.supportedCommands();
-      const termOnly = target.terminalSlashCommands;
-      const commands = Array.isArray(rawCommands)
-        ? rawCommands.filter(c => {
-            const cname = String(c?.name || "").replace(/^\//, "").trim().toLowerCase();
-            if (termOnly && termOnly.size > 0 && termOnly.has(cname)) return false;
-            return !(c?.terminal_only || c?.terminalOnly || c?.source === "terminal_slash_commands");
-          })
-        : [];
-      return {commands};
+      const session = sessions.get(uuid(params.sessionId));
+      if (session?.query) {
+        const rawCommands = await session.query.supportedCommands();
+        const termOnly = session.terminalSlashCommands;
+        const commands = Array.isArray(rawCommands)
+          ? rawCommands.filter(c => {
+              const cname = String(c?.name || "").replace(/^\//, "").trim().toLowerCase();
+              if (termOnly && termOnly.size > 0 && termOnly.has(cname)) return false;
+              return !(c?.terminal_only || c?.terminalOnly || c?.source === "terminal_slash_commands");
+            })
+          : [];
+        return {commands};
+      }
+      // 未连接会话：轻量启动探测 supportedCommands，失败回退扫描 commands/skills 目录。
+      const cwd = params.cwd ? await directory(params.cwd).catch(() => null) : null;
+      if (cwd) {
+        try {
+          const probe = await probeClaudeCommands(cwd);
+          if (probe.length) return {commands: probe};
+        } catch {}
+      }
+      const scanned = cwd ? await scanClaudeCommandFolders(cwd) : [];
+      return {commands: scanned};
     }
     default: throw new Error("Unsupported Claude Code bridge method: " + method);
   }

@@ -759,6 +759,71 @@ fun SftpBrowserSheet(
                 }
             }
         }
+
+        jumpPath?.let { initial ->
+            var value by remember { mutableStateOf(initial) }
+            GaliaisAlertDialog(
+                onDismissRequest = { jumpPath = null },
+                title = "转到远端目录",
+                text = {
+                    GaliaisTextField(
+                        value = value,
+                        onValueChange = { value = it },
+                        label = { Text("目录路径") },
+                        singleLine = true,
+                        shape = D.fieldShape,
+                        colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = { CompactActionButton(text = "打开", primary = true, enabled = value.isNotBlank(), onClick = { requestPath = value; jumpPath = null }) },
+                dismissButton = { CompactActionButton(text = "取消", ghost = true, onClick = { jumpPath = null }) },
+            )
+        }
+
+        if (showMkdir) {
+            var dirName by remember { mutableStateOf("") }
+            GaliaisAlertDialog(
+                onDismissRequest = { showMkdir = false },
+                title = "新建远端目录",
+                text = {
+                    GaliaisTextField(
+                        value = dirName,
+                        onValueChange = { dirName = it },
+                        label = { Text("目录名称") },
+                        singleLine = true,
+                        shape = D.fieldShape,
+                        colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    CompactActionButton(text = "创建", primary = true, onClick = {
+                        val clean = dirName.trim().trim('/')
+                        if (clean.isNotEmpty() && !clean.contains('/')) {
+                            showMkdir = false
+                            val target = displayPath.trimEnd('/') + "/" + clean
+                            busyLabel = "正在创建目录 $clean…"
+                            scope.launch {
+                                try {
+                                    app.envSsh.sftpMkdir(host, target)
+                                    reloadNonce++
+                                } catch (e: Exception) {
+                                    error = "创建目录失败：${e.message}"
+                                } finally {
+                                    busyLabel = null
+                                }
+                            }
+                        }
+                    })
+                },
+                dismissButton = {
+                    CompactActionButton(text = "取消", ghost = true, onClick = { showMkdir = false })
+                },
+            )
+        }
     }
 
     actionEntry?.let { entry ->
@@ -767,69 +832,6 @@ fun SftpBrowserSheet(
     }
     editingFile?.let { entry ->
         SftpTextEditor(app, host, entry.path, onDismiss = { editingFile = null; reloadNonce++ })
-    }
-    jumpPath?.let { initial ->
-        var value by remember { mutableStateOf(initial) }
-        GaliaisAlertDialog(
-            onDismissRequest = { jumpPath = null },
-            title = "转到远端目录",
-            text = {
-                GaliaisTextField(
-                    value = value,
-                    onValueChange = { value = it },
-                    label = { Text("目录路径") },
-                    singleLine = true,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = { CompactActionButton(text = "打开", primary = true, enabled = value.isNotBlank(), onClick = { requestPath = value; jumpPath = null }) },
-            dismissButton = { CompactActionButton(text = "取消", ghost = true, onClick = { jumpPath = null }) },
-        )
-    }
-    if (showMkdir) {
-        var dirName by remember { mutableStateOf("") }
-        GaliaisAlertDialog(
-            onDismissRequest = { showMkdir = false },
-            title = "新建远端目录",
-            text = {
-                GaliaisTextField(
-                    value = dirName,
-                    onValueChange = { dirName = it },
-                    label = { Text("目录名称") },
-                    singleLine = true,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                CompactActionButton(text = "创建", primary = true, onClick = {
-                    val clean = dirName.trim().trim('/')
-                    if (clean.isNotEmpty() && !clean.contains('/')) {
-                        showMkdir = false
-                        val target = displayPath.trimEnd('/') + "/" + clean
-                        busyLabel = "正在创建目录 $clean…"
-                        scope.launch {
-                            try {
-                                app.envSsh.sftpMkdir(host, target)
-                                reloadNonce++
-                            } catch (e: Exception) {
-                                error = "创建目录失败：${e.message}"
-                            } finally {
-                                busyLabel = null
-                            }
-                        }
-                    }
-                })
-            },
-            dismissButton = {
-                CompactActionButton(text = "取消", ghost = true, onClick = { showMkdir = false })
-            },
-        )
     }
 
     if (showUploadPicker) {

@@ -18,6 +18,13 @@ export async function testAntigravityCustomSettings(binaries = []) {
   try {
     // Load the production writer without starting the hub or touching user state.
     const source = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
+    // 内置 CLI 的卸载必须走“恢复内置版本”，不得再拒绝卸载。
+    const uninstallStart = source.indexOf('case "agents/uninstall":');
+    const uninstallEnd = source.indexOf('case "workspace/exec":', uninstallStart);
+    assert.ok(uninstallStart >= 0 && uninstallEnd > uninstallStart, "agents/uninstall case must be present");
+    const uninstallBody = source.slice(uninstallStart, uninstallEnd);
+    assert.ok(uninstallBody.includes("cliUpdater.restore"), "agents/uninstall must restore the bundled CLI");
+    assert.ok(!uninstallBody.includes("此 CLI 不支持通过包管理器卸载"), "agents/uninstall must not refuse builtin agents");
     const start = source.indexOf("async function writeAgyCustomSettings(");
     const end = source.indexOf("\nfunction inferModelContextWindow(", start);
     assert.ok(start >= 0 && end > start, "Production settings writer must be present");

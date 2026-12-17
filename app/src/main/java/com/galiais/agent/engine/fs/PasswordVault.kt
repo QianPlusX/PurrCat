@@ -7,15 +7,20 @@ import org.json.JSONObject
 import java.io.File
 
 class PasswordVault(private val storageFile: File) {
-    private val initial = if (storageFile.exists()) JSONObject(storageFile.readText()) else JSONObject()
+    private val initial: JSONObject = if (storageFile.exists()) {
+        runCatching { JSONObject(storageFile.readText()) }.getOrElse {
+            // 坏文件留档后按空密码本启动，避免文件页解压入口因读取异常闪退。
+            runCatching { storageFile.renameTo(File(storageFile.parentFile, "${storageFile.name}.corrupt-${System.currentTimeMillis()}")) }
+            JSONObject()
+        }
+    } else JSONObject()
     private val state = MutableStateFlow(initial.optJSONArray("passwords")?.let { array ->
-        List(array.length()) { array.getString(it) }.distinct()
+        List(array.length()) { array.opt(it) as? String }.filterNotNull().filter { it.isNotEmpty() }.distinct()
     }.orEmpty())
     val passwords = state.asStateFlow()
 
     @Volatile
-    var lastMatchedPassword: String? = if (initial.isNull("lastMatchedPassword")) null
-        else initial.getString("lastMatchedPassword")
+    var lastMatchedPassword: String? = initial.optString("lastMatchedPassword").takeIf { it.isNotEmpty() }
         private set
 
     @Synchronized

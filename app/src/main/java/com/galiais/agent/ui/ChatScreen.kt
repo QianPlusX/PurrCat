@@ -11,6 +11,7 @@ import com.galiais.agent.ui.ds.SolTone
 import com.galiais.agent.ui.ds.rememberSolToneColors
 import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import androidx.compose.ui.semantics.paneTitle
+import kotlin.math.roundToInt
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import com.galiais.agent.engine.numberArtifactVersions
@@ -783,7 +784,7 @@ fun ChatScreen(
     }
     val overviewEdits = remember(diffHist.items, fileEdits) { diffHist.items + fileEdits }
     val cwd = state?.summary?.cwd
-    val needsTrust = key.engine.isClaudeFamily && cwd != null && cwd !in settings.trustedProjects
+    val needsTrust = key.engine.isClaudeFamily && cwd != null && !settings.claudeAlwaysTrust && cwd !in settings.trustedProjects
     val pluginDriverMissing = remember(key.engine.id, hostPlugins) {
         AgentCatalog.find(key.engine.id) == null && !app.conversations.hub.isInstalled(key.engine.id)
     }
@@ -854,9 +855,9 @@ fun ChatScreen(
             models
         }
     }
-    LaunchedEffect(key, runtime.ready, state?.loaded) {
+    LaunchedEffect(key, runtime.ready, state?.loaded, state?.commandsRevision) {
         if (!runtime.ready || state?.loaded != true) return@LaunchedEffect
-        kotlinx.coroutines.delay(440L)
+        kotlinx.coroutines.delay(if (state?.commandsRevision != 0) 0L else 440L)
         sessionUi.dynamicCommands = try { app.conversations.adapter(key.engine).commands(key) } catch (_: Exception) { emptyList() }
         if (hostPlugins.generationId.isEmpty()) {
             runCatching { app.extensions.refreshHostPlugins() }
@@ -1561,6 +1562,7 @@ fun ChatScreen(
     LaunchedEffect(key, list, settings.autoScroll) {
         var lastTotalCount = 0
         var lastTailId: String? = null
+        var lastTailItemSize = 0
         var lastViewportEnd = 0
         var wasRunning = false
         var settleUntilMs = 0L
@@ -1569,14 +1571,21 @@ fun ChatScreen(
             if (!timelineUi.initialPositioned || !settings.autoScroll || !sessionUi.followLatest || list.isScrollInProgress) return@snapshotFlow null
             val info = list.layoutInfo
             val lastVisible = info.visibleItemsInfo.lastOrNull()
-            Triple(
-                info.totalItemsCount,
-                lastVisible?.let { Triple(it.index, it.offset, it.size) },
-                info.viewportEndOffset - info.afterContentPadding,
+            // capped（最大高度）把整段 trace 收进单个 lazy item，流式新增不再增加 totalItemsCount，
+            // 因此额外携带尾项尺寸：尾项变高 = 新内容进了尾项。
+            val tailSize = if (lastVisible != null && lastVisible.index == info.totalItemsCount - 1) lastVisible.size else -1
+            Pair(
+                Triple(
+                    info.totalItemsCount,
+                    lastVisible?.let { Triple(it.index, it.offset, it.size) },
+                    info.viewportEndOffset - info.afterContentPadding,
+                ),
+                tailSize,
             )
         }.distinctUntilChanged().collectLatest { snap ->
             if (snap == null) return@collectLatest
-            val (totalCount, lastVis, viewportEnd) = snap
+            val (triple, tailSize) = snap
+            val (totalCount, lastVis, viewportEnd) = triple
             val viewportShrunk = lastViewportEnd > 0 && viewportEnd < lastViewportEnd - 1
             lastViewportEnd = viewportEnd
             val nowMs = android.os.SystemClock.uptimeMillis()
@@ -1589,10 +1598,13 @@ fun ChatScreen(
             val inSettleWindow = nowMs <= settleUntilMs
             val tailId = latestTailItemId
             val addedAtTail = totalCount > lastTotalCount && tailId != null && tailId != lastTailId
+            // 尾项尺寸增长同样算尾部新增：capped 模式 totalItemsCount 恒定，只能靠尺寸变化识别。
+            val tailGrew = tailSize >= 0 && tailSize > lastTailItemSize
             lastTotalCount = totalCount
             lastTailId = tailId
+            if (tailSize >= 0) lastTailItemSize = tailSize
             if (searchingMessages || totalCount <= 0) return@collectLatest
-            if (!currentRunning && !addedAtTail && !inSettleWindow && !viewportShrunk) return@collectLatest
+            if (!currentRunning && !addedAtTail && !tailGrew && !inSettleWindow && !viewportShrunk) return@collectLatest
             val lastIdx = totalCount - 1
             if (lastVis == null || lastVis.first < lastIdx) {
                 list.scrollToItem(lastIdx)
@@ -2029,45 +2041,39 @@ fun ChatScreen(
         }
     }
     fun runSlashCommand(cmd: SlashCommand) {
+        // 除插件命令与会话编排动作外，所有斜杠命令（含 /goal、/status、/cost 等）一律透传 CLI 执行，由 CLI 输出展示结果。
+        val action = cmd.localAction
         replaceDraft("")
-        when (cmd.localAction) {
-            "usage" -> ui.showUsageSheet = true
-            "context" -> ui.showContextSheet = true
-            "compact" -> app.conversations.compact(key)
-            "fork" -> forkConversation()
-            "queue", "tasks" -> ui.showQueueTasksSheet = true
-            "memory" -> ui.showMemoryGoalSheet = true
-            "agents" -> {
-                sessionUi.subagentInitialTarget = null
-                sessionUi.showSubagentsSheet = true
-            }
-            "reload" -> ui.showClaudeReloadSheet = true
-            "fast" -> {
-                if (key.engine.isCodexFamily) {
-                    val next = if (state?.serviceTier == "fast") null else "fast"
-                    app.conversations.setServiceTier(key, next)
-                    app.conversations.notify(if (next == "fast") "已开启快速服务档位" else "已切回默认服务档位")
-                } else if (key.engine.isClaudeFamily) {
-                    val next = state?.fastMode != true
-                    app.conversations.setFastMode(key, next)
-                    app.conversations.notify(if (next) "已开启快速模式" else "已关闭快速模式")
+        if (action != null && action.startsWith("hostplugin:")) {
+            val parts = action.removePrefix("hostplugin:").split(':', limit = 2)
+            if (parts.size == 2) {
+                scope.launch {
+                    try {
+                        val res = app.extensions.runHostPluginCommand(parts[0], parts[1], cwd = cwd, sessionId = key.id)
+                        when (res.kind) {
+                            "prompt" -> if (res.prompt.isNotBlank()) replaceDraft("${res.prompt} ")
+                            "artifact" -> if (res.content.isNotBlank()) {
+                                val artKind = ArtifactKind.fromMimeOrLang(res.artifactKind, res.artifactKind)
+                                sessionUi.studioEntry = StudioArtifactEntry(ChatArtifact(
+                                    id = "hostcmd:${parts[0]}:${parts[1]}",
+                                    identifier = "hostcmd-${parts[0]}-${parts[1]}",
+                                    title = res.title.ifBlank { "/${cmd.name}" },
+                                    kind = artKind,
+                                    language = artKind.extension,
+                                    content = res.content,
+                                ), parts[0])
+                            }
+                            else -> app.conversations.notify(res.message.ifBlank { "命令 /${cmd.name} 已执行" })
+                        }
+                    } catch (e: Exception) {
+                        app.conversations.notify("执行插件命令失败：${e.message}")
+                    }
                 }
             }
-            "rewind" -> {
-                val lastUser = state?.items.orEmpty()
-                    .filterIsInstance<TimelineItem.UserMessage>()
-                    .lastOrNull { app.conversations.isEditableUserMessage(it) }
-                if (lastUser == null) {
-                    app.conversations.notify("当前会话暂无可回退的消息")
-                } else {
-                    sessionUi.revertRewindClaudeFiles = false
-                    sessionUi.revertTarget = lastUser
-                }
-            }
-            "artifact" -> {
-                if (conversationArtifacts.isNotEmpty() || hasEarlierHistory) ui.showArtifactsDrawer = true
-                else app.conversations.notify("当前会话暂无产物")
-            }
+            return
+        }
+        // 客户端编排动作（CLI 无对应命令或语义不同）继续本地执行。
+        when (action) {
             "clear" -> {
                 val targetCwd = cwd ?: settings.defaultCwd
                 scope.launch {
@@ -2076,61 +2082,19 @@ fun ChatScreen(
                         .onFailure { app.conversations.notify("开启新会话失败：${it.message}") }
                 }
             }
-            "add-dir" -> ui.showAddDirDialog = true
-            "doctor" -> ui.showDiagnosticsSheet = true
-            "tui" -> {
-                app.settings.setConversationDraft(key.route, "")
-                launchNativeTui()
-            }
-            "plan" -> {
-                if (key.engine.isCodexFamily) {
-                    val next = if (effectiveCodexCollaborationMode(state?.collaborationMode, settings.codexCollaborationMode) == "plan") "default" else "plan"
-                    app.conversations.setCollaborationMode(key, next)
-                } else {
-                    val next = if (state?.permissionMode == "plan") "default" else "plan"
-                    app.conversations.setPermissionMode(key, next)
-                }
-            }
+            "fork" -> forkConversation()
             "archive" -> {
                 app.conversations.archive(key)
                 onBack()
             }
-            "review" -> ui.showReviewDialog = true
-            "diff" -> if (hasDiffs || hasEarlierHistory) ui.showDiffs = true else app.conversations.notify("当前会话还没有文件改动")
-            "preview" -> ui.showPreview = true
             "export" -> copyMarkdownArchive()
+            "tui" -> {
+                app.settings.setConversationDraft(key.route, "")
+                launchNativeTui()
+            }
             else -> {
-                val action = cmd.localAction
-                if (action != null && action.startsWith("hostplugin:")) {
-                    val parts = action.removePrefix("hostplugin:").split(':', limit = 2)
-                    if (parts.size == 2) {
-                        scope.launch {
-                            try {
-                                val res = app.extensions.runHostPluginCommand(parts[0], parts[1], cwd = cwd, sessionId = key.id)
-                                when (res.kind) {
-                                    "prompt" -> if (res.prompt.isNotBlank()) replaceDraft("${res.prompt} ")
-                                    "artifact" -> if (res.content.isNotBlank()) {
-                                        val artKind = ArtifactKind.fromMimeOrLang(res.artifactKind, res.artifactKind)
-                                        sessionUi.studioEntry = StudioArtifactEntry(ChatArtifact(
-                                            id = "hostcmd:${parts[0]}:${parts[1]}",
-                                            identifier = "hostcmd-${parts[0]}-${parts[1]}",
-                                            title = res.title.ifBlank { "/${cmd.name}" },
-                                            kind = artKind,
-                                            language = artKind.extension,
-                                            content = res.content,
-                                        ), parts[0])
-                                    }
-                                    else -> app.conversations.notify(res.message.ifBlank { "命令 /${cmd.name} 已执行" })
-                                }
-                            } catch (e: Exception) {
-                                app.conversations.notify("执行插件命令失败：${e.message}")
-                            }
-                        }
-                    }
-                } else {
-                    val pluginPrompt = action?.let { app.extensions.resolvePluginCommandPrompt(it) }
-                    replaceDraft(if (pluginPrompt != null) "$pluginPrompt " else "/${cmd.name} ")
-                }
+                val pluginPrompt = action?.let { app.extensions.resolvePluginCommandPrompt(it) }
+                replaceDraft(if (pluginPrompt != null) "$pluginPrompt " else "/${cmd.name} ")
             }
         }
     }
@@ -2166,29 +2130,24 @@ fun ChatScreen(
         if (pics.isEmpty() && composer.document == null && text.startsWith("/") && !text.contains('\n')) {
             val parts = text.removePrefix("/").trim().split(Regex("\\s+"), limit = 2)
             val cmdName = parts.firstOrNull().orEmpty().lowercase()
-            val cmdArg = parts.getOrNull(1)?.trim().orEmpty()
             val builtInMatch = builtInSlashCommands(key.engine).firstOrNull {
                 it.localAction != null && it.name.equals(cmdName, ignoreCase = true)
             }
-            if (builtInMatch != null) {
-                when {
-                    builtInMatch.localAction == "review" && cmdArg.isNotEmpty() -> {
-                        replaceDraft("")
-                        app.conversations.startReview(key, cmdArg)
-                        return
-                    }
-                    builtInMatch.localAction == "add-dir" && cmdArg.isNotEmpty() -> {
-                        replaceDraft("")
-                        scope.launch {
-                            runCatching { app.conversations.addAdditionalDirectory(key, cmdArg) }
-                                .onFailure { app.conversations.notify("附加目录失败：${it.message}") }
-                        }
-                        return
-                    }
-                    cmdArg.isEmpty() -> {
-                        runSlashCommand(builtInMatch)
-                        return
-                    }
+            // 除插件命令与客户端编排动作外，所有斜杠命令一律透传 CLI，由 CLI 执行（如 /goal、/status、/cost）。
+            val action = builtInMatch?.localAction
+            when {
+                action != null && action.startsWith("hostplugin:") -> {
+                    runSlashCommand(builtInMatch)
+                    return
+                }
+                action in setOf("clear", "fork", "archive", "export", "tui") -> {
+                    runSlashCommand(builtInMatch ?: SlashCommand(cmdName, ""))
+                    return
+                }
+                else -> {
+                    // 命令与参数原样发给 CLI。
+                    sendComposerDraft(doc = composer.document)
+                    return
                 }
             }
         }
@@ -2633,6 +2592,11 @@ fun ChatScreen(
                     .chatRightDrawerOpenGesture(agentsDrawerState),
             ) {
                 val readingSidePad = computeChatReadingHorizontalPaddingDp(maxWidth.value).dp
+                // 展开内容高度上限：null = 全部展开；百分比模式以聊天页实际高度为基准。
+                val expandedContentMaxHeight = chatExpandedMaxHeight(
+                    settings = settings,
+                    pageHeightDp = if (maxHeight != Dp.Unspecified && maxHeight.value.isFinite()) maxHeight.value.roundToInt() else 0,
+                )
                 val timelineCaptureLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
                 val progressiveGlassEnabled = settings.progressiveGlassChrome && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 val isTurnRunning = state?.running == true
@@ -2715,6 +2679,11 @@ fun ChatScreen(
                             anchorTurnOffsetsSink = timelineUi.anchorOffsets,
                             initialTraceChoices = migratedHandoff?.traceChoices ?: emptyMap(),
                             onTraceChoicesChanged = { latestTraceChoices.value = it },
+                            expandedContentMaxHeight = expandedContentMaxHeight,
+                            // 定高折叠区：手动滑离底部即暂停整页跟随，滑回底部自动恢复。
+                            onTraceFollowChange = { atBottom ->
+                                if (settings.autoScroll) sessionUi.followLatest = atBottom
+                            },
                         )
                     }
                 }
@@ -5314,6 +5283,9 @@ private fun ChatTimelineViewport(
     anchorTurnOffsetsSink: kotlinx.coroutines.flow.MutableStateFlow<Map<String, Int>>? = null,
     initialTraceChoices: Map<String, Boolean> = emptyMap(),
     onTraceChoicesChanged: ((Map<String, Boolean>) -> Unit)? = null,
+    expandedContentMaxHeight: androidx.compose.ui.unit.Dp? = null,
+    /** 定高折叠区滚动状态回报：true=在底部，false=手动滑到别处。 */
+    onTraceFollowChange: ((Boolean) -> Unit)? = null,
 ) {
     var traceChoices by rememberSaveable(conversationKey) { mutableStateOf(initialTraceChoices) }
     val latestOnTraceChoicesChanged by rememberUpdatedState(onTraceChoicesChanged)
@@ -5437,6 +5409,9 @@ private fun ChatTimelineViewport(
                     (traceChoices[block.id] ?: block.traceExpandedByDefault(expandByDefault)),
                 onTraceExpansionChange = onTraceExpansionChange,
                 actions = actions,
+                expandedContentMaxHeight = expandedContentMaxHeight,
+                // 定高折叠区：手动滑离底部即暂停整页跟随，滑回底部自动恢复。
+                onTraceFollowChange = onTraceFollowChange,
             )
         }
         anchorTurnOffsetsSink?.value = turnOffsets.toMap()

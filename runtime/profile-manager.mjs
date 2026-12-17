@@ -372,11 +372,17 @@ export async function extractPortableTranscript({baseEngineId, profileId, sessio
       const role = transcriptRole(obj.message?.role || obj.type);
       if (!role) continue;
       const content = obj.message?.content;
-      const text = typeof content === "string"
+      let text = typeof content === "string"
         ? content
         : Array.isArray(content)
           ? content.filter(b => b?.type === "text" && b.text).map(b => b.text).join("\n")
           : "";
+      if (Array.isArray(content)) {
+        // 工具调用只保留一行摘要，避免桥接交接丢失工具轨迹。
+        const tools = content.filter(b => b?.type === "tool_use" && b.name)
+          .map(b => `[工具] ${b.name}${b.input ? " " + JSON.stringify(b.input).slice(0, 120) : ""}`);
+        if (tools.length) text = (text.trim() ? text.trim() + "\n" : "") + tools.join("\n");
+      }
       if (text.trim()) turns.push({role, text: text.trim()});
     }
   } else if (baseEngineId === "codex") {
@@ -403,13 +409,17 @@ export async function extractPortableTranscript({baseEngineId, profileId, sessio
     }
   }
   let out = "";
+  let truncated = false;
   for (let i = turns.length - 1; i >= 0; i--) {
     const t = turns[i];
     const block = `[${t.role === "user" ? "User" : "Assistant"}]\n${t.text}\n\n`;
     out = block.slice(0, maxChars - out.length) + out;
-    if (out.length >= maxChars) break;
+    if (out.length >= maxChars) { truncated = true; break; }
   }
-  return {turns, summaryText: out.trim()};
+  const summaryText = truncated
+    ? `（较早对话已截断，仅含最近对话）\n\n${out.trim()}`
+    : out.trim();
+  return {turns, summaryText};
 }
 
 /**

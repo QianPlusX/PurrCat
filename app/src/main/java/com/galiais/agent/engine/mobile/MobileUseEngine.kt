@@ -4,6 +4,7 @@ import com.galiais.agent.BuildConfig.APP_NAME
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -300,6 +301,9 @@ class MobileUseEngine(
     @Volatile private var lastUiNodes: List<UiTreeNode> = emptyList()
     private val uiTreeDiff = MobileUiTreeDiff()
     @Volatile private var cachedDaemonRootOk: Boolean = false
+    /** 已尝试自动开启无障碍的 Shizuku UID，避免每次刷新状态重复写系统设置。 */
+    private val autoAccessibilityUid = AtomicInteger(Int.MIN_VALUE)
+    private val autoAccessibilityFailures = AtomicInteger(0)
 
     private val config: MobileUseConfig get() = settings.state.value.mobileUse
     private val runtimeMode: String get() = settings.state.value.effectiveRuntimeMode
@@ -336,7 +340,71 @@ class MobileUseEngine(
         val snap = computeStatus()
         statusFlow.value = snap
         scheduleRecordingSweep(snap)
+        scheduleAccessibilityAutoEnable(snap)
         return snap
+    }
+
+    /**
+     * 用户打开「通过 Shizuku 开启无障碍」后，Shizuku 就绪时自动写入系统设置开启内置无障碍服务。
+     * 同一个 Shizuku UID 只自动尝试一次，失败最多重试 3 次，避免刷新状态时反复写系统设置。
+     */
+    private fun scheduleAccessibilityAutoEnable(snap: MobileUseStatus) {
+        if (!config.enableAccessibilityViaShizuku) return
+        if (!snap.shizukuAlive || !snap.shizukuGranted) return
+        if (snap.accessibilityConnected || snap.accessibilitySettingEnabled) return
+        val uid = snap.shizukuUid
+        while (true) {
+            val previous = autoAccessibilityUid.get()
+            if (previous == uid) return
+            if (autoAccessibilityUid.compareAndSet(previous, uid)) break
+        }
+        selfBuildScope.launch {
+            runCatching { applyAccessibilityViaShizuku(enable = true) }
+                .onSuccess { onNotify("已通过 Shizuku 开启无障碍服务") }
+                .onFailure {
+                    if (autoAccessibilityFailures.incrementAndGet() < MAX_AUTO_ACCESSIBILITY_ATTEMPTS) {
+                        autoAccessibilityUid.set(Int.MIN_VALUE)
+                    }
+                }
+        }
+    }
+
+    /**
+     * 通过 Shizuku 写入系统安全设置，开启或停用内置无障碍服务。
+     *
+     * - 开启：把内置无障碍组件并入 `enabled_accessibility_services` 并打开 `accessibility_enabled`；
+     * - 停用：移除该组件；列表变空时同时关闭总开关，仍有其他服务时保留用户已启用的服务。
+     */
+    suspend fun applyAccessibilityViaShizuku(enable: Boolean): String {
+        val st = shizuku.refreshStatus()
+        check(st.ready) { "Shizuku 未就绪，请先启动 Shizuku 并在「设置 → 手机操控」中授权" }
+        val component = ComponentName(app, SolbraidAccessibilityService::class.java).flattenToString()
+        val current = AccessibilityShizukuController.parseEnabledServices(
+            shizuku.exec(AccessibilityShizukuController.readScript(), 10).stdout,
+        )
+        val alreadyEnabled = current.any { AccessibilityShizukuController.serviceKey(it) == AccessibilityShizukuController.serviceKey(component) }
+        if (!enable && !alreadyEnabled) {
+            return "无障碍服务当前未启用，无需关闭"
+        }
+        val script = if (enable) {
+            AccessibilityShizukuController.buildEnableScript(component, current)
+        } else {
+            AccessibilityShizukuController.buildDisableScript(component, current)
+        }
+        val res = shizuku.exec(script, 20)
+        check(res.exitCode == 0) { "Shizuku 写入系统设置失败：${res.stdout.trim().ifBlank { "退出码 ${res.exitCode}" }}" }
+        val after = AccessibilityShizukuController.parseEnabledServices(
+            shizuku.exec(AccessibilityShizukuController.readScript(), 10).stdout,
+        )
+        val nowEnabled = after.any { AccessibilityShizukuController.serviceKey(it) == AccessibilityShizukuController.serviceKey(component) }
+        if (enable) {
+            check(nowEnabled) { "Shizuku 已写入系统设置，但系统未启用无障碍服务" }
+            autoAccessibilityFailures.set(0)
+            return "已通过 Shizuku 开启无障碍服务"
+        }
+        check(!nowEnabled) { "Shizuku 已写入系统设置，但无障碍服务仍在启用列表中" }
+        autoAccessibilityFailures.set(0)
+        return "已通过 Shizuku 关闭无障碍服务"
     }
 
     private fun isRootEffectivelyAvailable(): Boolean {
@@ -562,10 +630,8 @@ class MobileUseEngine(
                         }
                         return@withActiveDriver executeOnDisplay(backend, liveConfig, act, params)
                     }
-                    check(act == "files" || (act == "device" && opLower in setOf("", "telemetry", "info")) ||
-                        (act == "app" && opLower in setOf("list", "info", "extract_apk"))) {
-                        "此操作会使用当前设备环境。请在手机操控设置中选择「控制当前屏幕」。"
-                    }
+                    // 后台屏模式不再做操作白名单：非 UI 操作直接走原生/特权通道执行。
+                    // 安全性仍由 isHighRiskConfirm 用户确认、HARD_DENY_PACKAGES 与敏感读取决策兜底。
                 }
                 if (act == "app") {
                     val explicitAppPkg = if (opLower == "launch") {
@@ -2176,5 +2242,10 @@ class MobileUseEngine(
                 throw error
             }
         }
+    }
+
+    private companion object {
+        /** 自动开启无障碍的最大重试次数，避免反复写系统设置。 */
+        const val MAX_AUTO_ACCESSIBILITY_ATTEMPTS = 3
     }
 }

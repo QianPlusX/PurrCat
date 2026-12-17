@@ -37,6 +37,8 @@ data class MobileUseConfig(
     val allowHostShell: Boolean = false,
     val allowNotifications: Boolean = false,
     val allowForeground: Boolean = false,
+    /** 是否由 Shizuku 写入系统安全设置自动开启内置无障碍服务，免去手动进入系统无障碍设置页。 */
+    val enableAccessibilityViaShizuku: Boolean = false,
 ) {
     fun validated(): MobileUseConfig {
         require(preferredBackend in MOBILE_BACKEND_OPTIONS) { "请选择有效的手机操控驱动模式" }
@@ -64,6 +66,7 @@ data class MobileUseConfig(
         .put("allowHostShell", allowHostShell)
         .put("allowNotifications", allowNotifications)
         .put("allowForeground", allowForeground)
+        .put("enableAccessibilityViaShizuku", enableAccessibilityViaShizuku)
 
     companion object {
         fun fromJson(raw: String?): MobileUseConfig {
@@ -90,6 +93,7 @@ data class MobileUseConfig(
                     allowHostShell = obj.optBoolean("allowHostShell", false),
                     allowNotifications = obj.optBoolean("allowNotifications", false),
                     allowForeground = obj.optBoolean("allowForeground", false),
+                    enableAccessibilityViaShizuku = obj.optBoolean("enableAccessibilityViaShizuku", false),
                 )
             } catch (_: Exception) {
                 MobileUseConfig()

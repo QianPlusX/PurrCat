@@ -85,6 +85,138 @@ export function isAgyModelCatalogError(text) {
   return /failed\s+to\s+construct\s+executor[\s\S]*unknown\s+model\s+key|unknown\s+model\s+key\s+MODEL_[A-Z0-9_]+|failed\s+to\s+get\s+model\s+(?:config|infos)|failed\s+to\s+get\s+load\s+code\s+assist\s+response|ACP_MODEL_CATALOG_UNAVAILABLE|模型目录初始化失败|模型配置未加载/i.test(clean);
 }
 
+const AGY_QUOTA_NOTICE_LEAD = /^⚠️? (?:(?:Individual|Third-party|Weekly) quota reached|(?:5-hour|Weekly) (?:third-party )?(?:(?:usage|quota) )?limit reached|(?:Third-party (?:usage|quota)|Usage|Quota) limit reached|You have exhausted your (?:quota|capacity) on this model|Your organization's prepaid balance is insufficient)\b/;
+const AGY_QUOTA_WORDS = /(?:individual|third-party|weekly) quota reached|exhausted your (?:quota|capacity) on this model|RESOURCE_EXHAUSTED|exceeded your current quota|quota exceeded for|(?:(?:5-hour|weekly) (?:third-party )?|(?:usage|quota) )limit reached|prepaid balance is insufficient/i;
+const AGY_RETRY_NOTICE_RE = /^️?\s*⚠️? Model produced invalid output\.\s*$/;
+const AGY_MEDIA_BUDGET_RE = /^(?:️?\s*)?⚠️? ?agent executor error: [^\n]*?\bmediaresolve: request inline media budget exceeded\b/;
+const AGY_EXECUTOR_API_ERROR_RE = /^(?:agent executor error: [^\n]*?Error (\d{3}), Message: ([^\n]*?)), Status: ([A-Z_]+)(?:, Details: ([^\n]*))?$/;
+const AGY_MISSING_PLAN_MODEL_RE = /^(?:⚠️? )?failed to construct executor: plan model not specified(?:; you must specify a valid model)?$/;
+const AGY_KEY_REASON_RE = /\breason:API_KEY_[A-Z_]+|"reason"[ \t]*:[ \t]*"API_KEY_[A-Z_]+"/;
+const AGY_VERIFICATION_REASON_RE = /\breason:VALIDATION_REQUIRED\b|"reason"[ \t]*:[ \t]*"VALIDATION_REQUIRED"/;
+const AGY_HTTP_403_RE = /\(403\)|\b(?:Error|code|status|HTTP) 403\b|"code"[ \t]*:[ \t]*403\b/i;
+const AGY_PERMISSION_DENIED_RE = /\bPERMISSION_DENIED\b/;
+const AGY_PREDICTION_PERMISSION_RE = /(?<![A-Za-z0-9._-])aiplatform\.endpoints\.predict(?![A-Za-z0-9._-])/;
+
+/** Antigravity 配额耗尽通知（账号/模型额度用尽），不可重试，直接提示用户。 */
+export function isAgyQuotaNotice(text) {
+  const s = String(text || "").trim();
+  if (!s || s.length > 2048 || s.includes("\n")) return false;
+  return AGY_QUOTA_NOTICE_LEAD.test(s);
+}
+
+/** Antigravity 1.5+ 空回复重试提示（会反复输出），可重试。 */
+export function isAgyRetryNotice(text) {
+  const s = String(text || "").trim();
+  if (!s || s.length > 200) return false;
+  return AGY_RETRY_NOTICE_RE.test(s);
+}
+
+export function isAgyMediaBudgetError(text) {
+  const s = String(text || "").trim();
+  if (!s || s.length > 16384) return false;
+  return AGY_MEDIA_BUDGET_RE.test(s);
+}
+
+export function isAgyCorruptedThoughtSignature(text) {
+  const s = String(text || "");
+  return s.includes("Corrupted thought signature") && /\b(?:INVALID_ARGUMENT|code 400|Error 400)\b/.test(s);
+}
+
+export function isAgyVerificationError(text) {
+  const s = String(text || "");
+  if (!s || s.length > 16384) return false;
+  return AGY_PERMISSION_DENIED_RE.test(s) && AGY_VERIFICATION_REASON_RE.test(s);
+}
+
+export function isAgyPredictionPermissionDenied(text) {
+  const s = String(text || "");
+  if (!s || s.length > 16384) return false;
+  return AGY_PREDICTION_PERMISSION_RE.test(s) && AGY_HTTP_403_RE.test(s) && AGY_PERMISSION_DENIED_RE.test(s) &&
+    !AGY_VERIFICATION_REASON_RE.test(s) && !AGY_KEY_REASON_RE.test(s);
+}
+
+/** Antigravity 原生会话已损坏/丢失（重建失败、缺计划模型、占位模型键、思考签名损坏、媒体预算超限），需新建会话续聊。 */
+export function isAgySessionLostNotice(text) {
+  const s = String(text || "").trim();
+  if (!s) return false;
+  if (AGY_MEDIA_BUDGET_RE.test(s)) return true;
+  if (AGY_MISSING_PLAN_MODEL_RE.test(s)) return true;
+  if (/\bunknown model key MODEL_PLACEHOLDER_[A-Za-z0-9_]+\b/.test(s)) return true;
+  if (s.includes("Failed to rebuild agent: ")) return true;
+  if (isAgyCorruptedThoughtSignature(s)) return true;
+  return false;
+}
+
+export function isAgyQuotaWords(text) {
+  return AGY_QUOTA_WORDS.test(String(text || ""));
+}
+
+/** 把 Antigravity 原始错误改写为用户可读提示；非已知格式返回 null。 */
+export function formatAgyErrorNotice(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return null;
+  const notice = raw.replace(/^⚠️? ?/, "");
+  if (isAgyVerificationError(notice)) return "需要完成 Google 账号验证（Verification Required），请先在浏览器中验证该账号后重试。";
+  if (isAgyMediaBudgetError(raw)) {
+    const m = /\bexceeds limit (\d{1,15})$/.exec(raw);
+    const n = m ? Number(m[1]) : 0;
+    const v = Math.round((n / 1048576) * 10) / 10;
+    const mib = n >= 1048576 ? `${Number.isInteger(v) ? v.toFixed(0) : v} MiB` : "";
+    const limitText = mib.endsWith("MiB") ? `${mib} 上限` : "单次请求上限";
+    return `本会话中的图片或视频超过 Antigravity ${limitText}。请新建会话继续（需保留此前上下文时手动粘贴摘要）。`;
+  }
+  if (/\bunknown model key MODEL_PLACEHOLDER_[A-Za-z0-9_]+\b/.test(notice) || AGY_MISSING_PLAN_MODEL_RE.test(raw)) {
+    return "Antigravity 丢失了模型列表，请重新发送消息以重启并继续此会话。";
+  }
+  if (isAgyCorruptedThoughtSignature(notice)) {
+    return "Antigravity 会话上下文已损坏（Corrupted thought signature），已尝试重建会话，请重新发送。";
+  }
+  if (notice.includes("Failed to rebuild agent: ")) {
+    return "Antigravity 会话已失效（Failed to rebuild agent），已尝试新建会话继续。";
+  }
+  if (isAgyPredictionPermissionDenied(notice)) {
+    return "Google 拒绝了 Antigravity 的预测权限（403 aiplatform.endpoints.predict），请检查账号权限或项目配置。";
+  }
+  if (isAgyQuotaNotice(raw)) {
+    return `Antigravity 配额已用尽：${notice}`;
+  }
+  const m = AGY_EXECUTOR_API_ERROR_RE.exec(notice);
+  if (m) {
+    const [lead, code, rawMessage, status, details] = m;
+    const message = rawMessage.trim();
+    if (status === "PERMISSION_DENIED" && details && AGY_VERIFICATION_REASON_RE.test(details)) {
+      return "需要完成 Google 账号验证（Verification Required），请先在浏览器中验证该账号后重试。";
+    }
+    if (details && AGY_KEY_REASON_RE.test(details)) {
+      return `Google 拒绝了 API Key：${message || status}`;
+    }
+    if (!message) return `Google 返回错误 ${code}（${status}）。`;
+    const suffix = details ? `\nStatus: ${status}\nDetails: ${details}` : `\nStatus: ${status}`;
+    return `${lead}\n${message}${suffix}`;
+  }
+  return null;
+}
+
+/** 从 ACP prompt RPC 错误对象（含 data 字段）提取 Antigravity 失败分类。 */
+export function agyPromptErrorDetail(error) {
+  if (!error) return undefined;
+  let dataWords = "";
+  if (error.data !== undefined && error.data !== null) {
+    try { dataWords = typeof error.data === "string" ? error.data : JSON.stringify(error.data); } catch {}
+  }
+  const combined = dataWords && error.message ? `${dataWords}\n${error.message}` : (dataWords || String(error.message || ""));
+  if (isAgyVerificationError(combined)) {
+    return {kind: "verification", message: "需要完成 Google 账号验证（Verification Required），请先在浏览器中验证该账号后重试。"};
+  }
+  if (isAgyQuotaWords(combined)) {
+    return {kind: "quota", message: `Antigravity 配额已用尽：${String(error.message || "").slice(0, 300)}`};
+  }
+  if (isAgyPredictionPermissionDenied(combined)) {
+    return {kind: "predictionPermissionDenied", message: "Google 拒绝了 Antigravity 的预测权限（403 aiplatform.endpoints.predict），请检查账号权限或项目配置。"};
+  }
+  return undefined;
+}
+
 export function isSocketPermissionOrNetworkBlocked(errorOrMessage) {
   if (!errorOrMessage) return false;
   if (typeof errorOrMessage === "object") {
@@ -203,6 +335,10 @@ export function extractHttpStatusFromSoftError(text) {
 export function isSoftNetworkReply(text) {
   const clean = String(text || "").trim();
   if (!clean || clean.length > 420) return false;
+  if (isAgyRetryNotice(clean)) return true;
+  if (isAgyMediaBudgetError(clean)) return false;
+  if (isAgyQuotaNotice(clean)) return false;
+  if (isAgyCorruptedThoughtSignature(clean)) return false;
   // Antigravity 在锁屏/后台断网期间冷启动会丢失内存模型表，并将以下单行错误以软回复形式输出；
   // 必须用行首锚定，避免误拦截正常解释该报错的对话回复。
   if (/^(?:⚠\uFE0F?\s*)?(?:(?:error|rpc\s+error|internal\s+error)\s*[:：]\s*)?(?:failed\s+to\s+construct\s+executor\b[\s\S]*unknown\s+model\s+key|unknown\s+model\s+key\s+MODEL_[A-Z0-9_]+|failed\s+to\s+get\s+model\s+(?:config|infos)|failed\s+to\s+get\s+load\s+code\s+assist\s+response)/i.test(clean)) {
@@ -228,6 +364,13 @@ export function isSoftAgentErrorReply(text) {
   const clean = String(text || "").trim();
   if (!clean || clean.length > 4000) return false;
   if (isSoftNetworkReply(clean)) return true;
+  if (isAgyQuotaNotice(clean)) return true;
+  if (isAgyMediaBudgetError(clean)) return true;
+  if (isAgySessionLostNotice(clean)) return true;
+  if (isAgyVerificationError(clean) || isAgyPredictionPermissionDenied(clean)) return true;
+  if (/^(?:⚠️?\s*)?(?:Agent execution error: failed to create Gemini client:|API key not valid\.)/i.test(clean)) return true;
+  if (/^(?:⚠️?\s*)?Agent connection was lost and could not be re-established:/i.test(clean)) return true;
+  if (/^(?:⚠️?\s*)?(?:request failed \(code 4\d{2}\)|request failed with status 4\d{2}|request failed with empty body \(code 4\d{2}\))/i.test(clean)) return true;
   const startsWithWarning = /^⚠\uFE0F?(?:[ \t]|$|[A-Z0-9_])/i.test(clean);
   if (startsWithWarning) {
     const isBareWarning = clean.startsWith("⚠") && !clean.startsWith("⚠\uFE0F");
@@ -287,6 +430,13 @@ export function isRetryableAcpError(errorOrMessage) {
   if (!msg) return false;
   if (/用户中断|cancelled|canceled|会话已停止|会话已删除/i.test(msg)) return false;
   if (isAgyModelCatalogError(msg)) return true;
+  if (typeof errorOrMessage === "object" && errorOrMessage.isSoftError) {
+    // 软错误以调用方给出的 retryable 为准，不再按正文里的 400/403 等字样二次否决。
+    return Boolean(errorOrMessage.retryable);
+  }
+  if (isAgyRetryNotice(msg)) return true;
+  if (isAgySessionLostNotice(msg) || isAgyMediaBudgetError(msg) || isAgyQuotaNotice(msg) || isAgyQuotaWords(msg)) return false;
+  if (isAgyVerificationError(msg) || isAgyPredictionPermissionDenied(msg)) return false;
   if (NON_RETRYABLE_ACP_ERROR_RE.test(msg)) {
     return false;
   }
@@ -631,14 +781,43 @@ export class AcpDriver {
       }
     }
 
-    const rl = createInterface({input: child.stdout, crlfDelay: Infinity});
-    rl.on("line", line => {
+    // 有界按行分帧：单行超过 31MiB 直接跳过，避免超长 JSON 撑爆内存。
+    const MAX_ACP_LINE = 31 * 1024 * 1024;
+    let lineParts = [], lineBytes = 0, skipping = false;
+    const onLine = line => {
       if (this.closed || this.child !== child) return;
       const trimmed = line.trim();
       if (!trimmed || !trimmed.startsWith("{")) return;
       let msg;
       try { msg = JSON.parse(trimmed); } catch { return; }
       this.handleMessage(msg);
+    };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf("\n", start);
+        if (nl < 0) {
+          if (!skipping) {
+            const piece = chunk.slice(start);
+            lineBytes += Buffer.byteLength(piece, "utf8");
+            if (lineBytes > MAX_ACP_LINE) { lineParts = []; lineBytes = 0; skipping = true; }
+            else lineParts.push(piece);
+          }
+          return;
+        }
+        const piece = chunk.slice(start, nl);
+        if (!skipping) {
+          lineBytes += Buffer.byteLength(piece, "utf8");
+          if (lineBytes > MAX_ACP_LINE) { lineParts = []; lineBytes = 0; }
+          else {
+            lineParts.push(piece);
+            onLine(lineParts.join("").replace(/\r$/, ""));
+          }
+        }
+        lineParts = []; lineBytes = 0; skipping = false;
+        start = nl + 1;
+      }
     });
 
     child.stderr.setEncoding("utf8");
@@ -683,15 +862,21 @@ export class AcpDriver {
     if (!this.child || this.closed || !this.child.stdin.writable) {
       throw new Error(`${this.manifest.name || this.agentId} 进程未运行`);
     }
+    const frame = JSON.stringify(obj) + "\n";
+    if (this.child.stdin.writableLength + Buffer.byteLength(frame) > 62 * 1024 * 1024) {
+      throw new Error("ACP 写队列超过上限");
+    }
     this.lastActivity = Date.now();
-    this.child.stdin.write(JSON.stringify(obj) + "\n");
+    this.child.stdin.write(frame);
   }
 
   request(method, params, timeoutMs = 120_000) {
+    if (this.pending.size >= 128) return Promise.reject(new Error(`ACP 待处理请求过多：${method}`));
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        try { this.notify("$/cancel_request", {id}); } catch {}
         reject(new Error(`ACP 请求超时：${method}`));
       }, timeoutMs);
       this.pending.set(id, {resolve, reject, timer});
@@ -1014,12 +1199,59 @@ export class AcpDriver {
     if (method === "session/update") {
       const sessionId = params.sessionId || "";
       const update = params.update || params;
+      // 根会话里 <childUuid>: 前缀的 toolCallId 归属到子会话，避免污染主会话工具列表。
+      if (typeof update?.toolCallId === "string" && update.toolCallId.includes(":")) {
+        const [childUuid, ...rest] = update.toolCallId.split(":");
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(childUuid) &&
+            childUuid.toLowerCase() !== String(sessionId).toLowerCase()) {
+          const owned = {...update, toolCallId: rest.join(":"), childSessionId: childUuid};
+          this.touchPromptWatchers(sessionId, owned);
+          this.onEvent({agentId: this.agentId, sessionId, kind: "acp-update", update: owned});
+          return;
+        }
+      }
       this.touchPromptWatchers(sessionId, update);
       this.onEvent({agentId: this.agentId, sessionId, kind: "acp-update", update});
-    } else {
-      this.touchPromptWatchers(params.sessionId || "");
-      this.onEvent({agentId: this.agentId, sessionId: params.sessionId || "", kind: "raw", method, params});
+      return;
     }
+    // Antigravity 子会话上报：转成带 child 归属的 acp-update。
+    if (method === "antigravity/session/child_update" && params && typeof params === "object") {
+      const rootSessionId = params.rootSessionId || this.sessionId || "";
+      const childSessionId = params.childSessionId || "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(childSessionId || "")) &&
+          !String(childSessionId || "").trim()) {
+        return;
+      }
+      if (params.type === "status") {
+        const stateRaw = String(params.state || "working").toLowerCase();
+        const state = ["working", "idle", "completed", "failed", "stopped"].includes(stateRaw) ? stateRaw : "working";
+        this.onEvent({
+          agentId: this.agentId,
+          sessionId: rootSessionId,
+          kind: "acp-child-status",
+          childSessionId,
+          label: String(params.label || ""),
+          state,
+          started: params.started === true,
+          tokens: Number(params.tokens) || 0,
+          error: state === "failed" ? String(params.error || "") : "",
+        });
+        return;
+      }
+      if (params.type === "update" && params.update && typeof params.update === "object") {
+        // 子会话的 tool_call 更新映射为根会话工具卡（带 childSessionId 归属），消息/思考/计划等内部更新不污染主时间线。
+        const su = String(params.update.sessionUpdate || "");
+        if (su === "tool_call" || su === "tool_call_update") {
+          const update = {...params.update, childSessionId};
+          this.touchPromptWatchers(rootSessionId, update);
+          this.onEvent({agentId: this.agentId, sessionId: rootSessionId, kind: "acp-update", update});
+        }
+        return;
+      }
+      return;
+    }
+    this.touchPromptWatchers(params.sessionId || "");
+    this.onEvent({agentId: this.agentId, sessionId: params.sessionId || "", kind: "raw", method, params});
   }
 
   async authenticate(methodId) {

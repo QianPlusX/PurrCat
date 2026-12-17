@@ -102,7 +102,7 @@ internal fun isProtected(file: File): Boolean {
     val p = file.path
     if (file.toPath().any { it.toString().startsWith(".solbraid-stage-") }) return true
     if (listOf("/proc", "/sys", "/dev", "/data/misc/keystore").any { file.inside(File(it)) }) return true
-    return Regex("""^/data/(?:data|user(?:_de)?/\d+)/com\.galiais\.agent(?:\.acceptance)?/(?:shared_prefs|databases|no_backup|files/(?:mcp-tokens\.json|mobile-server))(?:/|$)""").containsMatchIn(p)
+    return Regex("""^/data/(?:data|user(?:_de)?/\d+)/com\.galiais\.agent(?:\.acceptance)?/(?:shared_prefs|databases|no_backup|files/(?:mcp-tokens\.json|archive-passwords\.json|remote-mounts\.json|mobile-server))(?:/|$)""").containsMatchIn(p)
 }
 
 class McpAclStore(private val storageFile: File) {

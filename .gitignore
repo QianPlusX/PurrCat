@@ -3,6 +3,8 @@
 /**/build/
 /local.properties
 /downloads/
+# magpie 网关二进制 107 MB，超过 GitHub 单文件 100 MB 上限；构建前从本地或发布附件放入。
+/app/src/main/assets/magpie/
 /dist/
 /vendor/
 /.agent-notes/

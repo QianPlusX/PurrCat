@@ -44,7 +44,9 @@ class MobileServerAndMcpTest {
         store.removeRule("outer")
         store.addRule(PathAclRule("root", "/", PathAccessMode.READ_WRITE))
         for (path in listOf("/proc/kcore", "/data/data/com.galiais.agent/shared_prefs/t.xml",
-            "/data/user/0/com.galiais.agent/files/mcp-tokens.json", settings.path)) {
+            "/data/user/0/com.galiais.agent/files/mcp-tokens.json",
+            "/data/user/0/com.galiais.agent/files/archive-passwords.json",
+            "/data/user/0/com.galiais.agent/files/remote-mounts.json", settings.path)) {
             assertFalse(path, store.evaluatePath(path, false).allowed)
         }
         store.saveConfig(store.config.copy(rules = listOf(PathAclRule("no", "/", PathAccessMode.DENY))))

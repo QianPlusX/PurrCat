@@ -608,7 +608,10 @@ internal fun approvalScopeOptions(request: PendingRequest): List<ApprovalScopeOp
             }
         }
         is PendingRequest.ToolApproval -> {
-            if (!request.engine.isCodexFamily && !request.engine.isClaudeFamily && request.permissionOptions.isNotEmpty()) {
+            if (request.permissionOptions.any { it.id == "acceptForSession" || it.kind == "allow_session" }) {
+                add(ApprovalScopeOption("本会话始终允许",
+                    "本次及之后同类 MCP 工具调用不再询问。", Decision.AllowForSession))
+            } else if (!request.engine.isCodexFamily && !request.engine.isClaudeFamily && request.permissionOptions.isNotEmpty()) {
                 request.permissionOptions.filter { it.kind == "allow_always" }.forEach { option ->
                     add(ApprovalScopeOption(option.name, "持续授权 · ${request.toolName}\n${option.name}",
                         Decision.Answers(mapOf("optionId" to listOf(option.id)))))
@@ -691,6 +694,9 @@ private fun DecisionButtonsRow(
                         SecondaryPillButton(allowLabel, enabled = dwellReady, onClick = { onDecision(Decision.Allow) })
                     } else {
                         PrimaryPillButton(allowLabel, enabled = dwellReady, onClick = { onDecision(Decision.Allow) })
+                    }
+                    if (request.permissionOptions.any { it.id == "acceptForSession" || it.kind == "allow_session" }) {
+                        SecondaryPillButton(if (dwellReady) "本会话始终允许" else "确认中…", enabled = dwellReady, onClick = { onDecision(Decision.AllowForSession) })
                     }
                     SecondaryPillButton(if (request.isExitPlanMode) "继续修改" else "拒绝", onClick = onOpenDeny, danger = true)
                 }

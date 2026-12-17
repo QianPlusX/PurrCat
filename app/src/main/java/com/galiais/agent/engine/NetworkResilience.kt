@@ -10,6 +10,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal const val MAX_AGENT_NETWORK_RETRIES = 10
 
+/** 非网络类轮次失败后的自动重试：最多 5 次，每次间隔 5 秒。 */
+internal const val MAX_AGENT_FAILURE_RETRIES = 5
+internal const val AGENT_FAILURE_RETRY_DELAY_MS = 5_000L
+
 internal val AGENT_NETWORK_RETRY_DELAYS_MS: LongArray = longArrayOf(
     2_000L, 4_000L, 7_000L, 10_000L, 15_000L,
     22_000L, 30_000L, 40_000L, 50_000L, 60_000L,
@@ -17,6 +21,9 @@ internal val AGENT_NETWORK_RETRY_DELAYS_MS: LongArray = longArrayOf(
 
 internal const val NETWORK_CONTINUATION_PROMPT =
     "上一轮请求因网络波动中断，请直接从中断处继续完成上一条用户请求，严禁重复已完成的推理、步骤或已输出的回复内容。"
+
+internal const val FAILURE_CONTINUATION_PROMPT =
+    "上一轮请求执行失败，请直接继续完成上一条用户请求，严禁重复已完成的推理、步骤或已输出的回复内容。"
 
 internal const val PAUSE_RESUME_CONTINUATION_PROMPT =
     "任务已恢复，请直接从刚才暂停的位置继续执行并完成上一条用户请求，严禁重复已完成的推理、步骤或已输出的内容。"
@@ -28,6 +35,7 @@ internal fun isSyntheticNetworkContinuationPrompt(text: String?): Boolean {
     val s = text?.trim().orEmpty()
     return s.startsWith("上一轮请求因网络波动中断，请直接从中断处继续完成上一条用户请求") ||
         s.startsWith("上一轮请求在流式传输或生成大工具调用时连接中断") ||
+        s.startsWith("上一轮请求执行失败，请直接继续完成上一条用户请求") ||
         s.startsWith("任务已恢复，请直接从刚才暂停的位置继续执行并完成上一条用户请求")
 }
 
@@ -320,6 +328,127 @@ private val SOFT_WARNING_ERROR_DETAIL_RE = Regex(
 )
 private val SOFT_WARNING_BARE_ZH_ERROR_RE = Regex("""失败|错误|异常|超时|不可用|受限|不支持|配额|额度|限流|无权限|未授权|已过期|被拒绝""")
 
+private val AGY_QUOTA_NOTICE_LEAD_RE = Regex(
+    """^⚠️? (?:(?:Individual|Third-party|Weekly) quota reached|(?:5-hour|Weekly) (?:third-party )?(?:(?:usage|quota) )?limit reached|(?:Third-party (?:usage|quota)|Usage|Quota) limit reached|You have exhausted your (?:quota|capacity) on this model|Your organization's prepaid balance is insufficient)\b""",
+)
+private val AGY_QUOTA_WORDS_RE = Regex(
+    """(?:individual|third-party|weekly) quota reached|exhausted your (?:quota|capacity) on this model|RESOURCE_EXHAUSTED|exceeded your current quota|quota exceeded for|(?:(?:5-hour|weekly) (?:third-party )?|(?:usage|quota) )limit reached|prepaid balance is insufficient""",
+    RegexOption.IGNORE_CASE,
+)
+private val AGY_RETRY_NOTICE_RE = Regex("""^️?\s*⚠️? Model produced invalid output\.\s*$""")
+private val AGY_MEDIA_BUDGET_RE = Regex("""^(?:️?\s*)?⚠️? ?agent executor error: [^\n]*?\bmediaresolve: request inline media budget exceeded\b""")
+private val AGY_EXECUTOR_API_ERROR_RE = Regex(
+    """^(?:⚠️? )?(agent executor error: [^\n]*?Error (\d{3}), Message: ([^\n]*?)), Status: ([A-Z_]+)(?:, Details: ([^\n]*))?$""",
+)
+private val AGY_MISSING_PLAN_MODEL_RE = Regex("""^(?:⚠️? )?failed to construct executor: plan model not specified(?:; you must specify a valid model)?$""")
+private val AGY_PLACEHOLDER_MODEL_KEY_RE = Regex("""\bunknown model key MODEL_PLACEHOLDER_[A-Za-z0-9_]+\b""")
+private val AGY_KEY_REASON_RE = Regex("""\breason:API_KEY_[A-Z_]+|"reason"\s*:\s*"API_KEY_[A-Z_]+"""")
+private val AGY_VERIFICATION_REASON_RE = Regex("""\breason:VALIDATION_REQUIRED\b|"reason"\s*:\s*"VALIDATION_REQUIRED"""")
+private val AGY_HTTP_403_RE = Regex("""\(403\)|\b(?:Error|code|status|HTTP) 403\b|"code"\s*:\s*403\b""", RegexOption.IGNORE_CASE)
+private val AGY_PERMISSION_DENIED_RE = Regex("""\bPERMISSION_DENIED\b""")
+private val AGY_PREDICTION_PERMISSION_RE = Regex("""(?<![A-Za-z0-9._-])aiplatform\.endpoints\.predict(?![A-Za-z0-9._-])""")
+private val AGY_TURN_FAILURE_LEAD_RE = Regex(
+    """^(?:⚠️?\s*)?(?:Agent execution error: failed to create Gemini client:|API key not valid\.|Agent connection was lost and could not be re-established:|request failed \(code 4\d{2}\)|request failed with status 4\d{2}|request failed with empty body \(code 4\d{2}\))""",
+)
+
+/** Antigravity 配额耗尽通知（账号/模型额度用尽），不可重试，直接提示用户。 */
+internal fun isAgyQuotaNotice(text: String?): Boolean {
+    val s = text?.trim().orEmpty()
+    if (s.isEmpty() || s.length > 2048 || s.contains('\n')) return false
+    return AGY_QUOTA_NOTICE_LEAD_RE.containsMatchIn(s)
+}
+
+/** Antigravity 1.5+ 空回复重试提示，可重试。 */
+internal fun isAgyRetryNotice(text: String?): Boolean {
+    val s = text?.trim().orEmpty()
+    if (s.isEmpty() || s.length > 200) return false
+    return AGY_RETRY_NOTICE_RE.containsMatchIn(s)
+}
+
+internal fun isAgyMediaBudgetError(text: String?): Boolean {
+    val s = text?.trim().orEmpty()
+    if (s.isEmpty() || s.length > 16384) return false
+    return AGY_MEDIA_BUDGET_RE.containsMatchIn(s)
+}
+
+internal fun isAgyCorruptedThoughtSignature(text: String?): Boolean {
+    val s = text.orEmpty()
+    return s.contains("Corrupted thought signature") && Regex("""\b(?:INVALID_ARGUMENT|code 400|Error 400)\b""").containsMatchIn(s)
+}
+
+internal fun isAgyVerificationError(text: String?): Boolean {
+    val s = text.orEmpty()
+    if (s.isEmpty() || s.length > 16384) return false
+    return AGY_PERMISSION_DENIED_RE.containsMatchIn(s) && AGY_VERIFICATION_REASON_RE.containsMatchIn(s)
+}
+
+internal fun isAgyPredictionPermissionDenied(text: String?): Boolean {
+    val s = text.orEmpty()
+    if (s.isEmpty() || s.length > 16384) return false
+    return AGY_PREDICTION_PERMISSION_RE.containsMatchIn(s) && AGY_HTTP_403_RE.containsMatchIn(s) &&
+        AGY_PERMISSION_DENIED_RE.containsMatchIn(s) &&
+        !AGY_VERIFICATION_REASON_RE.containsMatchIn(s) && !AGY_KEY_REASON_RE.containsMatchIn(s)
+}
+
+/** Antigravity 原生会话已损坏/丢失（重建失败、缺计划模型、占位模型键、思考签名损坏、媒体预算超限），需新建会话续聊。 */
+internal fun isAgySessionLostNotice(text: String?): Boolean {
+    val s = text?.trim().orEmpty()
+    if (s.isEmpty()) return false
+    if (AGY_MEDIA_BUDGET_RE.containsMatchIn(s)) return true
+    if (AGY_MISSING_PLAN_MODEL_RE.containsMatchIn(s)) return true
+    if (AGY_PLACEHOLDER_MODEL_KEY_RE.containsMatchIn(s)) return true
+    if (s.contains("Failed to rebuild agent: ")) return true
+    if (isAgyCorruptedThoughtSignature(s)) return true
+    return false
+}
+
+/** 把 Antigravity 原始错误改写为用户可读提示；非已知格式返回 null。 */
+internal fun formatAgyErrorNotice(text: String?): String? {
+    val raw = text?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    val notice = raw.replace(Regex("""^⚠️? ?"""), "")
+    if (isAgyVerificationError(notice)) return "需要完成 Google 账号验证（Verification Required），请先在浏览器中验证该账号后重试。"
+    if (isAgyMediaBudgetError(raw)) {
+        val m = Regex("""\bexceeds limit (\d{1,15})$""").find(raw)
+        val bytes = m?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val mibValue = Math.round(bytes / 1048576.0 * 10) / 10.0
+        val mib = if (bytes >= 1048576L && mibValue == Math.floor(mibValue)) "${mibValue.toLong()} MiB" else if (bytes >= 1048576L) "$mibValue MiB" else ""
+        val limitText = if (mib.isNotEmpty()) "$mib 上限" else "单次请求上限"
+        return "本会话中的图片或视频超过 Antigravity ${limitText}。请新建会话继续（需保留此前上下文时手动粘贴摘要）。"
+    }
+    if (AGY_PLACEHOLDER_MODEL_KEY_RE.containsMatchIn(notice) || AGY_MISSING_PLAN_MODEL_RE.containsMatchIn(raw)) {
+        return "Antigravity 丢失了模型列表，请重新发送消息以重启并继续此会话。"
+    }
+    if (isAgyCorruptedThoughtSignature(notice)) {
+        return "Antigravity 会话上下文已损坏（Corrupted thought signature），已尝试重建会话，请重新发送。"
+    }
+    if (notice.contains("Failed to rebuild agent: ")) {
+        return "Antigravity 会话已失效（Failed to rebuild agent），已尝试新建会话继续。"
+    }
+    if (isAgyPredictionPermissionDenied(notice)) {
+        return "Google 拒绝了 Antigravity 的预测权限（403 aiplatform.endpoints.predict），请检查账号权限或项目配置。"
+    }
+    if (isAgyQuotaNotice(raw)) return "Antigravity 配额已用尽：$notice"
+    val m = AGY_EXECUTOR_API_ERROR_RE.matchEntire(notice)
+    if (m != null) {
+        val lead = m.groupValues[1]
+        val code = m.groupValues[2]
+        val message = m.groupValues[3].trim()
+        val status = m.groupValues[4]
+        val details = m.groups[5]?.value
+        if (status == "PERMISSION_DENIED" && details != null && AGY_VERIFICATION_REASON_RE.containsMatchIn(details)) {
+            return "需要完成 Google 账号验证（Verification Required），请先在浏览器中验证该账号后重试。"
+        }
+        if (details != null && AGY_KEY_REASON_RE.containsMatchIn(details)) {
+            return "Google 拒绝了 API Key：${message.ifEmpty { status }}"
+        }
+        if (message.isEmpty()) return "Google 返回错误 $code（$status）。"
+        val suffix = if (details != null) "\nStatus: $status\nDetails: $details" else "\nStatus: $status"
+        return "$lead\n$message$suffix"
+    }
+    return null
+}
+
 /** 去除 Antigravity / ACP 错误消息前导的 `⚠` 符号，避免与红色错误卡片自带的告警图标重复。 */
 internal fun stripSoftErrorPrefix(text: String): String =
     text.trim().replace(SOFT_WARNING_PREFIX_RE, "").trim()
@@ -328,6 +457,9 @@ internal fun stripSoftErrorPrefix(text: String): String =
 internal fun isSoftAgentErrorMessage(text: String?): Boolean {
     val clean = text?.trim().orEmpty()
     if (clean.isEmpty() || clean.length > 4000) return false
+    if (isAgyQuotaNotice(clean) || isAgyMediaBudgetError(clean) || isAgySessionLostNotice(clean) || isAgyRetryNotice(clean)) return true
+    if (isAgyVerificationError(clean) || isAgyPredictionPermissionDenied(clean)) return true
+    if (clean.length <= 16384 && AGY_TURN_FAILURE_LEAD_RE.containsMatchIn(clean)) return true
     if (SOFT_WARNING_START_RE.containsMatchIn(clean)) {
         val isBareWarning = clean.startsWith("⚠") && !clean.startsWith("⚠\uFE0F")
         val body = stripSoftErrorPrefix(clean)
@@ -676,9 +808,19 @@ internal fun clearTransientNetworkFocusIfPresent(repo: ConversationRepository, k
 internal fun isRetryableAgentNetworkError(message: String?): Boolean {
     val text = message?.trim().orEmpty()
     if (text.isEmpty()) return false
+    // Antigravity 专属分类优先：配额/会话损坏/会话丢失/验证/预测权限均已由上层专门处理，不当作普通网络波动重试。
+    if (isAgyRetryNotice(text) || isAgyModelCatalogErrorText(text)) return true
+    if (isAgyQuotaNotice(text) || AGY_QUOTA_WORDS_RE.containsMatchIn(text)) return false
+    if (isAgySessionLostNotice(text) || isAgyMediaBudgetError(text) || isAgyVerificationError(text) || isAgyPredictionPermissionDenied(text)) return false
     // 明确属于鉴权/计费/上下文超限/参数错误/用户主动取消的错误绝不自动重试。
     if (NON_RETRYABLE_ERROR_RE.containsMatchIn(text)) return false
     return RETRYABLE_NETWORK_ERROR_RE.containsMatchIn(text)
+}
+
+internal fun isAgyModelCatalogErrorText(text: String?): Boolean {
+    val s = text?.trim().orEmpty()
+    if (s.isEmpty()) return false
+    return Regex("""failed\s+to\s+construct\s+executor[\s\S]*unknown\s+model\s+key|unknown\s+model\s+key\s+MODEL_[A-Z0-9_]+|failed\s+to\s+get\s+model\s+(?:config|infos)|failed\s+to\s+get\s+load\s+code\s+assist\s+response|ACP_MODEL_CATALOG_UNAVAILABLE|模型目录初始化失败|模型配置未加载""", RegexOption.IGNORE_CASE).containsMatchIn(s)
 }
 
 internal fun needsNetworkRecoveryWait(message: String?): Boolean {

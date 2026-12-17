@@ -110,6 +110,13 @@
     "archive": "official-plan-0.41.0.tgz",
     "sha256": "00db35367a7c07c371cf222fa7c7f2a8ccf14e54f9dd262ba3d4cc705380c5bf"
   },
+  "magpie": {
+    "version": "0.1.6435",
+    "binary": "magpie/magpie-linux-arm64",
+    "abi": "arm64-v8a",
+    "size": 112525472,
+    "sha256": "4d9a417761cdfe3373b2733163b290ea4b5428fd9a99518b9fe75f5fd2f745b5"
+  },
   "terminal": [
     {
       "name": "@xterm/xterm",
@@ -171,6 +178,8 @@
     "launch-claude-proot.sh",
     "launch-gateway.sh",
     "launch-gateway-proot.sh",
+    "launch-magpie-proot.sh",
+    "launch-magpie.sh",
     "launch-agent-hub.sh",
     "launch-agent-hub-proot.sh",
     "claude-host.mjs",

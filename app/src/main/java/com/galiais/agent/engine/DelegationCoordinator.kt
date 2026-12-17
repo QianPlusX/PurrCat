@@ -187,7 +187,7 @@ internal fun shouldAutoApproveDelegation(
     resolvedCwd: String,
     sessionAutoApproved: Boolean,
 ): Boolean {
-    if (AgentCatalog.baseEngineOf(target.id) == "claude" && resolvedCwd !in settings.trustedProjects) return false
+    if (AgentCatalog.baseEngineOf(target.id) == "claude" && !settings.claudeAlwaysTrust && resolvedCwd !in settings.trustedProjects) return false
     if (sessionAutoApproved) return true
     return isParentInFullAccessMode(from, parentState, settings)
 }
@@ -304,7 +304,7 @@ internal fun resolveDelegationLaunchConfig(
         sameEngineAsParent -> when (target.id) {
             "codex" -> parentState?.approvalPolicy ?: settings.approvalPolicy
             "claude" -> when (val mode = parentState?.permissionMode ?: "default") {
-                "bypassPermissions" -> if (resolvedCwd in settings.trustedProjects) mode else "default"
+                "bypassPermissions" -> if (settings.claudeAlwaysTrust || resolvedCwd in settings.trustedProjects) mode else "default"
                 "auto" -> if (provider.isNullOrEmpty() && matchesParentModel) mode else "default"
                 else -> mode
             }
@@ -312,7 +312,7 @@ internal fun resolveDelegationLaunchConfig(
         }
         isParentInFullAccessMode(from, parentState, settings) -> when (target.id) {
             "codex" -> "never"
-            "claude" -> if (resolvedCwd in settings.trustedProjects) "bypassPermissions" else "default"
+            "claude" -> if (settings.claudeAlwaysTrust || resolvedCwd in settings.trustedProjects) "bypassPermissions" else "default"
             else -> "bypass"
         }
         else -> if (target == EngineKind.CODEX) "on-request" else "default"
@@ -1011,8 +1011,10 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             val cwd = request.cwd ?: repo.settings.state.value.defaultCwd
             // 只有这次人工确认可建立新信任；自动批准不能恢复被用户撤销的信任。
             val trustedProjects = repo.settings.state.value.trustedProjects
-            validateDelegationTrust(launch.target, cwd, trustedProjects, entry.allowTrust)?.let { error(it) }
-            if (launch.target == EngineKind.CLAUDE && cwd !in trustedProjects) {
+            if (!repo.settings.state.value.claudeAlwaysTrust) {
+                validateDelegationTrust(launch.target, cwd, trustedProjects, entry.allowTrust)?.let { error(it) }
+            }
+            if (launch.target == EngineKind.CLAUDE && !repo.settings.isProjectTrusted(cwd)) {
                 repo.settings.trust(cwd)
             }
             val child = resolveOrCreateChild(parent, entry, cwd)
@@ -1111,7 +1113,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             check(isTargetAvailable(launch.target)) { "目标 Agent 已停用" }
             validateDelegationProvider(repo.settings.state.value, launch.target, launch.providerId)?.let { error(it) }
             if (launch.target == EngineKind.CLAUDE) {
-                check(cwd in repo.settings.state.value.trustedProjects) { "项目已取消信任，请重新确认" }
+                check(repo.settings.isProjectTrusted(cwd)) { "项目已取消信任，请重新确认" }
             }
             val result = repo.executionJournal.execute(child, "委派", cwd,
                 id = fingerprint("delegate", parent.engine.id, parent.id, entry.itemId, request.task),
@@ -1119,7 +1121,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                     check(!entry.invalidated && !entry.cancelling && repo.settings.state.value.delegationEnabled &&
                         isTargetAvailable(launch.target)) { "委派授权已失效" }
                     validateDelegationProvider(repo.settings.state.value, launch.target, launch.providerId)?.let { error(it) }
-                    if (launch.target.isClaudeFamily) check(cwd in repo.settings.state.value.trustedProjects) { "项目信任已撤销" }
+                    if (launch.target.isClaudeFamily) check(repo.settings.isProjectTrusted(cwd)) { "项目信任已撤销" }
                 }) { repo.adapter(launch.target).runTask(child, request.task) }
             ensureRunActive(entry)
             observerJob.cancel()

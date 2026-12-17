@@ -5,11 +5,15 @@ export function historyWindow(messages, cursor, limit, isPrompt, messageId) {
   let end = messages.length;
   if (cursor != null) {
     const separator = typeof cursor === "string" ? cursor.indexOf(":") : -1;
-    end = separator > 0 ? Number(cursor.slice(0, separator)) : -1;
-    if (!Number.isSafeInteger(end) || end < 1 || end >= messages.length ||
-        String(messageId(messages[end]) ?? "") !== cursor.slice(separator + 1)) {
-      throw new Error("会话历史已变更，请重新打开会话");
+    const cursorId = separator >= 0 ? cursor.slice(separator + 1) : "";
+    let parsed = separator > 0 ? Number(cursor.slice(0, separator)) : -1;
+    // 会话重建或消息重排后旧索引会失效；按消息 id 重新定位，找不到才回退到最新页，避免旧历史永久打不开。
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed >= messages.length ||
+        String(messageId(messages[parsed]) ?? "") !== cursorId) {
+      const index = cursorId ? messages.findIndex(m => String(messageId(m) ?? "") === cursorId) : -1;
+      parsed = index >= 1 ? index : messages.length;
     }
+    end = parsed;
   }
   let start = end;
   let prompts = 0;

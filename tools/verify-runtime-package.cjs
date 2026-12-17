@@ -194,6 +194,8 @@ async function verify() {
     const files = [
       ...base.map(expected => [`lib/${abi}/${expected.name}`, expected]),
       ...expectedAssets.map(expected => [runtimePrefix + expected.name, expected]),
+      // 内置 magpie 网关二进制的唯一 arm64 构建：校验其确实随 APK 打包且逐字节匹配清单。
+      [`assets/${components.magpie.binary}`, {name: components.magpie.binary, size: components.magpie.size, sha256: components.magpie.sha256}],
     ];
     const verified = new Array(files.length);
     let next = 0;

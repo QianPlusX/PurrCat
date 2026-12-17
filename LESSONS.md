@@ -13,6 +13,23 @@
 - Python `RepositoryTest.test_staged_only` `RepositoryTest.test_staged_rename_and_unicode` `RepositoryTest.test_shared_theme` `RepositoryTest.test_registry_does_not_accept_a_helper_or_comment` `RepositoryTest.test_incomplete_suite_cannot_pass` `RepositoryTest.test_skipped_counter_cannot_pass` `RepositoryTest.test_node_needs_completion_and_each_registered_call` `DeviceReportTest.test_stale_packages_mode_and_wrong_target` `DeviceReportTest.test_ignored_failed_truncated_and_duplicate_events`
 - Node `tools/test-cli-watch.mjs` `tools/test-catalog-frames.mjs`
 
+## 刷新覆盖本地会话内容与历史游标失效
+
+2026-12-17 复查。发送异常或重试后 `reconcileSubmission` 触发 `open(reload=true)`，权威历史页只返回尾窗或临时为空时，`mergeHistoryItems` 直接用该页替换本地时间线，已加载的更早轮次被清空。列表刷新用引擎摘要覆盖本地刚写入的首条预览与重命名标题。分页游标 `"<index>:<messageId>"` 在原生会话重建或消息重排后直接抛「会话历史已变更」，旧历史永久打不开。Claude 历史读取只按本地 cwd 解析 transcript 目录，cwd 记录过期时读到空历史。此前只测了正常全量加载与稳定游标。
+
+权威页为空时保留本地内容；尾窗页必须与本地更早轮次拼接。本地已翻完全部历史时权威页不写回新游标。非占位标题以本地为准，Claude 标题刷新也不覆盖。游标失效按消息 id 重新定位，找不到才回退最新页。transcript 目录以实际文件为准。快照序列化按字节预算裁窗，避免长工具输出把保存期内存撑爆。
+
+- JVM `PerfAndFlickerTest.mergeHistoryItemsKeepsEarlierLocalPagesWhenAuthoritativePageIsTailWindow` `PerfAndFlickerTest.listedTitleNeverReplacesLocalPreviewOrRename` `PerfAndFlickerTest.historyCursorIsNotRestoredWhenLocalHistoryIsComplete` `PerfAndFlickerTest.snapshotSliceTrimsToByteBudgetWithoutBreakingTurns`
+- Node `tools/self-test.mjs`
+
+## 持久化索引损坏拖垮会话与文件入口
+
+2026-12-16 复查。`remote-mounts.json`、`archive-passwords.json` 截断后构造直接抛 JSON 异常，两处都是应用单例，首个访问者（文件页、归档解压）闪退。同一模式还出现在消息文档 `index.json` 和附件草稿 inflight `manifest.json`，分别中断会话加载、发送确认与引擎清理。此前只验证了正常写入与读回，没有坏数据用例。
+
+整文件无法解析时备份为 `.corrupt-<时间戳>` 再按空数据启动；单条记录、未知协议名和非字符串项跳过，坏项保留待查。会话加载与清理入口不得因坏文件中断。
+
+- JVM `FsProCapabilitiesTest.corruptMountAndVaultFilesDegradeInsteadOfCrashing` `ConversationImagesTest.brokenDocumentIndexDoesNotBreakConversationLoad` `AuditBatch2M2AndroidTest.damagedInflightManifestDoesNotBreakDraftRecoveryOrPurge`
+
 ## 外部文件夹挂载后闪退
 
 2026-12-12 复现。系统选择器返回授权后，文件页在创建工具浮层时向本地路径解析器传入 `saf://`，触发 `IllegalStateException`。此前仅验证了授权与绑定，漏过文件页重组。旧实现上有效授权和失效目录均在 `FilesProOverlayHost` 失败。

@@ -764,6 +764,8 @@ data class LatexCompileResult(
 @androidx.compose.runtime.Immutable
 sealed interface TimelineItem {
     val id: String
+    /** 该条目是否仍在流式生成（AgentMessage/Reasoning/Plan 子类透传，其余为 false）。 */
+    val streaming: Boolean get() = false
 
     @androidx.compose.runtime.Immutable
     data class UserMessage(
@@ -783,7 +785,7 @@ sealed interface TimelineItem {
     data class AgentMessage(
         override val id: String,
         val text: String,
-        val streaming: Boolean = false,
+        override val streaming: Boolean = false,
         val phase: String? = null,
         val delivery: String? = null,
         val questions: List<Question> = emptyList(),
@@ -796,7 +798,7 @@ sealed interface TimelineItem {
     data class Reasoning(
         override val id: String,
         val text: String,
-        val streaming: Boolean = false,
+        override val streaming: Boolean = false,
         val summaryParts: Map<Int, String>? = null,
         val startedAtMs: Long? = null,
         val completedAtMs: Long? = null,
@@ -814,7 +816,7 @@ sealed interface TimelineItem {
         override val id: String,
         val text: String,
         val title: String = "执行计划",
-        val streaming: Boolean = false,
+        override val streaming: Boolean = false,
         val filePath: String? = null,
         val status: ItemStatus = ItemStatus.COMPLETED,
         val requestFeedback: Boolean = false,
@@ -833,7 +835,7 @@ sealed interface TimelineItem {
         val durationMs: Long? = null,
     ) : TimelineItem
     @androidx.compose.runtime.Immutable
-    data class FileEdit(override val id: String, val changes: List<FileDiff>, val status: ItemStatus) : TimelineItem
+    data class FileEdit(override val id: String, val changes: List<FileDiff>, val status: ItemStatus, val result: String? = null) : TimelineItem
     @androidx.compose.runtime.Immutable
     data class ToolCall(
         override val id: String,
@@ -1028,7 +1030,7 @@ fun parseElicitationSchema(raw: JSONObject): List<ElicitationField> {
 }
 
 @Immutable
-data class PermissionOption(val id: String, val name: String, val kind: String)
+data class PermissionOption(val id: String, val name: String, val kind: String, val warning: String? = null)
 
 /** 等待用户处理的引擎请求。决定通过 [ConversationRepository.resolve] 回传给发起的引擎。 */
 @Immutable
@@ -1252,6 +1254,8 @@ data class ConversationState(
     val plan: List<PlanStep> = emptyList(),
     val planExplanation: String? = null,
     val focusText: String? = null,
+    /** 动态斜杠命令表版本号：commands_changed 推送时 +1，驱动 UI 重拉命令。 */
+    val commandsRevision: Int = 0,
     val arenaGroupId: String? = null,
     val unsentMessage: UnsentMessage? = null,
     val reverting: Boolean = false,
@@ -1282,11 +1286,38 @@ data class ConversationState(
     val pausedAtMs: Long? = null,
 )
 
+/** 列表刷新时的标题合并：本地已有明确标题（首条消息预览或用户重命名）时不被引擎摘要覆盖。 */
+internal fun mergeListedTitle(currentTitle: String, listedTitle: String): String =
+    if (currentTitle in setOf("", "新会话", "未命名会话")) listedTitle.ifBlank { currentTitle } else currentTitle
+
+/**
+ * 历史游标合并：本地已翻完全部更早历史（cursor 为空）且权威页内容都在本地时，
+ * 不能把权威尾窗的新游标写回，否则下拉会重复加载并重置已读位置。
+ */
+internal fun mergeHistoryCursor(
+    localItems: List<TimelineItem>,
+    localCursor: String?,
+    page: List<TimelineItem>,
+    pageCursor: String?,
+): String? {
+    if (localCursor != null || pageCursor == null || localItems.isEmpty()) return pageCursor
+    val localIds = localItems.asSequence().mapTo(HashSet(localItems.size)) { it.id }
+    return if (page.all { it.id in localIds }) null else pageCursor
+}
+
 internal fun ConversationState.mergeHistoryItems(before: ConversationState?, page: List<TimelineItem>): List<TimelineItem> {
     val previous = items.associateBy { it.id }
     val restored = page.map { it.preserveUserImages(previous[it.id]) }
+    // 权威页可能只是尾窗分页，或在引擎重连、原生会话重建后暂时为空；这两种情况都不能清掉本地已加载内容。
+    if (restored.isEmpty()) return items
+    val restoredIds = restored.asSequence().mapTo(HashSet(restored.size)) { it.id }
+    val firstRestoredIdx = items.indexOfFirst { it.id in restoredIds }
+    val localEarlier = if (firstRestoredIdx <= 0) emptyList()
+        else items.subList(0, firstRestoredIdx).filter { it.id !in restoredIds }
+    val localLater = items.asSequence().drop(if (firstRestoredIdx < 0) 0 else firstRestoredIdx)
+        .filter { it.id !in restoredIds }.toList()
     val hasUnknown = items.any { it is TimelineItem.UserMessage && it.submissionUnknown }
-    if (items.isEmpty() || (items === before?.items && !running && !hasUnknown)) {
+    if (items.isEmpty() || (items === before?.items && !running && !hasUnknown && localEarlier.isEmpty() && localLater.isEmpty())) {
         return if (restored.size == items.size && restored == items) items else restored
     }
     val old = before?.items.orEmpty().associateBy { it.id }
@@ -1294,14 +1325,18 @@ internal fun ConversationState.mergeHistoryItems(before: ConversationState?, pag
     val changed = items.filterIndexed { index, item ->
         (item is TimelineItem.UserMessage && item.submissionUnknown) || (activeStart >= 0 && index >= activeStart) || old[item.id] !== item
     }.associateByTo(LinkedHashMap()) { it.id }
-    if (changed.isEmpty()) return restored
-    return deduplicateTurnReasoningAndReplies(
-        restored.map { authoritative ->
-            val live = changed.remove(authoritative.id)
-            if (live is TimelineItem.UserMessage && live.submissionUnknown) authoritative.preserveUserImages(live)
-            else live?.preserveUserImages(authoritative) ?: authoritative
-        } + changed.values,
-    )
+    val merged = restored.map { authoritative ->
+        val live = changed.remove(authoritative.id)
+        if (live is TimelineItem.UserMessage && live.submissionUnknown) authoritative.preserveUserImages(live)
+        else live?.preserveUserImages(authoritative) ?: authoritative
+    }
+    val combined = ArrayList<TimelineItem>(localEarlier.size + merged.size + localLater.size + changed.size)
+    combined += localEarlier
+    combined += merged
+    combined += localLater
+    combined += changed.values
+    val seen = HashSet<String>(combined.size)
+    return deduplicateTurnReasoningAndReplies(combined.filter { seen.add(it.id) }, allTurns = localEarlier.isNotEmpty())
 }
 
 @Immutable

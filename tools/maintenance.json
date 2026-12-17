@@ -59,7 +59,8 @@
       ],
       "jvm": [
         "ActivityStatusTest", "AsyncUserQuestionsTest", "ChatAgentsDrawerModelTest", "ChatComposerAndDraftTest",
-        "ChatEntryPerfTest", "ChatFileLinksTest", "ChatInteractionSuiteTest", "ChatReadingLayoutTest",
+        "ChatEntryPerfTest", "ChatExpandedHeightTest", "ChatFileLinksTest", "ChatInteractionSuiteTest",
+        "ChatReadingLayoutTest",
         "CodexCollaborationTest", "ConversationImagesTest", "ConversationListFilterTest",
         "ConversationRevertRetryEditTest", "DelegationConfigurationTest", "DelegationCoordinatorTest",
         "DelegationLaunchGuardsTest", "EffortLabelAndTimelineListTest", "ExecutionPlanLifecycleTest",
@@ -103,7 +104,7 @@
         "ui/ProgressiveGlassChrome.kt", "ui/Sol*", "ui/ds/*", "ui/*RefreshRate*", "ui/*Settings*",
         "engine/Theme*", "app/src/main/res/*", "app/src/main/assets/*", "docs/design/*", "tools/*frames*",
         "tools/UiSnapshotCheck.java", "ThemeArtwork.kt", "island/*", "ui/Haptics.kt", "ui/ScrollableItems.kt",
-        "MainActivity.kt", "app/src/catalogBenchmark/*"
+        "MainActivity.kt", "app/src/catalogBenchmark/*", "ui/ModalWindowStack.kt"
       ],
       "jvm": [
         "BackdropFilesTest", "ChoiceGridTest", "DynamicIslandTest", "PerfAndFlickerTest",
@@ -126,12 +127,13 @@
         "Runtime*.kt", "VmNetworkBroker.kt", "engine/PortForwardManager.kt", "engine/ssh/*",
         "engine/terminal/*", "runtime/android-network.c", "runtime/dev-tools-hub.mjs", "runtime/distro-ops.mjs",
         "runtime/env-pty-*", "runtime/guest-mux.mjs", "runtime/oci-*", "runtime/project-deps-*",
-        "runtime/*-vm.cjs", "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*"
+        "runtime/*-vm.cjs", "engine/magpie/*", "ui/*Magpie*", "runtime/launch-magpie*",
+        "app/src/main/assets/magpie/*", "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*"
       ],
       "jvm": [
         "RuntimeKeepAliveTest", "NativeSshTerminalTest", "SshAndTerminalUiLogicTest",
         "TerminalColorAndLayoutTest", "SolbraidTerminalEngineTest", "ToolchainModelTest",
-        "AuditBatch3M5TermSshTest", "AuditBatch3M1Test"
+        "AuditBatch3M5TermSshTest", "AuditBatch3M1Test", "MagpieIntegrationTest"
       ],
       "device": ["OnDemandRuntimeTest", "LiveRuntimeAcceptanceTest"]
     },
@@ -139,7 +141,7 @@
       "paths": [
         "engine/*Provider*", "engine/Network*", "ui/*Provider*", "ui/Usage*", "ui/Account*",
         "runtime/*provider*", "runtime/*usage*", "runtime/*account*", "runtime/*gateway*",
-        "runtime/gemini-signatures.mjs"
+        "runtime/gemini-signatures.mjs", "engine/magpie/*"
       ],
       "jvm": [
         "ProviderEndpointTest", "ProviderModelEffortsTest", "ProviderRequestOptionsTest",

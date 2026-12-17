@@ -44,7 +44,12 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -1735,6 +1740,9 @@ fun StreamingAnimationPreviewCard(
     var arrivedText by remember(style, speed, replayEpoch) { mutableStateOf("") }
     var isStreaming by remember(style, speed, replayEpoch) { mutableStateOf(true) }
     val previewSourceId = remember(style, speed, replayEpoch) { "preview-$style-$speed-$replayEpoch" }
+    // 预览卡滑出屏幕可见范围时暂停播放，回到范围内自动继续。
+    var previewInWindow by remember { mutableStateOf(true) }
+    val previewWindowSize = LocalWindowInfo.current.containerSize
 
     val previewLifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(style, speed, replayEpoch, previewLifecycleOwner) {
@@ -1748,6 +1756,8 @@ fun StreamingAnimationPreviewCard(
                 StreamRevealProgressRegistry.clear(previewSourceId)
                 delay(180L)
                 for ((idx, chunk) in STREAM_PREVIEW_CHUNKS.withIndex()) {
+                    // 滑出可见范围则停在这里等待，回到范围内再继续播放。
+                    snapshotFlow { previewInWindow }.first { it }
                     sb.append(chunk)
                     arrivedText = sb.toString()
                     val burstDelay = when {
@@ -1779,7 +1789,14 @@ fun StreamingAnimationPreviewCard(
     }
 
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            // 滑出屏幕可见范围即暂停预览播放，进入范围自动恢复。
+            .onGloballyPositioned { coords ->
+                val win = previewWindowSize
+                val b = coords.boundsInWindow()
+                previewInWindow = win.height > 0 && b.height > 0f && b.bottom > 0f && b.top < win.height
+            },
         shape = D.shape(12.dp),
         color = G.surfaceSubtle.copy(alpha = if (G.dark) 0.56f else 0.72f),
         border = BorderStroke(D.borderWidth, G.border),

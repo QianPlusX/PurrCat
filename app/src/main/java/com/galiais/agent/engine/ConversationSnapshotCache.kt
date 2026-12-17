@@ -24,6 +24,11 @@ internal data class ConversationSnapshot(
     val items: List<TimelineItem>,
     val turnDurations: Map<String, Long> = emptyMap(),
     val historyCursor: String? = null,
+    /** 快照落盘时该会话是否仍在执行；重启后据此恢复“执行中”而非“已结束”。 */
+    val running: Boolean = false,
+    /** 跨重开保留的后台任务状态与已转后台工具 ID，避免重开会话后丢失后台任务列表。 */
+    val backgroundTasks: List<BackgroundTaskEntry> = emptyList(),
+    val claudeBackgroundedToolIds: Set<String> = emptySet(),
 )
 
 internal class ConversationSnapshotCache(
@@ -120,7 +125,7 @@ internal class ConversationSnapshotCache(
 
     /** 保存指纹快照并切分定长分块；按用户提问轮次边界对齐切窗，确保末轮结构与权威加载完全一致，杜绝水合换页闪跳。 */
     fun save(key: ConversationKey, state: ConversationState): Boolean {
-        if (state.items.isEmpty() || state.running) return false
+        if (state.items.isEmpty()) return false
         val dir = slotDir(key)
         val saved = withSlot(dir) { saveLocked(dir, key, state) }
         if (saved) pruneOldestSnapshotsIfNeeded(dir)
@@ -132,10 +137,15 @@ internal class ConversationSnapshotCache(
         val sliceUserIds = slice.asSequence().filterIsInstance<TimelineItem.UserMessage>().mapTo(HashSet()) { it.id }
         val filteredDurations = state.turnDurations.filterKeys { it in sliceUserIds }
         val payloadBytes = serializeItems(slice).toString().toByteArray(Charsets.UTF_8)
+        val bgTasksJson = backgroundTasksToJson(state.backgroundTasks)
+        val bgToolIdsJson = JSONArray(state.claudeBackgroundedToolIds.toList())
         val metaJson = JSONObject()
             .put("model", state.model ?: JSONObject.NULL)
             .put("cursor", state.historyCursor ?: JSONObject.NULL)
+            .put("running", state.running)
             .put("durations", JSONObject().apply { filteredDurations.forEach { (k, v) -> put(k, v) } })
+            .put("backgroundTasks", bgTasksJson)
+            .put("backgroundedToolIds", bgToolIdsJson)
             .toString()
         val fp = fnv1a64(payloadBytes, fnv1a64(metaJson.toByteArray(Charsets.UTF_8)))
         val headerFile = File(dir, HEADER_FILE)
@@ -165,7 +175,10 @@ internal class ConversationSnapshotCache(
             .put("updatedAtMs", now)
             .put("model", state.model ?: JSONObject.NULL)
             .put("historyCursor", state.historyCursor ?: JSONObject.NULL)
+            .put("running", state.running)
             .put("turnDurations", durationsObj)
+            .put("backgroundTasks", bgTasksJson)
+            .put("backgroundedToolIds", bgToolIdsJson)
             .toString()
         val tmpHeader = File(dir, "$HEADER_FILE.tmp")
         tmpHeader.writeText(headerJson, Charsets.UTF_8)
@@ -224,6 +237,11 @@ internal class ConversationSnapshotCache(
                 items = items,
                 turnDurations = restoredDurations,
                 historyCursor = header.optString("historyCursor").takeIf { it.isNotBlank() && it != "null" },
+                running = header.optBoolean("running", false),
+                backgroundTasks = backgroundTasksFromJson(header.optJSONArray("backgroundTasks")),
+                claudeBackgroundedToolIds = header.optJSONArray("backgroundedToolIds")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
+                }.orEmpty(),
             )
         }.onFailure { dir.deleteRecursively() }.getOrNull()
     }
@@ -260,6 +278,37 @@ internal class ConversationSnapshotCache(
         dirs.sortedWith(compareBy<File> { File(it, HEADER_FILE).lastModified() }.thenBy { it == committed })
             .take(dirs.size - maxCachedConversations)
             .forEach { runCatching { it.deleteRecursively() } }
+    }
+
+    private fun backgroundTasksToJson(tasks: List<BackgroundTaskEntry>): JSONArray {
+        val arr = JSONArray()
+        for (t in tasks.takeLast(20)) {
+            arr.put(JSONObject()
+                .put("id", t.id)
+                .put("label", t.label)
+                .put("command", t.command)
+                .put("status", t.status)
+                .put("cwd", t.cwd ?: JSONObject.NULL))
+        }
+        return arr
+    }
+
+    private fun backgroundTasksFromJson(arr: JSONArray?): List<BackgroundTaskEntry> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<BackgroundTaskEntry>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id").trim()
+            if (id.isEmpty()) continue
+            out += BackgroundTaskEntry(
+                id = id,
+                label = o.optString("label"),
+                command = o.optString("command"),
+                status = o.optString("status").ifBlank { "running" },
+                cwd = o.optString("cwd").takeIf { it.isNotBlank() && it != "null" },
+            )
+        }
+        return out.takeLast(20)
     }
 
     private fun serializeItems(items: List<TimelineItem>): JSONArray {
@@ -476,13 +525,19 @@ internal class ConversationSnapshotCache(
         private const val DEFAULT_MAX_CONVERSATIONS = 48
         private const val MAX_TEXT_FIELD = 64 * 1024
         private const val MAX_TOOL_FIELD = 16 * 1024
+        private const val MAX_SNAPSHOT_BYTES = 8L * 1024 * 1024
 
         /**
          * 将快照窗口起点对齐到最近的 `UserMessage` 轮次边界，避免腰斩轮次导致预水合阶段生成临时无头 TurnBlock ID，
          * 在权威历史加载完成时因 key 突变引发整块重建与跳动。
          */
         internal fun alignSnapshotSlice(items: List<TimelineItem>, maxItems: Int = DEFAULT_MAX_ITEMS): List<TimelineItem> {
-            if (items.size <= maxItems) return items
+            if (items.size <= maxItems && estimateSnapshotBytes(items) <= MAX_SNAPSHOT_BYTES) return items
+            val window = if (items.size <= maxItems) items else alignByTurns(items, maxItems)
+            return trimToByteBudget(window)
+        }
+
+        private fun alignByTurns(items: List<TimelineItem>, maxItems: Int): List<TimelineItem> {
             val rawStart = (items.size - maxItems).coerceAtLeast(0)
             if (items[rawStart] is TimelineItem.UserMessage) return items.subList(rawStart, items.size)
             // 优先向后找窗口内第一个完整用户轮次起点，保证总条目严格 <= maxItems 且所有轮次都完整
@@ -499,6 +554,43 @@ internal class ConversationSnapshotCache(
                 }
             }
             return items.subList(rawStart, items.size)
+        }
+
+        // 长会话的工具输出会让整块序列化撑到数十 MB；按字节预算从尾部裁窗，避免保存期 OOM。
+        private fun trimToByteBudget(items: List<TimelineItem>): List<TimelineItem> {
+            var total = 0L
+            var start = items.size
+            while (start > 0) {
+                val size = estimateItemBytes(items[start - 1])
+                if (start < items.size && total + size > MAX_SNAPSHOT_BYTES) break
+                total += size
+                start--
+            }
+            if (start == 0) return items
+            for (i in start until items.size) {
+                if (items[i] is TimelineItem.UserMessage) return items.subList(i, items.size)
+            }
+            return items.subList(start, items.size)
+        }
+
+        private fun estimateSnapshotBytes(items: List<TimelineItem>): Long {
+            var total = 0L
+            for (item in items) total += estimateItemBytes(item)
+            return total
+        }
+
+        /** 按 UTF-16 字符数估算序列化字节，留出 JSON 结构与转义开销。 */
+        private fun estimateItemBytes(item: TimelineItem): Long = 256L + 2L * when (item) {
+            is TimelineItem.UserMessage -> item.text.length
+            is TimelineItem.AgentMessage -> item.text.length
+            is TimelineItem.Reasoning -> item.summaryText.length
+            is TimelineItem.Plan -> item.title.length + item.text.length
+            is TimelineItem.CommandRun -> item.command.length + item.output.length
+            is TimelineItem.FileEdit -> item.changes.sumOf { it.path.length + it.kind.length + it.diff.length }
+            is TimelineItem.ToolCall -> item.name.length + item.input.length + (item.result?.length ?: 0)
+            is TimelineItem.Delegation -> item.task.length + (item.result?.length ?: 0)
+            is TimelineItem.InteractionReceipt -> item.title.length + item.entries.sumOf { it.first.length + it.second.length }
+            is TimelineItem.Notice -> item.text.length
         }
     }
 }

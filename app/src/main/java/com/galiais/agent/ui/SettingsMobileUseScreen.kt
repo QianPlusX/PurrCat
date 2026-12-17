@@ -67,6 +67,7 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     val cfg = settings.mobileUse
     var busyLabel by remember { mutableStateOf<String?>(null) }
     var testSummary by remember { mutableStateOf<String?>(null) }
+    var a11yTogglePending by remember { mutableStateOf<Boolean?>(null) }
 
     LaunchedEffect(cfg, rootAvail, a11yConn, notifConn, shizukuSt, settings.effectiveRuntimeMode) {
         if (rootAvail == null) app.runtime.probeRoot()
@@ -180,8 +181,12 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         "无障碍服务",
                         status.accessibilityConnected,
                         when {
-                            status.accessibilityConnected -> "已连接 · 截屏需要 Android 11 或更高版本"
+                            status.accessibilityConnected -> buildString {
+                                append("已连接 · 截屏需要 Android 11 或更高版本")
+                                if (cfg.enableAccessibilityViaShizuku) append(" · 由 Shizuku 开启")
+                            }
                             status.accessibilitySettingEnabled -> "正在重连，持续失败请重新开启"
+                            cfg.enableAccessibilityViaShizuku && status.shizukuAlive && status.shizukuGranted -> "等待 Shizuku 写入系统设置后重连"
                             else -> "请在系统设置中开启无障碍服务"
                         },
                     ),
@@ -228,6 +233,44 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         }
                     }
                 }
+                SettingsToggleRow(
+                    title = "通过 Shizuku 开启无障碍",
+                    subtitle = if (status.shizukuAlive && status.shizukuGranted) {
+                        "由 Shizuku 写入系统设置，自动启用内置无障碍服务；关闭后一并停用"
+                    } else {
+                        "需要先启动 Shizuku 并授权，就绪后自动开启"
+                    },
+                    checked = a11yTogglePending ?: cfg.enableAccessibilityViaShizuku,
+                    onCheckedChange = { want ->
+                        if (a11yTogglePending != null) return@SettingsToggleRow
+                        a11yTogglePending = want
+                        scope.launch {
+                            val latest = app.settings.state.value.mobileUse
+                            val live = app.mobileUse.status.value
+                            val shizukuReady = live.shizukuAlive && live.shizukuGranted
+                            busyLabel = if (want) "正在通过 Shizuku 开启无障碍…" else "正在停用无障碍服务…"
+                            try {
+                                val message = when {
+                                    want && shizukuReady ->
+                                        app.mobileUse.applyAccessibilityViaShizuku(enable = true)
+                                    want -> "已记录，Shizuku 就绪后自动开启无障碍"
+                                    latest.enableAccessibilityViaShizuku && shizukuReady ->
+                                        app.mobileUse.applyAccessibilityViaShizuku(enable = false)
+                                    latest.enableAccessibilityViaShizuku -> "已停止自动开启无障碍"
+                                    else -> "无障碍服务当前未启用"
+                                }
+                                updateCfg(latest.copy(enableAccessibilityViaShizuku = want), message)
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (e: Exception) {
+                                app.conversations.notify("操作失败：${e.message}")
+                            } finally {
+                                busyLabel = null
+                                a11yTogglePending = null
+                            }
+                        }
+                    },
+                )
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PrimaryPillButton(

@@ -37,6 +37,33 @@ fun unifiedDiff(path: String, before: String, after: String, context: Int = 3): 
     return out.toString()
 }
 
+/**
+ * 把 Claude SDK tool_use_result.structuredPatch（[{oldStart,oldLines,newStart,newLines,lines:[...]}]）
+ * 渲染成带真实文件行号的 unified diff。无有效 hunk 返回 null。
+ */
+fun unifiedDiffFromStructuredPatch(path: String, patch: org.json.JSONArray?): String? {
+    if (patch == null || patch.length() == 0) return null
+    val out = StringBuilder("--- a/$path\n+++ b/$path\n")
+    var hunks = 0
+    for (i in 0 until patch.length()) {
+        if (hunks >= 40) break
+        val entry = patch.optJSONObject(i) ?: continue
+        val oldStart = entry.optInt("oldStart", -1)
+        val newStart = entry.optInt("newStart", -1)
+        if (oldStart < 0 || newStart < 0) continue
+        val arr = entry.optJSONArray("lines") ?: continue
+        val lines = (0 until arr.length()).mapNotNull { idx -> (arr.opt(idx) as? String) }
+        if (lines.isEmpty()) continue
+        val oldLines = if (entry.has("oldLines")) entry.optInt("oldLines") else lines.count { it.startsWith(" ") || it.startsWith("-") }
+        val newLines = if (entry.has("newLines")) entry.optInt("newLines") else lines.count { it.startsWith(" ") || it.startsWith("+") }
+        out.append("@@ -").append(oldStart).append(',').append(oldLines)
+            .append(" +").append(newStart).append(',').append(newLines).append(" @@\n")
+        for (line in lines.take(400)) out.append(line).append('\n')
+        hunks++
+    }
+    return if (hunks > 0) out.toString().trimEnd() else null
+}
+
 /** 供编辑器 3-Way 冲突对比与文件对比弹窗复用的行级 Diff（带精准对齐与最大行数上限）。 */
 fun computeMyersLineDiff(before: String, after: String, maxLines: Int = 400): List<Pair<Char, String>> {
     val old = splitNormalizedLines(before)

@@ -35,6 +35,13 @@ import {
   isSocketPermissionOrNetworkBlocked,
   isSoftNetworkReply,
   isSoftAgentErrorReply,
+  isAgySessionLostNotice,
+  isAgyMediaBudgetError,
+  isAgyQuotaNotice,
+  isAgyQuotaWords,
+  isAgyRetryNotice,
+  formatAgyErrorNotice,
+  agyPromptErrorDetail,
   isSyntheticInterruptMessageText,
   isSyntheticNonUserMessageText,
   isDuplicateErrorAgentText,
@@ -516,6 +523,8 @@ function updateInstallProgress(id, phase, step) {
 }
 
 const SAFE_AGENT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
+// APK 内置的 CLI：卸载语义为“撤销用户安装的版本，回到内置版本”。
+const BUILTIN_CLI_IDS = ["codex", "claude", "antigravity"];
 
 function validateAgentId(agentId) {
   if (typeof agentId !== "string" || !SAFE_AGENT_ID_RE.test(agentId) || agentId.includes("..")) {
@@ -1475,8 +1484,68 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   const proto = useAgyStreamJson ? "agy-stream-json" : (effectiveManifest.protocol || "exec-stream");
   const driverGeneration = ++nextDriverGeneration;
   const onEvent = (turn, evt) => {
-    // 恢复历史会话期间抑制 ACP 历史重放，防止前端重复拼接整段聊天记录
-    if (replayingSessions.has(key)) return;
+    // 恢复历史会话期间抑制 ACP 消息历史重放，防止前端重复拼接；但保留 usage/模型/配置等实时更新。
+    if (replayingSessions.has(key)) {
+      const su = evt?.update?.sessionUpdate;
+      const isHistoryMessage = evt.kind === "acp-update" && (
+        su === "agent_message_chunk" || su === "agent_thought_chunk" || su === "tool_call" ||
+        su === "tool_call_update" || su === "agent_message_complete" || su === "agent_thought_complete" ||
+        su === "user_message_chunk" || su === "plan"
+      );
+      if (isHistoryMessage) {
+        const buf = replayBuffers.get(key);
+        if (buf && buf.length < 4000) buf.push(evt);
+        return;
+      }
+      if (evt.kind === "raw" || evt.kind === "acp-update" && !su) return;
+    }
+    if (evt.kind === "acp-child-status") {
+      const cid = String(evt.childSessionId || "").trim();
+      if (!cid) return;
+      const stateMap = {working: "running", idle: "running", completed: "completed", failed: "failed", stopped: "declined"};
+      const status = stateMap[String(evt.state || "").toLowerCase()] || "running";
+      const label = String(evt.label || "").trim();
+      const tokens = Number(evt.tokens) || 0;
+      const errorText = String(evt.error || "").trim();
+      const outputParts = [];
+      if (errorText) outputParts.push(errorText);
+      if (tokens > 0) outputParts.push(`已用 token：${tokens}`);
+      const updChild = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: `child:${cid}`,
+        title: `子代理${label ? " " + label : ""}`,
+        kind: "subagent",
+        status,
+        rawInput: {childSessionId: cid, ...(label ? {label} : {})},
+        rawOutput: outputParts.join("\n"),
+        childSessionId: cid,
+      };
+      const recKey = `child:${cid}`;
+      const existingRec = turn?.toolMap?.get(recKey);
+      const now = Date.now();
+      const rec = existingRec || {
+        id: recKey, name: updChild.title, kind: "subagent",
+        input: JSON.stringify({childSessionId: cid, ...(label ? {label} : {})}),
+        result: "", diffs: [], status: "running", startedAtMs: now, ts: now, childSessionId: cid,
+      };
+      if (label) rec.name = updChild.title;
+      if (outputParts.length) rec.result = outputParts.join("\n");
+      rec.status = status;
+      if (status !== "running" && rec.durationMs === undefined) rec.durationMs = Math.max(0, now - (rec.startedAtMs || now));
+      if (turn) {
+        if (!turn.toolMap) turn.toolMap = new Map();
+        if (!turn.timelineOrder) turn.timelineOrder = [];
+        if (!existingRec) {
+          turn.toolMap.set(recKey, rec);
+          turn.timelineOrder.push({type: "tool", ref: rec});
+        }
+        if (typeof commitTurnStep === "function") {
+          try { commitTurnStep(turn); } catch {}
+        }
+      }
+      notify("agent/event", {agentId: id, sessionId, turnId: turn?.turnId, kind: "acp-update", update: updChild});
+      return;
+    }
     if (evt.kind === "agy-internal-retry" && evt.info) {
       if (evt.noticeOnly) return;
       if (turn && !turn.cancelled) {
@@ -1562,7 +1631,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
             turn.currentMessage = null;
             turn.softError = {
               raw: upd.content.text.trim(),
-              message: stripSoftErrorPrefix(upd.content.text) || upd.content.text.trim(),
+              message: formatAgyErrorNotice(upd.content.text) || stripSoftErrorPrefix(upd.content.text) || upd.content.text.trim(),
               retryable: isSoftNetworkReply(upd.content.text),
               httpStatus: extractHttpStatusFromSoftError(upd.content.text),
             };
@@ -1592,7 +1661,17 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         const now = Date.now();
         turn.serverAccepted = true;
         const isStart = upd.sessionUpdate === "tool_call";
-        const tid = String(upd.toolCallId || `anon-${turn.toolMap.size}`);
+        // 工具配对：优先按 toolCallId 精确配对；缺 ID 的 update 挂到最近仍在运行的工具卡，避免产生重复孤立卡片。
+        let tid = upd.toolCallId ? String(upd.toolCallId) : "";
+        if (!tid) {
+          if (isStart) {
+            tid = `anon-${turn.toolMap.size}`;
+          } else {
+            const openTools = [...turn.toolMap.values()].filter(r => r && r.status === "running");
+            const byTitle = upd.title ? openTools.filter(r => String(r.name || "") === String(upd.title)).at(-1) : null;
+            tid = byTitle?.id || openTools.at(-1)?.id || `anon-${turn.toolMap.size}`;
+          }
+        }
         if (!turn.metaToolIds) turn.metaToolIds = new Set();
         const isMetaTool = turn.metaToolIds.has(tid) || isAcpMetaToolName(upd.title);
         if (isMetaTool) {
@@ -1623,8 +1702,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
             if (turn.activeTools.size === 0 && !turn.toolActiveSince) turn.toolActiveSince = now;
             turn.activeTools.add(tid);
           } else if (st === "completed" || st === "failed") {
-            if (upd.toolCallId) turn.activeTools.delete(String(upd.toolCallId));
-            else turn.activeTools.clear();
+            if (tid && turn.activeTools.has(tid)) turn.activeTools.delete(tid);
+            else if (!upd.toolCallId) turn.activeTools.clear();
             if (turn.activeTools.size === 0 && turn.toolActiveSince > 0) {
               const deltaToolMs = Math.max(0, Date.now() - turn.toolActiveSince);
               turn.toolElapsedMs += deltaToolMs;
@@ -1648,7 +1727,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
             void turn.scanBrainArtifacts();
           }
         }
-      } else if (upd.sessionUpdate === "plan") {
+      } else if (upd.sessionUpdate === "plan" || upd.sessionUpdate === "plan_update" || upd.sessionUpdate === "plan_removed") {
         recordTurnPlanUpdate(turn, upd);
         if (turn.planMap.size > 0) commitTurnStep(turn);
       } else if (upd.sessionUpdate === "usage_update" && typeof upd.used === "number") {
@@ -2662,6 +2741,61 @@ async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
 }
 
 const replayingSessions = new Set();
+/** 恢复期间按会话有界收集的历史重放事件（供可选 catch-up 合并，上限防内存膨胀）。 */
+const replayBuffers = new Map();
+
+/** 将 ACP resume 期间重放的消息类事件聚合为 Hub 消息记录（仅用于本地历史缺失时的 catch-up）。 */
+function messagesFromAcpReplayFrames(frames) {
+  const out = [];
+  let userBuf = "";
+  let agentBuf = "";
+  const flushUser = () => {
+    const t = userBuf.trim();
+    userBuf = "";
+    if (t) out.push({id: randomUUID(), role: "user", text: t, ts: Date.now()});
+  };
+  const flushAgent = () => {
+    const t = agentBuf.trim();
+    agentBuf = "";
+    if (t) out.push({id: randomUUID(), role: "agent", text: t, ts: Date.now()});
+  };
+  const tools = new Map();
+  for (const evt of Array.isArray(frames) ? frames : []) {
+    const upd = evt?.update;
+    if (!evt || evt.kind !== "acp-update" || !upd || typeof upd !== "object") continue;
+    const su = upd.sessionUpdate;
+    if (su === "user_message_chunk") {
+      const txt = typeof upd.content?.text === "string" ? upd.content.text : (typeof upd.text === "string" ? upd.text : "");
+      if (txt) { flushAgent(); userBuf += txt; }
+    } else if (su === "agent_message_chunk") {
+      const txt = typeof upd.content?.text === "string" ? upd.content.text : (typeof upd.text === "string" ? upd.text : "");
+      if (txt) { flushUser(); agentBuf += txt; }
+    } else if (su === "agent_message_complete") {
+      flushAgent();
+    } else if (su === "tool_call" || su === "tool_call_update") {
+      flushUser(); flushAgent();
+      const tid = String(upd.toolCallId || `replay-tool-${tools.size}`);
+      const cur = tools.get(tid) || {id: tid, name: String(upd.title || "工具"), kind: String(upd.kind || ""), input: "", result: "", status: "completed"};
+      if (upd.title) cur.name = String(upd.title);
+      if (upd.kind) cur.kind = String(upd.kind);
+      if (upd.rawInput != null) cur.input = typeof upd.rawInput === "string" ? upd.rawInput : JSON.stringify(upd.rawInput);
+      if (upd.rawOutput != null) {
+        const ro = upd.rawOutput;
+        cur.result = typeof ro === "string" ? ro : (typeof ro?.output === "string" ? ro.output : JSON.stringify(ro));
+      }
+      const st = String(upd.status || "").toLowerCase();
+      if (st) cur.status = st === "failed" ? "failed" : (["cancelled", "canceled", "declined"].includes(st) ? "declined" : (st === "completed" ? "completed" : "running"));
+      tools.set(tid, cur);
+    } else if (su === "session_info_update") {
+      // 忽略标题等会话级信息
+    }
+  }
+  flushUser(); flushAgent();
+  for (const t of tools.values()) {
+    out.push({...t, role: "tool", ts: Date.now()});
+  }
+  return out;
+}
 
 function missingNativeConversation(message) {
   if (/\b(?:token|credentials?|authentication|authorization)\b/i.test(message)) return false;
@@ -2751,8 +2885,19 @@ async function attachAcpSession(driver, record, options = {}) {
     } else {
       const sessKey = `${record.agentId}:${record.id}`;
       replayingSessions.add(sessKey);
+      replayBuffers.set(sessKey, []);
       try {
         meta = await driver.resumeSession(record.remoteSessionId, record.cwd, servers, extraDirs);
+        // resume 重放 catch-up：本地历史缺失对话消息时，用重放帧重建并落盘，避免重开会话空白。
+        const existingMsgs = Array.isArray(record.messages) ? record.messages : [];
+        const hasDialog = existingMsgs.some(m => (m?.role === "user" || m?.role === "agent") && typeof m.text === "string" && m.text.trim());
+        if (!hasDialog) {
+          const rebuilt = messagesFromAcpReplayFrames(replayBuffers.get(sessKey) || []);
+          if (rebuilt.length) {
+            record.messages = [...existingMsgs.filter(m => m?.role !== "notice"), ...rebuilt];
+            await saveSession(record).catch(() => {});
+          }
+        }
       } catch (resumeErr) {
         const msg = String(resumeErr?.message || "");
         if (!isAgyModelCatalogError(msg) && (resumeErr?.code === -32002 || missingNativeConversation(msg))) {
@@ -2767,6 +2912,7 @@ async function attachAcpSession(driver, record, options = {}) {
         }
       } finally {
         replayingSessions.delete(sessKey);
+        replayBuffers.delete(sessKey);
       }
     }
   } else {
@@ -4464,7 +4610,7 @@ function extractTurnSoftError(turn, replyText = "") {
         turn.text = rebuildTurnAgentText(turn);
         return {
           raw: segText.trim(),
-          message: stripSoftErrorPrefix(segText) || segText.trim(),
+          message: formatAgyErrorNotice(segText) || stripSoftErrorPrefix(segText) || segText.trim(),
           retryable: isSoftNetworkReply(segText),
           httpStatus: extractHttpStatusFromSoftError(segText),
           trimmedReplyText: turn.text,
@@ -4476,7 +4622,7 @@ function extractTurnSoftError(turn, replyText = "") {
         turn.text = rebuildTurnAgentText(turn);
         return {
           raw: split.rawError,
-          message: split.error,
+          message: formatAgyErrorNotice(split.rawError) || split.error,
           retryable: isSoftNetworkReply(split.rawError),
           httpStatus: extractHttpStatusFromSoftError(split.rawError),
           trimmedReplyText: turn.text,
@@ -4490,7 +4636,7 @@ function extractTurnSoftError(turn, replyText = "") {
     if (turn) turn.text = "";
     return {
       raw: rawReply.trim(),
-      message: stripSoftErrorPrefix(rawReply) || rawReply.trim(),
+      message: formatAgyErrorNotice(rawReply) || stripSoftErrorPrefix(rawReply) || rawReply.trim(),
       retryable: isSoftNetworkReply(rawReply),
       httpStatus: extractHttpStatusFromSoftError(rawReply),
       trimmedReplyText: "",
@@ -4501,7 +4647,7 @@ function extractTurnSoftError(turn, replyText = "") {
     if (turn) turn.text = splitReply.body;
     return {
       raw: splitReply.rawError,
-      message: splitReply.error,
+      message: formatAgyErrorNotice(splitReply.rawError) || splitReply.error,
       retryable: isSoftNetworkReply(splitReply.rawError),
       httpStatus: extractHttpStatusFromSoftError(splitReply.rawError),
       trimmedReplyText: splitReply.body,
@@ -4710,6 +4856,21 @@ function upsertTurnPlan(turn, planObj) {
 
 function recordTurnPlanUpdate(turn, upd) {
   turn.serverAccepted = true;
+  if (upd.sessionUpdate === "plan_update") {
+    const plan = upd.plan && typeof upd.plan === "object" ? upd.plan : null;
+    const entries = Array.isArray(plan?.entries) ? plan.entries : null;
+    if (entries && (plan?.type || "items") === "items") {
+      const steps = parsePlanSteps(entries);
+      turn.planSteps = steps;
+      turn.planExplanation = steps.length ? String(upd.title || turn.planExplanation || "") : null;
+    }
+    return;
+  }
+  if (upd.sessionUpdate === "plan_removed") {
+    turn.planSteps = [];
+    turn.planExplanation = null;
+    return;
+  }
   const planMd = typeof upd.markdown === "string" ? upd.markdown : (typeof upd.text === "string" ? upd.text : (typeof upd.plan === "string" ? upd.plan : ""));
   const artifactType = upd.artifactType || (/^task\.md$/i.test(path.basename(String(upd.path || "").replaceAll("\\", "/"))) ? "task" : "plan");
   const steps = Array.isArray(upd.entries) || upd.clear === true ? parsePlanSteps(upd.entries)
@@ -5484,7 +5645,13 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const manifest = params.manifest || manifests.get(targetId);
       if (!manifest) throw new Error(`未找到 Agent 清单：${targetId}`);
       if (manifest.preinstalled === true || manifest.install?.strategy === "builtin" || isAgyEngine(manifest)) {
-        throw new Error("此 CLI 不支持通过包管理器卸载");
+        // 内置 CLI 没有包管理器卸载路径：卸载 = 撤销用户安装的版本，回到 APK 内置版本。
+        if (!BUILTIN_CLI_IDS.includes(targetId) || !bundledCliInstallation(targetId).bundled) {
+          throw new Error("此 Agent 由运行环境内置，无法卸载");
+        }
+        await cliUpdater.restore({agentId: targetId});
+        if (targetId === "antigravity") await hotReloadAntigravityCli();
+        return await probeAgent(manifest);
       }
       let ownOp = null;
       if (!packageOperation) {
@@ -6252,6 +6419,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 const maxRetries = DEFAULT_NETWORK_MAX_RETRIES;
                 let activePromptText = promptTextForDriver;
                 let includeImages = true;
+                let suppressImages = false;
                 let lastAttemptRemoteId = record.remoteSessionId;
                 let lastAttemptHadAccepted = false;
                 let lastAttemptWasStreamEof = false;
@@ -6292,16 +6460,16 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                         bridgedDuringTurn = true;
                         activePromptText = buildContextBridgedPrompt(record, text, userMsgId);
                         record.pendingContextBridge = false;
-                        includeImages = true;
+                        includeImages = !suppressImages;
                       } else {
                         activePromptText = promptTextForDriver;
-                        includeImages = true;
+                        includeImages = !suppressImages;
                       }
                     } else if (record.pendingContextBridge) {
                       bridgedDuringTurn = true;
                       activePromptText = buildContextBridgedPrompt(record, text, userMsgId);
                       record.pendingContextBridge = false;
-                      includeImages = true;
+                      includeImages = !suppressImages;
                     }
                     lastAttemptRemoteId = record.remoteSessionId;
                     if (turn.cancelled) { stopReason = "cancelled"; break; }
@@ -6404,11 +6572,18 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       err.isSoftNetwork = Boolean(softErr.retryable);
                       err.isSoftError = true;
                       if (softErr.httpStatus) err.httpStatus = softErr.httpStatus;
+                      err.rawText = softErr.raw || softErr.message || "";
                       if (isAgyModelCatalogError(err.message)) {
                         err.code = "ACP_MODEL_CATALOG_UNAVAILABLE";
                         err.needsNetworkWait = true;
                         err.retryable = true;
                         err.isSoftNetwork = true;
+                      } else if (isAgySessionLostNotice(`${softErr.raw || ""}\n${softErr.message || ""}`)) {
+                        err.isAgySessionLost = true;
+                        err.isAgyMediaBudget = isAgyMediaBudgetError(softErr.raw || softErr.message || "");
+                        err.retryable = true;
+                      } else if (isAgyQuotaNotice(softErr.raw || softErr.message || "") || isAgyQuotaWords(softErr.raw || softErr.message || "")) {
+                        err.retryable = false;
                       }
                       throw err;
                     }
@@ -6430,13 +6605,69 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       setRecordRemoteSessionId(record, String(attemptErr.remoteSessionId));
                     }
                     const streamStarted = isAgyStreamJson && (turn.serverAccepted || attemptErr.promptStarted) && (!record.remoteSessionId || (turn.text.trim().length > 0 && !isSoftAgentErrorReply(turn.text)));
-                    const canRetry = attempt < maxRetries && !streamStarted && isRetryableAcpError(attemptErr);
+                    const errTextForClass = `${attemptErr?.message || ""}\n${attemptErr?.isAgySessionLost ? (attemptErr?.rawText || "") : ""}`;
+                    const agySessionLost = Boolean(attemptErr?.isAgySessionLost) || (isAgyPrompt && isAgySessionLostNotice(errTextForClass));
+                    const agyErrorDetail = isAgyPrompt && !attemptErr?.isSoftNetwork ? agyPromptErrorDetail(attemptErr) : undefined;
+                    if (agyErrorDetail && attemptErr && typeof attemptErr === "object") {
+                      attemptErr.agyErrorKind = agyErrorDetail.kind;
+                      attemptErr.originalMessage = attemptErr.originalMessage || attemptErr.message;
+                      attemptErr.message = agyErrorDetail.message;
+                    }
+                    const sessionLostRecoverable = agySessionLost && Boolean(record.remoteSessionId) && attempt < maxRetries && !streamStarted && !turn.cancelled && !(agyErrorDetail?.kind);
+                    const canRetry = (attempt < maxRetries && !streamStarted && isRetryableAcpError(attemptErr)) || sessionLostRecoverable;
                     if (!canRetry) {
                       if (attemptErr?.isSoftNetwork || attemptErr?.code === "ACP_INTERNAL_RETRY_LOOP" || attemptErr?.code === "ACP_MODEL_CATALOG_UNAVAILABLE" || isAgyModelCatalogError(attemptErr?.message)) {
                         const reasonLabel = formatAcpNetworkReason(attemptErr.message);
                         throw new Error(`${reasonLabel}，已自动重试 ${attempt} 次仍失败，请检查网络或代理后重试`);
                       }
+                      if (attemptErr?.isAgySessionLost) {
+                        // 会话已损坏且无法再重建：丢弃旧会话，下一轮从上下文桥接重新开始。
+                        setRecordRemoteSessionId(record, null);
+                        record.pendingContextBridge = Array.isArray(record.messages) && record.messages.length > 0;
+                        await saveSession(record).catch(() => {});
+                      }
                       throw attemptErr;
+                    }
+                    if (sessionLostRecoverable) {
+                      // Antigravity 原生会话损坏（重建失败/占位模型/思考签名/媒体预算超限）：弃用旧会话并新建，保留文字上下文续聊。
+                      setRecordRemoteSessionId(record, null);
+                      record.pendingContextBridge = Array.isArray(record.messages) && record.messages.length > 0;
+                      if (isAgyMediaBudgetError(errTextForClass) || attemptErr?.isAgyMediaBudget) suppressImages = true;
+                      includeImages = !suppressImages;
+                      stopSessionDriver(key);
+                      drv = null;
+                      await saveSession(record).catch(() => {});
+                      turn.stepStartedAt = Date.now();
+                      turn.stepFirstTokenAt = 0;
+                      turn.stepLastTokenAt = 0;
+                      turn.stepToolElapsedMs = 0;
+                      turn.stepOutChars = 0;
+                      turn.stepThoughtChars = 0;
+                      turn.awaitingNextStepStart = false;
+                      lastAttemptHadAccepted = false;
+                      lastAttemptWasStreamEof = false;
+                      rollbackUncommittedTurnStep(turn);
+                      const rebuildDelayMs = 300;
+                      notify("agent/event", {
+                        agentId: m.id,
+                        sessionId: record.id,
+                        kind: "turn-retry",
+                        attempt: attempt + 1,
+                        maxAttempts: maxRetries,
+                        delayMs: rebuildDelayMs,
+                        reason: "会话已重建",
+                        focus: `Antigravity 会话已重建，正在继续 · 第 ${attempt + 1}/${maxRetries} 次`,
+                        clearPartialThought: true,
+                        discardSoftReply: true,
+                        discardUncommittedStep: true,
+                      });
+                      const keepGoing = await sleepCancellable(turn, rebuildDelayMs);
+                      if (!keepGoing || turn.cancelled) {
+                        stopReason = "cancelled";
+                        replyText = "";
+                        break;
+                      }
+                      continue;
                     }
                     // 若官方 Antigravity 遭遇 HTTP/2 / unexpected EOF 流中断，切至 HTTP/1.1 兼容模式（GODEBUG=http2client=0）避开 VPN/NAT 长连接断流
                     const switchToHttp1 = isAgyPrompt && !params.provider?.id && !sessionForceHttp1.get(key) && isHttp2OrStreamEofError(attemptErr);
@@ -7362,6 +7593,40 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             }
           } else {
             stopSessionDriver(forkKey);
+          }
+        } catch {
+          stopSessionDriver(forkKey);
+        }
+      } else if (hasTruncation && manifest?.protocol === "pi-rpc" && source.remoteSessionId && !source.providerId) {
+        // Pi 原生 fork 按 entryId 截断：把待复制区段最后一条可见用户消息匹配到 get_fork_messages 条目后原生 fork。
+        let target = null;
+        for (let i = end - 1; i >= 0; i--) {
+          if (isVisibleHubUserMessage(rawMsgs[i])) { target = rawMsgs[i]; break; }
+        }
+        const targetText = typeof target?.text === "string" ? target.text.trim() : "";
+        const forkKey = `${agentId}:${newId}`;
+        try {
+          if (targetText) {
+            const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), null, newId, null, source.launchOpts || null);
+            await drv.switchSession(source.remoteSessionId);
+            const forkMsgs = await drv.getForkMessages().catch(() => []);
+            const matched = Array.isArray(forkMsgs)
+              ? [...forkMsgs].reverse().find(m => String(m?.text || "").trim() === targetText)
+              : null;
+            if (matched?.entryId) {
+              const forked = await drv.forkSession(matched.entryId);
+              if (forked?.sessionId && forked.sessionId !== source.remoteSessionId && !forked.cancelled) {
+                nativeForkRemoteId = forked.sessionId;
+                nativeForkMeta = {
+                  models: {availableModels: drv.availableModels, currentModelId: drv.currentModelId()},
+                  configOptions: drv.getConfigOptions(),
+                };
+              } else {
+                stopSessionDriver(forkKey);
+              }
+            } else {
+              stopSessionDriver(forkKey);
+            }
           }
         } catch {
           stopSessionDriver(forkKey);

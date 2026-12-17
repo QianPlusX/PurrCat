@@ -646,6 +646,7 @@ fun Modifier.solScrollEdgeFade(
     bottomFadeHeight: Dp = 0.dp,
     topStrength: Density.() -> Float,
     bottomStrength: Density.() -> Float = { 0f },
+    overlay: Color? = null,
 ): Modifier = this
     .graphicsLayer {
         val active = (topFadeHeight > 0.dp && topStrength() > 0.001f) ||
@@ -660,18 +661,32 @@ fun Modifier.solScrollEdgeFade(
         if (topS > 0.001f && this.size.height > 2f) {
             val fadePx = topFadeHeight.toPx().coerceAtMost(this.size.height * 0.25f)
             if (fadePx > 1f) {
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        0.0f to Color.Black.copy(alpha = (1f - 0.72f * topS).coerceIn(0.28f, 1f)),
-                        0.45f to Color.Black.copy(alpha = (1f - 0.22f * topS).coerceIn(0.78f, 1f)),
-                        1.0f to Color.Black,
-                        startY = 0f,
-                        endY = fadePx,
-                    ),
-                    topLeft = Offset.Zero,
-                    size = Size(this.size.width, fadePx),
-                    blendMode = BlendMode.DstIn,
-                )
+                if (overlay != null) {
+                    // 覆盖模式：边缘处完全不透明，向内渐变为透明（内容从边缘淡入）。
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to overlay,
+                            1.0f to overlay.copy(alpha = 0f),
+                            startY = 0f,
+                            endY = fadePx,
+                        ),
+                        topLeft = Offset.Zero,
+                        size = Size(this.size.width, fadePx),
+                    )
+                } else {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to Color.Black.copy(alpha = (1f - 0.72f * topS).coerceIn(0.28f, 1f)),
+                            0.45f to Color.Black.copy(alpha = (1f - 0.22f * topS).coerceIn(0.78f, 1f)),
+                            1.0f to Color.Black,
+                            startY = 0f,
+                            endY = fadePx,
+                        ),
+                        topLeft = Offset.Zero,
+                        size = Size(this.size.width, fadePx),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
             }
         }
         val botS = if (bottomFadeHeight > 0.dp) {
@@ -681,18 +696,32 @@ fun Modifier.solScrollEdgeFade(
             val fadePx = bottomFadeHeight.toPx().coerceAtMost(this.size.height * 0.25f)
             if (fadePx > 1f) {
                 val startY = (this.size.height - fadePx).coerceAtLeast(0f)
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        0.0f to Color.Black,
-                        0.55f to Color.Black.copy(alpha = (1f - 0.22f * botS).coerceIn(0.78f, 1f)),
-                        1.0f to Color.Black.copy(alpha = (1f - 0.72f * botS).coerceIn(0.28f, 1f)),
-                        startY = startY,
-                        endY = this.size.height,
-                    ),
-                    topLeft = Offset(0f, startY),
-                    size = Size(this.size.width, fadePx),
-                    blendMode = BlendMode.DstIn,
-                )
+                if (overlay != null) {
+                    // 覆盖模式：底边完全不透明，向上渐变为透明。
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to overlay.copy(alpha = 0f),
+                            1.0f to overlay,
+                            startY = startY,
+                            endY = this.size.height,
+                        ),
+                        topLeft = Offset(0f, startY),
+                        size = Size(this.size.width, fadePx),
+                    )
+                } else {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to Color.Black,
+                            0.55f to Color.Black.copy(alpha = (1f - 0.22f * botS).coerceIn(0.78f, 1f)),
+                            1.0f to Color.Black.copy(alpha = (1f - 0.72f * botS).coerceIn(0.28f, 1f)),
+                            startY = startY,
+                            endY = this.size.height,
+                        ),
+                        topLeft = Offset(0f, startY),
+                        size = Size(this.size.width, fadePx),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
             }
         }
     }
@@ -703,6 +732,7 @@ fun Modifier.solVerticalScrollFade(
     topFadeHeight: Dp = 0.dp,
     bottomFadeHeight: Dp = 0.dp,
     rampDistance: Dp = 24.dp,
+    overlay: Color? = null,
 ): Modifier = solScrollEdgeFade(
     topFadeHeight = topFadeHeight,
     bottomFadeHeight = bottomFadeHeight,
@@ -715,6 +745,7 @@ fun Modifier.solVerticalScrollFade(
             computeSolScrollFadeStrength((maxVal - state.value).coerceAtLeast(0).toFloat(), rampDistance.toPx())
         }
     },
+    overlay = overlay,
 )
 
 /** 为 LazyColumn 提供零重组边缘渐隐（默认关闭顶部遮黑，避免首行文本被顶栏下方暗幕吞字）。 */

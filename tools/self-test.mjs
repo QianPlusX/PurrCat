@@ -34,6 +34,15 @@ import {
   normalizeAcpMetaToolName,
   isAcpMetaToolName,
   isAgyModelCatalogError,
+  isAgyQuotaNotice,
+  isAgyRetryNotice,
+  isAgyMediaBudgetError,
+  isAgySessionLostNotice,
+  isAgyCorruptedThoughtSignature,
+  isAgyVerificationError,
+  isAgyPredictionPermissionDenied,
+  formatAgyErrorNotice,
+  agyPromptErrorDetail,
   isSocketPermissionOrNetworkBlocked,
   isSoftNetworkReply,
   isSoftAgentErrorReply,
@@ -574,6 +583,46 @@ async function testAcpDriver() {
   const res = await drv.prompt(s.sessionId, [{type: "text", text: "go"}]);
   assert.equal(res.stopReason, "end_turn");
   assert.ok(events.some(e => e.update?.content?.text === "OK:allow_once"));
+
+  // Antigravity 子会话上报：status 转 acp-child-status，tool_call 更新带 childSessionId，内部消息不转发
+  const childEvents = [];
+  const childDrv = new AcpDriver({
+    agentId: "antigravity",
+    manifest: {name: "ACPTest", launch: {command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"]}},
+    env: process.env,
+    cwd: rootDir,
+    onEvent: e => childEvents.push(e),
+  });
+  childDrv.handleNotification("antigravity/session/child_update", {rootSessionId: "root-1", childSessionId: "11111111-1111-1111-1111-111111111111", type: "status", state: "working", label: "worker", tokens: 42});
+  childDrv.handleNotification("antigravity/session/child_update", {rootSessionId: "root-1", childSessionId: "11111111-1111-1111-1111-111111111111", type: "status", state: "failed", error: "boom"});
+  childDrv.handleNotification("antigravity/session/child_update", {rootSessionId: "root-1", childSessionId: "11111111-1111-1111-1111-111111111111", type: "update", update: {sessionUpdate: "tool_call", toolCallId: "t1", title: "Read"}});
+  childDrv.handleNotification("antigravity/session/child_update", {rootSessionId: "root-1", childSessionId: "11111111-1111-1111-1111-111111111111", type: "update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: "hidden"}}});
+  assert.equal(childEvents.length, 3);
+  assert.equal(childEvents[0].kind, "acp-child-status");
+  assert.equal(childEvents[0].state, "working");
+  assert.equal(childEvents[0].tokens, 42);
+  assert.equal(childEvents[1].state, "failed");
+  assert.equal(childEvents[1].error, "boom");
+  assert.equal(childEvents[2].kind, "acp-update");
+  assert.equal(childEvents[2].update.childSessionId, "11111111-1111-1111-1111-111111111111");
+  childDrv.close();
+  // 根会话 <childUuid>: 前缀 toolCallId 归属子会话并剥离前缀
+  const rootEvents = [];
+  const rootDrv = new AcpDriver({
+    agentId: "antigravity",
+    manifest: {name: "ACPTest", launch: {command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"]}},
+    env: process.env,
+    cwd: rootDir,
+    onEvent: e => rootEvents.push(e),
+  });
+  rootDrv.handleNotification("session/update", {
+    sessionId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    update: {sessionUpdate: "tool_call", toolCallId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:tc-1", title: "Edit"},
+  });
+  assert.equal(rootEvents.length, 1);
+  assert.equal(rootEvents[0].update.toolCallId, "tc-1");
+  assert.equal(rootEvents[0].update.childSessionId, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+  rootDrv.close();
   drv.close();
 }
 
@@ -3086,6 +3135,51 @@ async function testAntigravityResilienceAndWatchdog() {
   assert.equal(isRetryableAcpError(new Error("failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found")), true);
   assert.equal(formatAcpNetworkReason("failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found"), "后台断网导致模型配置未加载");
 
+  // 2b-agy. Antigravity 失败分类：配额、空回复重试、会话损坏/媒体预算、验证与预测权限、API Key 拒绝
+  assert.equal(isAgyQuotaNotice("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m0s.\n"), true);
+  assert.equal(isAgyQuotaNotice("⚠ 配额 reached"), false);
+  assert.equal(isAgyQuotaNotice("⚠ Quota reached\n第二行"), false);
+  assert.equal(isSoftAgentErrorReply("⚠ Individual quota reached. Please upgrade your subscription."), true);
+  assert.equal(isRetryableAcpError("⚠ Individual quota reached. Please upgrade your subscription."), false);
+  assert.equal(isAgyRetryNotice("⚠ Model produced invalid output."), true);
+  assert.equal(isAgyRetryNotice("⚠ Model produced invalid output.\n更多说明"), false);
+  assert.equal(isSoftAgentErrorReply("\n⚠ Model produced invalid output.\n"), true);
+  assert.equal(isSoftNetworkReply("\n⚠ Model produced invalid output.\n"), true);
+  assert.equal(isRetryableAcpError("⚠ Model produced invalid output."), true);
+  assert.equal(isSoftAgentErrorReply("⚠ Agent connection was lost and could not be re-established: Failed to rebuild agent: boom"), true);
+  assert.equal(isAgySessionLostNotice("⚠ Agent connection was lost and could not be re-established: Failed to rebuild agent: boom"), true);
+  assert.equal(isRetryableAcpError(new Error("Agent connection was lost and could not be re-established: Failed to rebuild agent: boom")), false);
+  const mediaBudget = "⚠ agent executor error: resolving message[52] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824";
+  assert.equal(isAgyMediaBudgetError(mediaBudget), true);
+  assert.equal(isAgySessionLostNotice(mediaBudget), true);
+  assert.equal(isSoftAgentErrorReply(mediaBudget), true);
+  assert.equal(isRetryableAcpError(mediaBudget), false);
+  assert.equal(formatAgyErrorNotice(mediaBudget).includes("24 MiB 上限"), true);
+  const corrupted = "⚠ Corrupted thought signature: bad (code 400)";
+  assert.equal(isAgyCorruptedThoughtSignature(corrupted), true);
+  assert.equal(isAgySessionLostNotice(corrupted), true);
+  assert.equal(isRetryableAcpError(corrupted), false);
+  assert.equal(isAgyCorruptedThoughtSignature("Corrupted thought signature without status"), false);
+  const verification = "⚠ PERMISSION_DENIED (code 403): reason:VALIDATION_REQUIRED";
+  assert.equal(isAgyVerificationError(verification), true);
+  assert.equal(formatAgyErrorNotice(verification).includes("需要完成 Google 账号验证"), true);
+  assert.equal(isRetryableAcpError(verification), false);
+  assert.equal(isAgyVerificationError("PERMISSION_DENIED (code 403): reason:API_KEY_INVALID"), false);
+  const prediction = `⚠ Error 403 PERMISSION_DENIED: permission aiplatform.endpoints.predict denied`;
+  assert.equal(isAgyPredictionPermissionDenied(prediction), true);
+  assert.equal(isSoftAgentErrorReply(prediction), true);
+  const keyErr = "⚠ agent executor error: generating and executing: Error 400, Message: API key not valid. Please pass a valid API key., Status: INVALID_ARGUMENT, Details: [map[reason:API_KEY_INVALID]]";
+  assert.equal(formatAgyErrorNotice(keyErr), "Google 拒绝了 API Key：API key not valid. Please pass a valid API key.");
+  assert.equal(formatAgyErrorNotice("⚠ failed to construct executor: plan model not specified"), "Antigravity 丢失了模型列表，请重新发送消息以重启并继续此会话。");
+  assert.equal(formatAgyErrorNotice("普通助手回复，不是错误"), null);
+  const promptDetail = agyPromptErrorDetail({message: "request failed", data: "PERMISSION_DENIED reason:VALIDATION_REQUIRED"});
+  assert.equal(promptDetail.kind, "verification");
+  assert.equal(agyPromptErrorDetail({message: "RESOURCE_EXHAUSTED: quota exceeded for project"}).kind, "quota");
+  assert.equal(agyPromptErrorDetail({message: "plain timeout"}), undefined);
+  // 软错误以 retryable 字段为准，不被正文中的 400 等字样二次否决
+  assert.equal(isRetryableAcpError({message: "session lost (code 400)", retryable: true, isSoftError: true}), true);
+  assert.equal(isRetryableAcpError({message: "quota", retryable: false, isSoftError: true}), false);
+
   assert.equal(isRetryableAcpError(new AcpStreamStallError(120_000)), true);
   assert.equal(isRetryableAcpError(new Error("stream reading error: unexpected EOF")), true);
   assert.equal(isRetryableAcpError(new Error("write udp 198.18.0.1:47714->1.1.1.1:53: write: operation not permitted")), true);
@@ -5274,9 +5368,24 @@ async function testDualModeBackgroundAndSelfBuildHardening() {
   assert.ok(selfBuildSrc.includes('"$rt_src"/xterm-*.tgz'), "self-build-apk.sh must hydrate xterm-*.tgz offline terminal archives");
 }
 
+async function testHistoryWindowRecoversStaleCursor() {
+  const {historyWindow} = await import("../runtime/session-history.mjs");
+  const msgs = [0, 1, 2, 3, 4, 5].map(i => ({id: `m${i}`, role: "user"}));
+  const messageId = m => m.id;
+  const isPrompt = () => true;
+  assert.deepEqual(historyWindow(msgs, null, 2, isPrompt, messageId), {start: 4, end: 6, nextCursor: "4:m4"});
+  assert.deepEqual(historyWindow(msgs, "4:m4", 2, isPrompt, messageId), {start: 2, end: 4, nextCursor: "2:m2"});
+  // 会话重建/重排后索引失效：按消息 id 重新定位，不再直接报“会话历史已变更”。
+  const reordered = [{id: "x9"}, {id: "m4"}, {id: "m5"}];
+  assert.deepEqual(historyWindow(reordered, "4:m4", 2, isPrompt, messageId), {start: 0, end: 1, nextCursor: null});
+  // 完全找不到 id 时回退到最新页，旧会话仍可继续翻页。
+  assert.deepEqual(historyWindow(msgs, "4:gone", 2, isPrompt, messageId), {start: 4, end: 6, nextCursor: "4:m4"});
+}
+
 await testLatestThreeAgentProtocolAdaptations();
 await testLiveUsageAndTelemetryRealtime();
 await testThreeAgentRetryAndThoughtAlignment();
+await testHistoryWindowRecoversStaleCursor();
 await testDualModeBackgroundAndSelfBuildHardening();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();

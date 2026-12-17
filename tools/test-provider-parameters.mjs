@@ -131,5 +131,10 @@ try {
   console.log(`Provider parameters: ${count} gateway combinations, native response fidelity, validation and nested overrides passed.`);
 } finally {
   for (const item of pending.values()) clearTimeout(item.timer);
-  child.kill(); lines.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); fs.rmSync(directory, {recursive: true, force: true});
+  child.kill(); lines.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+  // The gateway child may still be flushing its usage files when the server closes.
+  for (let attempt = 0; ; attempt++) {
+    try { fs.rmSync(directory, {recursive: true, force: true}); break; }
+    catch (error) { if (attempt >= 20) throw error; await new Promise(resolve => setTimeout(resolve, 50)); }
+  }
 }

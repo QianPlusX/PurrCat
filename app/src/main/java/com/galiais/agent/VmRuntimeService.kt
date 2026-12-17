@@ -206,6 +206,8 @@ class VmRuntimeService : Service() {
     @Volatile private var screenOff = false
     @Volatile private var appForeground = true
     private val hubAutoHealing = AtomicBoolean(false)
+    // codex/claude 引擎断线后的自动重连去重（与 hubAutoHealing 同模式）。
+    private val engineAutoReconnecting = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var screenReceiverRegistered = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -1225,6 +1227,7 @@ class VmRuntimeService : Service() {
                 emit(snapshot())
                 engineEvent(id, JSONObject().put("method", "galiais/daemonRestarting")
                     .put("params", JSONObject().put("disconnected", true).put("reason", reason.take(512))))
+                autoReconnectEngine(id, reason)
             }
         }, launcher, mode)
         if (id == "codex") engine = connection else claude = connection
@@ -1371,6 +1374,61 @@ class VmRuntimeService : Service() {
             engineInfo = engineInfo?.let { JSONObject(it).put("agentHub", JSONObject().put("error", reason)).toString() }
             engineEvent("agent-hub", JSONObject().put("method", "hub/disconnected").put("params", JSONObject().put("message", reason)))
             update(state, "外部 Agent 服务已断开 · $reason。请重启运行环境", progress = progress)
+        }
+    }
+
+    /**
+     * codex/claude 引擎断线后的自动重连：保活模式下短暂延迟后热重载
+     * （复用 reloadSingleEngine 的审批清理与 daemonRecovered 恢复路径），成功后由
+     * ConversationRepository 重开受影响会话并续跑。失败自动重试，最多 5 次、间隔 5 秒；
+     * 全部耗尽才提示用户手动重新加载。
+     */
+    private fun autoReconnectEngine(id: String, reason: String) {
+        if (!settings.keepRuntimeOnExit || state != "ready" || stopping.get() || destroyed.get() || maintaining) return
+        if (!engineAutoReconnecting.add(id)) return
+        update(state, "$id 引擎已断开，正在自动重连…", progress = progress)
+        worker.execute {
+            try {
+                Thread.sleep(1500L)
+                var attempt = 1
+                while (true) {
+                    if (stopping.get() || destroyed.get() || state != "ready") return@execute
+                    try {
+                        reloadSingleEngine(id).get(90, TimeUnit.SECONDS)
+                        android.util.Log.i("VmRuntimeService", "$id 引擎自动重连成功（第 $attempt 次）")
+                        main.post {
+                            if (!stopping.get() && !destroyed.get() && state == "ready") {
+                                update("ready", "$id 引擎已自动重连", progress = 1f)
+                            }
+                        }
+                        return@execute
+                    } catch (error: Exception) {
+                        if (stopping.get() || destroyed.get() || state != "ready") return@execute
+                        if (attempt >= 5) {
+                            android.util.Log.w("VmRuntimeService", "$id 引擎自动重连失败（已重试 5 次）：${error.message}")
+                            main.post {
+                                if (!stopping.get() && !destroyed.get() && state == "ready") {
+                                    engineEvent(id, JSONObject().put("method", "galiais/daemonRestarting")
+                                        .put("params", JSONObject().put("disconnected", true).put("giveUp", true)
+                                            .put("reason", reason.take(512))))
+                                    update(state, "$id 引擎重连失败（已重试 5 次），请在 Agent 管理页重新加载", progress = progress)
+                                }
+                            }
+                            return@execute
+                        }
+                        attempt++
+                        android.util.Log.w("VmRuntimeService", "$id 引擎自动重连第 $attempt 次失败：${error.message}，5 秒后重试")
+                        main.post {
+                            if (!stopping.get() && !destroyed.get() && state == "ready") {
+                                update(state, "$id 引擎重连失败，第 $attempt 次重试中（5 秒后）", progress = progress)
+                            }
+                        }
+                        Thread.sleep(5000L)
+                    }
+                }
+            } finally {
+                engineAutoReconnecting.remove(id)
+            }
         }
     }
 

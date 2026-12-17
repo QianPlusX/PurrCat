@@ -47,8 +47,11 @@ import androidx.compose.animation.core.tween
 import com.galiais.agent.ui.ds.SolMotionTokens
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -321,6 +324,12 @@ fun InlineVisualArtifactCard(
     }
     var contentHeightDp by remember(artifact.id) { mutableIntStateOf(minH) }
     var pageLoaded by remember(artifact.id) { mutableStateOf(false) }
+    // 预览滑出窗口可见范围时暂停 WebView 定时器与渲染，进入范围自动恢复，避免整屏滚动时多个内联预览持续占用。
+    // 默认 true（组合即可见）：首次 layout 前不误停，滚出范围后由 onGloballyPositioned 置 false 暂停。
+        var previewInWindow by remember(artifact.id) { mutableStateOf(true) }
+    // 窗口尺寸在组合中读取，确保每次重组都有最新值。
+    val containerSizePx = LocalWindowInfo.current.containerSize
+    var windowSizePx by remember(artifact.id) { mutableStateOf(containerSizePx) }
 
     val (accent, badgeTint) = when (artifact.kind) {
         ArtifactKind.MATH, ArtifactKind.LATEX -> G.claude to G.claudeTint
@@ -328,6 +337,9 @@ fun InlineVisualArtifactCard(
         ArtifactKind.CHART -> G.success to G.successTint
         else -> G.accent to G.accentContainer
     }
+
+    // 窗口尺寸变化时更新判停基准（尺寸在组合中读取，协程里只沿用结果）。
+    LaunchedEffect(containerSizePx) { windowSizePx = containerSizePx }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -465,6 +477,16 @@ fun InlineVisualArtifactCard(
                         lifecycleOwner.lifecycle.removeObserver(observer)
                     }
                 }
+                // 滑出窗口可见范围自动暂停，进入范围自动恢复：只有在页面已 resume 时才由预览可见性接管。
+                LaunchedEffect(artifact.id, showSource, previewInWindow) {
+                    if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
+                    val wv = webViewHolder.view ?: return@LaunchedEffect
+                    if (previewInWindow) {
+                        ArtifactWebViewPool.onWebViewVisible(wv)
+                    } else {
+                        ArtifactWebViewPool.onWebViewHidden(wv)
+                    }
+                }
                 Box(Modifier.fillMaxWidth().height(contentHeightDp.coerceIn(minH, maxH).dp), contentAlignment = Alignment.Center) {
                     if (!mountWebView) {
                         Text("正在准备${artifact.kind.label}预览…", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
@@ -474,7 +496,16 @@ fun InlineVisualArtifactCard(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(contentHeightDp.coerceIn(minH, maxH).dp)
-                                    .graphicsLayer { alpha = contentAlpha },
+                                    .graphicsLayer { alpha = contentAlpha }
+                                    // 只看与窗口（键盘/输入区扣除后）的竖向相交：滑出屏幕即暂停，进入范围即恢复。
+                                    .onGloballyPositioned { coords ->
+                                        val win = windowSizePx
+                                        val b = coords.boundsInWindow()
+                                        previewInWindow = win.height > 0 &&
+                                            b.height > 0f &&
+                                            b.bottom > 0f &&
+                                            b.top < win.height
+                                    },
                                 factory = { ctx ->
                                     pageLoaded = false
                                     ArtifactWebViewPool.acquire(ctx, interactiveScrollLock = interactiveKind).apply {

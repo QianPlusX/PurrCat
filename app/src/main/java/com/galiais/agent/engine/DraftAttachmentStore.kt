@@ -65,8 +65,9 @@ class DraftAttachmentStore(private val baseDir: File) {
             state.persist = enabled
             if (!enabled) {
                 val manifest = File(directory(route), "manifest.json")
-                val protected = manifest.isFile && JSONObject(readBytesBounded(manifest, MAX_MANIFEST_BYTES)
-                    .toString(Charsets.UTF_8)).optBoolean("recoveryOnly")
+                val protected = manifest.isFile && runCatching {
+                    JSONObject(readBytesBounded(manifest, MAX_MANIFEST_BYTES).toString(Charsets.UTF_8)).optBoolean("recoveryOnly")
+                }.getOrDefault(false)
                 if (!protected) clearEditable(directory(route))
                 if (state.editable == null) state.editable = recoverPending(route, state)
             } else state.protectedDraft = DraftAttachments()
@@ -141,9 +142,12 @@ class DraftAttachmentStore(private val baseDir: File) {
         for (dir in File(directory(route), "inflight").listFiles().orEmpty()) {
             val manifest = File(dir, "manifest.json")
             if (!manifest.isFile) continue
-            val entry = JSONObject(readBytesBounded(manifest, MAX_MANIFEST_BYTES).toString(Charsets.UTF_8))
+            // 坏记录留在原处待人工检查，但不能打断历史确认；readDraft 已按同样方式容错。
+            val entry = runCatching {
+                JSONObject(readBytesBounded(manifest, MAX_MANIFEST_BYTES).toString(Charsets.UTF_8))
+            }.getOrNull() ?: continue
             if (entry.optString("clientMessageId") != clientMessageId) continue
-            val op = entry.getString("operationId")
+            val op = entry.optString("operationId").takeIf { it.isNotEmpty() } ?: continue
             deletePending(route, op)
             state?.inFlight?.remove(op)
         }
@@ -221,11 +225,14 @@ class DraftAttachmentStore(private val baseDir: File) {
         for (record in File(directory(route), "inflight").listFiles().orEmpty()) {
             val file = File(record, "manifest.json")
             if (!file.isFile) continue
-            val manifest = JSONObject(readBytesBounded(file, MAX_MANIFEST_BYTES).toString(Charsets.UTF_8))
-            val op = manifest.getString("operationId")
+            val manifest = runCatching {
+                JSONObject(readBytesBounded(file, MAX_MANIFEST_BYTES).toString(Charsets.UTF_8))
+            }.getOrNull() ?: continue
+            val op = manifest.optString("operationId").takeIf { it.isNotEmpty() } ?: continue
             if (op in state.inFlight) continue
             val pending = readDraft(record)
-            check(pending.images.size == manifest.getJSONArray("images").length() &&
+            val expectedImages = manifest.optJSONArray("images") ?: continue
+            check(pending.images.size == expectedImages.length() &&
                 (!manifest.has("document") || pending.document != null)) { "待发附件损坏，请检查附件存储" }
             val merged = mergeDrafts(current, pending)
             if (merged != current) {
@@ -344,7 +351,9 @@ class DraftAttachmentStore(private val baseDir: File) {
         for (dir in baseDir.listFiles().orEmpty()) {
             val manifests = sequenceOf(File(dir, "manifest.json")) +
                 File(dir, "inflight").listFiles().orEmpty().asSequence().map { File(it, "manifest.json") }
-            if (manifests.any { it.isFile && JSONObject(it.readText()).optString("engineId") == engineId }) {
+            if (manifests.any {
+                    it.isFile && runCatching { JSONObject(it.readText()).optString("engineId") }.getOrNull() == engineId
+                }) {
                 check(dir.deleteRecursively())
             }
         }

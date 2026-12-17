@@ -71,6 +71,8 @@ class CodexEngine(
     private val lastTurnIds = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 追踪已收到 item/started 或流式增量、但尚未收到 item/completed 落盘确认的推理/回复/计划条目 ID（对齐 Codex 原生流缓冲语义）。 */
     private val inFlightStreamItemIds = mutableMapOf<String, MutableSet<String>>()
+    /** turn/completed 已到达但尾部在途流式项未清：待最后一项清空后收敛 running=false。 */
+    private val pendingTurnEnd = mutableSetOf<String>()
     private data class CachedCodexModelCatalog(
         val fetchedAtMs: Long,
         val accountVersion: Int,
@@ -583,7 +585,8 @@ class CodexEngine(
             val turnChanged = state.activeTurnId != before?.activeTurnId || state.running != (before?.running == true)
             val loadedSummary = summary(thread, state.summary.parent, state.summary.parentKind)
             state.copy(summary = if (before?.summary?.title == state.summary.title) loadedSummary else loadedSummary.copy(title = state.summary.title),
-                items = state.mergeHistoryItems(before, page.items), loaded = true, historyCursor = page.nextCursor,
+                items = state.mergeHistoryItems(before, page.items), loaded = true,
+                historyCursor = mergeHistoryCursor(state.items, state.historyCursor, page.items, page.nextCursor),
                 running = if (turnChanged) state.running else page.activeTurnId != null,
                 activeTurnId = if (turnChanged) state.activeTurnId else page.activeTurnId,
                 turnDurations = page.durations + state.turnDurations, providerId = providerId,
@@ -1400,6 +1403,7 @@ class CodexEngine(
             )
         }
         repo.persistOptions(newKey)
+        repo.settings.setConversationLinuxEnvId(newKey, repo.settings.conversationLinuxEnvId(key))
         return newKey
     }
 
@@ -2463,8 +2467,10 @@ class CodexEngine(
                 }
             }
             "thread/status/changed" -> threadKey?.let { key ->
+                // 线程连接级状态只增不清：turn 级 running 由 turn/started 与 turn/completed 维护，
+                // 否则 status 非 active 的间隙会把仍在流式的会话误判为已结束。
                 val active = params.obj("status")?.optString("type") == "active"
-                repo.update(key) { it.copy(running = active, activeTurnId = if (active) it.activeTurnId else null) }
+                if (active) repo.update(key) { it.copy(running = true) }
             }
             "thread/name/updated" -> threadKey?.let { key -> params.str("threadName")?.let { name ->
                 repo.update(key) { it.copy(summary = it.summary.copy(title = displayThreadTitle(name, it.summary.preview))) }
@@ -2525,6 +2531,7 @@ class CodexEngine(
             }
             "turn/started" -> threadKey?.let { key ->
                 newEmptyThreads -= key.id
+                pendingTurnEnd.remove(key.id)
                 inFlightStreamItemIds.remove(key.id)
                 val now = System.currentTimeMillis()
                 stepStartedAt[key.id] = now
@@ -2766,11 +2773,15 @@ class CodexEngine(
                             else -> it
                         }
                     }
+                    // 尾部 delta 可能晚于 turn/completed 到达：在途流式项未清前不置 running=false，
+                    // 否则正文继续更新而顶栏已显示「已结束」。最后一项 finish 清空 inFlight 后再收敛。
+                    val inFlight = inFlightStreamItemIds[key.id].isNullOrEmpty()
+                    if (!inFlight) pendingTurnEnd.add(key.id)
                     state.copy(
-                        running = false,
-                        activeTurnId = null,
-                        turnStartedAt = null,
-                        focusText = null,
+                        running = state.running && !inFlight,
+                        activeTurnId = if (inFlight) null else state.activeTurnId,
+                        turnStartedAt = if (inFlight) null else state.turnStartedAt,
+                        focusText = if (inFlight) null else state.focusText,
                         turnDurations = nextDurations,
                         items = normalizeSoftErrorTimelineItems(deduplicateTurnReasoningAndReplies(settledItems)),
                     )
@@ -2899,7 +2910,8 @@ class CodexEngine(
                 val previous = repo.findItem(key, mapped.id)
                 val merged = when {
                     mapped is TimelineItem.AgentMessage -> mapped.copy(
-                        text = if (!item.has("text") && previous is TimelineItem.AgentMessage) previous.text else mapped.text,
+                        // 终态快照 text 为空时保留流式累积正文，避免正文被清空。
+                        text = if ((!item.has("text") || mapped.text.isEmpty()) && previous is TimelineItem.AgentMessage && previous.text.isNotEmpty()) previous.text else mapped.text,
                         streaming = mapped.streaming && (previous as? TimelineItem.AgentMessage)?.streaming != false,
                         questions = if (!item.has("questions") && previous is TimelineItem.AgentMessage) previous.questions else mapped.questions,
                         delivery = mapped.delivery ?: (previous as? TimelineItem.AgentMessage)?.delivery,
@@ -2953,6 +2965,11 @@ class CodexEngine(
                     inFlightStreamItemIds[key.id]?.remove(merged.id)
                 }
                 repo.upsertItem(key, merged)
+                // 尾部在途项清空后收敛 turn/completed 已下达的终态。
+                if (key.id in pendingTurnEnd && inFlightStreamItemIds[key.id].isNullOrEmpty()) {
+                    pendingTurnEnd.remove(key.id)
+                    repo.update(key) { it.copy(running = false, activeTurnId = null, turnStartedAt = null, focusText = null) }
+                }
                 if (event.method == "item/completed" && (merged is TimelineItem.Reasoning || merged is TimelineItem.AgentMessage)) {
                     repo.update(key) { st ->
                         val deduped = deduplicateTurnReasoningAndReplies(st.items)
@@ -3177,17 +3194,53 @@ class CodexEngine(
                 },
                 protocol = "codex",
             )
-            "mcpServer/elicitation/request" -> PendingRequest.Elicitation(
-                engine = kind,
-                requestId = id,
-                conversation = conversation,
-                message = listOfNotNull(params.str("title"), params.str("message") ?: params.str("description")).joinToString("\n"),
-                raw = params,
-                schemaFields = parseElicitationSchema(params),
-                url = params.str("url"),
-                serverName = params.str("serverName"),
-                mode = params.str("mode") ?: if (params.str("url") != null) "url" else "form",
-            )
+            "mcpServer/elicitation/request" -> {
+                // Codex MCP 工具调用审批：_meta.codex_approval_kind=mcp_tool_call 且无表单字段时走审批卡。
+                val meta = params.optJSONObject("_meta")
+                val schema = params.optJSONObject("requestedSchema")
+                val props = schema?.optJSONObject("properties")
+                val formMode = params.str("mode") == null || params.str("mode") == "form"
+                val isMcpApproval = meta?.str("codex_approval_kind") == "mcp_tool_call" && formMode &&
+                    (schema == null || (schema.str("type") == "object" && (props == null || props.length() == 0)))
+                if (isMcpApproval) {
+                    val persist = meta?.opt("persist")
+                    val sessionPersist = when (persist) {
+                        is String -> persist == "session"
+                        is JSONArray -> (0 until persist.length()).any { persist.optString(it) == "session" }
+                        else -> false
+                    }
+                    val title = params.str("title") ?: "MCP 工具调用审批"
+                    val message = params.str("message") ?: params.str("description") ?: title
+                    val actions = buildList {
+                        add(PermissionOption("accept", "允许本次", "allow"))
+                        if (sessionPersist) add(PermissionOption("acceptForSession", "本会话始终允许", "allow_session"))
+                        add(PermissionOption("cancel", "拒绝", "deny"))
+                    }
+                    PendingRequest.ToolApproval(
+                        engine = kind,
+                        requestId = id,
+                        conversation = conversation,
+                        toolName = params.str("serverName")?.let { "$it·$title" } ?: title,
+                        input = JSONObject(),
+                        reason = message,
+                        changes = emptyList(),
+                        permissionOptions = actions,
+                        mcpServerName = params.str("serverName"),
+                    )
+                } else {
+                    PendingRequest.Elicitation(
+                        engine = kind,
+                        requestId = id,
+                        conversation = conversation,
+                        message = listOfNotNull(params.str("title"), params.str("message") ?: params.str("description")).joinToString("\n"),
+                        raw = params,
+                        schemaFields = parseElicitationSchema(params),
+                        url = params.str("url"),
+                        serverName = params.str("serverName"),
+                        mode = params.str("mode") ?: if (params.str("url") != null) "url" else "form",
+                    )
+                }
+            }
             "item/tool/call" -> {
                 val arguments = params.obj("arguments")
                 val toolName = params.optString("tool")
@@ -3332,6 +3385,16 @@ class CodexEngine(
                     jsonOf("action" to "accept", "content" to if (request.schemaFields.isNotEmpty()) JSONObject() else JSONObject.NULL, "_meta" to JSONObject.NULL)
                 is Decision.Deny -> jsonOf("action" to if (decision.interrupt) "cancel" else "decline", "content" to JSONObject.NULL, "_meta" to JSONObject.NULL)
                 else -> jsonOf("action" to "decline", "content" to JSONObject.NULL, "_meta" to JSONObject.NULL)
+            }
+            is PendingRequest.ToolApproval -> when (decision) {
+                // Codex MCP 工具审批回复格式（对齐 Codex TUI）：accept 时 content:null，会话持久授权带 _meta.persist=session。
+                is Decision.Allow, is Decision.AllowForSession -> {
+                    val optionId = (decision as? Decision.AllowForSession)?.let { _ -> "acceptForSession" }
+                    if (optionId != null) jsonOf("action" to "accept", "content" to JSONObject.NULL, "_meta" to jsonOf("persist" to "session"))
+                    else jsonOf("action" to "accept", "content" to JSONObject.NULL, "_meta" to JSONObject.NULL)
+                }
+                is Decision.Deny -> jsonOf("action" to "cancel", "content" to JSONObject.NULL, "_meta" to jsonOf("codex_approval_cancellation_reason" to "user"))
+                else -> jsonOf("action" to "cancel", "content" to JSONObject.NULL, "_meta" to jsonOf("codex_approval_cancellation_reason" to "user"))
             }
             else -> error("Codex 不处理此类请求")
         }

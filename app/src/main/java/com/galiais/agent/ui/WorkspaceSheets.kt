@@ -230,6 +230,52 @@ fun GitOverviewSheet(
                 }
             }
         }
+
+        if (showBranchDialog) {
+            GaliaisAlertDialog(
+                title = "切换或新建分支",
+                onDismissRequest = { showBranchDialog = false },
+                confirmText = "新建并切换",
+                confirmEnabled = newBranchInput.isNotBlank(),
+                dismissText = "关闭",
+                scrollable = false,
+                onConfirm = {
+                    val target = newBranchInput.trim()
+                    newBranchInput = ""
+                    showBranchDialog = false
+                    runGitOp("新建分支 $target") { files.gitCheckout(cwd, target, createNew = true) }
+                },
+            ) {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(branches, key = { it }, contentType = { "branch" }) { b ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                showBranchDialog = false
+                                if (b != currentBranch) runGitOp("切换分支 $b") { files.gitCheckout(cwd, b, createNew = false) }
+                            },
+                            shape = D.shape(8.dp),
+                            color = if (b == currentBranch) G.accentContainer else G.surfaceSubtle,
+                        ) {
+                            Text(
+                                (if (b == currentBranch) "● " else "  ") + b,
+                                style = SolTextRole.CodeBody.style(),
+                                color = if (b == currentBranch) G.accent else G.ink,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            )
+                        }
+                    }
+                }
+                GaliaisTextField(
+                    value = newBranchInput,
+                    onValueChange = { newBranchInput = it },
+                    label = { Text("新分支名称") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 
     if (showDiffs) {
@@ -246,50 +292,5 @@ fun GitOverviewSheet(
         )
     }
 
-    if (showBranchDialog) {
-        GaliaisAlertDialog(
-            title = "切换或新建分支",
-            onDismissRequest = { showBranchDialog = false },
-            confirmText = "新建并切换",
-            confirmEnabled = newBranchInput.isNotBlank(),
-            dismissText = "关闭",
-            scrollable = false,
-            onConfirm = {
-                val target = newBranchInput.trim()
-                newBranchInput = ""
-                showBranchDialog = false
-                runGitOp("新建分支 $target") { files.gitCheckout(cwd, target, createNew = true) }
-            },
-        ) {
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(branches, key = { it }, contentType = { "branch" }) { b ->
-                    Surface(
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            showBranchDialog = false
-                            if (b != currentBranch) runGitOp("切换分支 $b") { files.gitCheckout(cwd, b, createNew = false) }
-                        },
-                        shape = D.shape(8.dp),
-                        color = if (b == currentBranch) G.accentContainer else G.surfaceSubtle,
-                    ) {
-                        Text(
-                            (if (b == currentBranch) "● " else "  ") + b,
-                            style = SolTextRole.CodeBody.style(),
-                            color = if (b == currentBranch) G.accent else G.ink,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                        )
-                    }
-                }
-            }
-            GaliaisTextField(
-                value = newBranchInput,
-                onValueChange = { newBranchInput = it },
-                label = { Text("新分支名称") },
-                singleLine = true,
-                shape = D.fieldShape,
-                colors = galiaisTextFieldColors(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
 }
 

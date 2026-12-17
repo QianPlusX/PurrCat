@@ -2001,7 +2001,13 @@ private fun FileEditCard(item: TimelineItem.FileEdit) {
         trailing = "+${totals.first} -${totals.second}",
         icon = if (item.changes.size == 1) fileDiffIcon(item.changes.first().kind) else GaliaisIcons.FilePen,
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { InlineDiffList(item.changes) }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            InlineDiffList(item.changes)
+            val err = item.result?.trim().takeUnless { it.isNullOrEmpty() }
+            if (item.status == ItemStatus.FAILED && err != null) {
+                Text(err.take(1000), style = SolTheme.typography.bodySmall, color = G.danger)
+            }
+        }
     }
 }
 

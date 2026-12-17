@@ -25,6 +25,7 @@ import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.engine.ToolchainRepository
 import com.galiais.agent.engine.UsbPcBridgeReceiver
 import com.galiais.agent.engine.debug.DebugToolboxRepository
+import com.galiais.agent.engine.magpie.MagpieRepository
 import com.galiais.agent.engine.fs.PasswordVault
 import com.galiais.agent.engine.fs.RemoteStorageStore
 import com.galiais.agent.engine.fs.RemoteVfsClient
@@ -114,6 +115,7 @@ class GaliaisApplication : Application() {
     val dynamicIsland: DynamicIslandCoordinator by nonReentrantLazy("dynamicIsland") { DynamicIslandCoordinator(this, settings, conversations) }
     val debugToolbox: DebugToolboxRepository by nonReentrantLazy("debugToolbox") { DebugToolboxRepository(this) }
     val mobileServers: MobileServerCoordinator by nonReentrantLazy("mobileServers") { MobileServerCoordinator.get(this) }
+    val magpie: MagpieRepository by nonReentrantLazy("magpie") { MagpieRepository(this, settings, runtime) }
     val remoteStorageStore: RemoteStorageStore by nonReentrantLazy("remoteStorageStore") { RemoteStorageStore(File(filesDir, "remote-mounts.json")) }
     val remoteVfs: RemoteVfsClient by nonReentrantLazy("remoteVfs") { RemoteVfsClient(envSsh, File(cacheDir, "remote-vfs")) }
     val passwordVault: PasswordVault by nonReentrantLazy("passwordVault") { PasswordVault(File(filesDir, "archive-passwords.json")) }
@@ -177,6 +179,7 @@ class GaliaisApplication : Application() {
         runtime.bind()
         conversations.toString() // 立即开始订阅运行服务事件
         dynamicIsland.toString() // 启动灵动岛 / 实时更新协调器
+        magpie.ensureProviderConfigured() // 内置 magpie 网关：服务商默认出现且随环境自动启动
         appScope.launch {
             dynamicIsland.isAppForeground.collect { fg ->
                 runtime.setAppForeground(fg)

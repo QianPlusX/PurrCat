@@ -73,6 +73,8 @@ data class SettingsState(
     /** 在会话页中处于折叠状态的项目文件夹路径。 */
     val collapsedProjects: Set<String> = emptySet(),
     val trustedProjects: Set<String> = emptySet(),
+    /** 始终信任所有 Claude Code 项目目录（免手动逐个添加信任）。 */
+    val claudeAlwaysTrust: Boolean = false,
     val delegationEnabled: Boolean = true,
     /** 默认子代理目标 Agent ID：null 表示默认继承父会话 Agent。 */
     val delegationDefaultAgent: String? = null,
@@ -116,6 +118,17 @@ data class SettingsState(
     val renderMathFormulas: Boolean = true,
     /** 会话流式输出动效：smooth_fade / typewriter / luminous_sweep / ink_bloom / blur_slide / instant。 */
     val streamAnimationStyle: String = STREAM_ANIM_SMOOTH_FADE,
+
+    /** 聊天页展开内容高度模式：full=全部展开，capped=限制最大高度。 */
+    val chatExpandedHeightMode: String = CHAT_EXPANDED_HEIGHT_FULL,
+    /** 聊天页展开内容高度单位：dp=具体高度值，percent=页面实际高度百分比。 */
+    val chatExpandedHeightUnit: String = CHAT_EXPANDED_HEIGHT_UNIT_DP,
+    /** 聊天页展开内容高度数值：dp 模式为 dp 值，percent 模式为百分比。 */
+    val chatExpandedHeightValue: Int = CHAT_EXPANDED_HEIGHT_DEFAULT_VALUE,
+
+    /** 本地运行环境就绪后自动拉起内置 magpie 网关（默认开启，可在 magpie 页面关闭）。 */
+    val magpieAutoStart: Boolean = true,
+
     /** 会话流式输出流速档位：gentle / balanced / fast。 */
     val streamSpeed: String = STREAM_SPEED_BALANCED,
     val keepUnsentDrafts: Boolean = true,
@@ -255,6 +268,27 @@ const val STREAM_SPEED_GENTLE = "gentle"
 const val STREAM_SPEED_BALANCED = "balanced"
 const val STREAM_SPEED_FAST = "fast"
 val STREAM_SPEEDS = setOf(STREAM_SPEED_GENTLE, STREAM_SPEED_BALANCED, STREAM_SPEED_FAST)
+
+/** 聊天页展开内容高度模式：全部展开（不限制）。 */
+const val CHAT_EXPANDED_HEIGHT_FULL = "full"
+/** 聊天页展开内容高度模式：限制最大高度。 */
+const val CHAT_EXPANDED_HEIGHT_CAPPED = "capped"
+val CHAT_EXPANDED_HEIGHT_MODES = setOf(CHAT_EXPANDED_HEIGHT_FULL, CHAT_EXPANDED_HEIGHT_CAPPED)
+/** 高度单位：具体 dp 高度值。 */
+const val CHAT_EXPANDED_HEIGHT_UNIT_DP = "dp"
+/** 高度单位：页面实际高度的百分比。 */
+const val CHAT_EXPANDED_HEIGHT_UNIT_PERCENT = "percent"
+val CHAT_EXPANDED_HEIGHT_UNITS = setOf(CHAT_EXPANDED_HEIGHT_UNIT_DP, CHAT_EXPANDED_HEIGHT_UNIT_PERCENT)
+/** 默认最大高度（dp 模式 800dp，percent 模式按百分比换算）。 */
+const val CHAT_EXPANDED_HEIGHT_DEFAULT_VALUE = 800
+/** dp 模式允许的最小高度。 */
+const val CHAT_EXPANDED_HEIGHT_MIN_DP = 120
+/** dp 模式允许的最大高度。 */
+const val CHAT_EXPANDED_HEIGHT_MAX_DP = 4000
+/** percent 模式允许的最小百分比。 */
+const val CHAT_EXPANDED_HEIGHT_MIN_PERCENT = 10
+/** percent 模式允许的最大百分比。 */
+const val CHAT_EXPANDED_HEIGHT_MAX_PERCENT = 100
 
 const val DEFAULT_WORKSPACE = "/home/agent/workspace"
 const val RUNTIME_MODE_ROOT = "root"
@@ -681,6 +715,7 @@ class AppSettings(context: Context) {
                 // 内置空默认工作区出厂即默认信任，避免用户首次新建 Claude Code 会话就被勾选框卡住；外部目录仍需显式确认，并可在设置中随时移除。
                 setOf(DEFAULT_WORKSPACE)
             },
+            claudeAlwaysTrust = prefs.getBoolean("claude.alwaysTrust", false),
             delegationEnabled = prefs.getBoolean("delegation.enabled", true),
             delegationDefaultAgent = prefs.getString("delegation.defaultAgent", null)?.trim()?.takeIf { it.isNotEmpty() },
             delegationDefaultProviderId = if (prefs.contains("delegation.defaultProviderId")) {
@@ -696,6 +731,13 @@ class AppSettings(context: Context) {
             streamingHaptics = prefs.getBoolean("chat.streamingHaptics", false),
             debugHudEnabled = prefs.getBoolean("debug.hudEnabled", false),
             expandThinking = prefs.getBoolean("chat.expandThinking", false),
+            chatExpandedHeightMode = prefs.getString("chat.expandedHeightMode", CHAT_EXPANDED_HEIGHT_FULL)
+                ?.takeIf { it in CHAT_EXPANDED_HEIGHT_MODES } ?: CHAT_EXPANDED_HEIGHT_FULL,
+            chatExpandedHeightUnit = prefs.getString("chat.expandedHeightUnit", CHAT_EXPANDED_HEIGHT_UNIT_DP)
+                ?.takeIf { it in CHAT_EXPANDED_HEIGHT_UNITS } ?: CHAT_EXPANDED_HEIGHT_UNIT_DP,
+            chatExpandedHeightValue = prefs.getInt("chat.expandedHeightValue", CHAT_EXPANDED_HEIGHT_DEFAULT_VALUE)
+                .coerceAtLeast(1),
+            magpieAutoStart = prefs.getBoolean("magpie.autoStart", true),
             showTokenUsage = prefs.getBoolean("chat.showTokenUsage", true),
             enterToSend = prefs.getBoolean("chat.enterToSend", false),
             plainTextEditor = prefs.getBoolean("general.plainTextEditor", false),
@@ -1227,10 +1269,35 @@ class AppSettings(context: Context) {
     fun setEditorFormatToolbar(value: Boolean) = edit { putBoolean("general.editorFormatToolbar", value) }
     fun setEditorAutoPair(value: Boolean) = edit { putBoolean("general.editorAutoPair", value) }
     fun setEditorMonospace(value: Boolean) = edit { putBoolean("general.editorMonospace", value) }
+
+
+
     fun setEditorPlainFallbackThreshold(value: Int) {
         require(value in EDITOR_FALLBACK_THRESHOLDS) { "不支持的保护阈值：$value" }
         edit { putInt("general.editorPlainFallbackThreshold", value) }
     }
+
+    /** 聊天页展开内容高度模式：full（全部展开）/ capped（限制最大高度）。 */
+    fun setChatExpandedHeightMode(value: String) {
+        require(value in CHAT_EXPANDED_HEIGHT_MODES) { "不支持的聊天展开高度模式：$value" }
+        edit { putString("chat.expandedHeightMode", value) }
+    }
+
+    /** 聊天页展开内容高度单位：dp（具体高度）/ percent（页面实际高度百分比）。 */
+    fun setChatExpandedHeightUnit(value: String) {
+        require(value in CHAT_EXPANDED_HEIGHT_UNITS) { "不支持的聊天展开高度单位：$value" }
+        edit { putString("chat.expandedHeightUnit", value) }
+    }
+
+    /** 聊天页展开内容高度数值：dp 模式为 dp 值，percent 模式为百分比。 */
+    fun setChatExpandedHeightValue(value: Int) {
+        require(value > 0) { "聊天展开高度必须为正数：$value" }
+        edit { putInt("chat.expandedHeightValue", value) }
+    }
+
+    /** 本地运行环境就绪后是否自动拉起内置 magpie 网关。 */
+    fun setMagpieAutoStart(value: Boolean) = edit { putBoolean("magpie.autoStart", value) }
+
     fun setShowComposerWordCount(value: Boolean) = edit { putBoolean("general.showComposerWordCount", value) }
     fun setUserMessageRenderMode(mode: String) {
         require(mode in USER_RENDER_MODES) { "不支持的用户消息渲染模式：$mode" }
@@ -1373,6 +1440,13 @@ class AppSettings(context: Context) {
     }
     fun trust(project: String) = edit { putStringSet("claude.trusted", stateFlow.value.trustedProjects + project) }
     fun untrust(project: String) = edit { putStringSet("claude.trusted", stateFlow.value.trustedProjects - project) }
+    fun setClaudeAlwaysTrust(value: Boolean) = edit { putBoolean("claude.alwaysTrust", value) }
+
+    /** 是否信任指定项目目录：开启「始终信任」后所有目录视为已信任。 */
+    fun isProjectTrusted(project: String): Boolean {
+        val s = stateFlow.value
+        return s.claudeAlwaysTrust || project in s.trustedProjects
+    }
 
     fun saveProvider(provider: CustomProvider, apiKey: String? = null, clearKey: Boolean = false, apiKeysPool: List<String>? = null) {
         require(provider.name.isNotBlank() && provider.name.length <= 80) { "请填写服务商名称，最多 80 字" }

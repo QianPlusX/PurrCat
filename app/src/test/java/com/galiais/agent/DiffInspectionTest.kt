@@ -16,6 +16,19 @@ class DiffInspectionTest {
     private fun edit(id: String, path: String = "$id.kt") = TimelineItem.FileEdit(id,
         listOf(FileDiff(path, "update", "@@ -1 +1 @@\n-old\n+new\n")), ItemStatus.COMPLETED)
 
+    @Test fun claudeStructuredPatchRendersRealFileLineNumbers() {
+        val patch = org.json.JSONArray().put(org.json.JSONObject()
+            .put("oldStart", 10).put("oldLines", 3)
+            .put("newStart", 10).put("newLines", 4)
+            .put("lines", org.json.JSONArray().put(" context").put("-old line").put("+new line").put("+added").put(" tail")))
+        val rendered = unifiedDiffFromStructuredPatch("src/a.kt", patch)!!
+        assertTrue(rendered.startsWith("--- a/src/a.kt\n+++ b/src/a.kt\n"))
+        assertTrue(rendered.contains("@@ -10,3 +10,4 @@\n context\n-old line\n+new line\n+added\n tail"))
+        assertNull(unifiedDiffFromStructuredPatch("src/a.kt", org.json.JSONArray()))
+        assertNull(unifiedDiffFromStructuredPatch("src/a.kt", org.json.JSONArray().put(org.json.JSONObject().put("lines", org.json.JSONArray()))))
+        assertEquals(11, indexDiff(rendered).summary.firstChangedLine)
+    }
+
     @Test fun statisticsAndRowsAgreeForHeaderLikeContentAndMultipleFiles() {
         val diff = "--- a/one\n+++ b/one\n@@ -8,2 +8,2 @@\n--- literal\n+++ literal\n context\n" +
             "diff --git a/two b/two\n--- a/two\n+++ b/two\n@@ -0,0 +1,1 @@\n+created\n"

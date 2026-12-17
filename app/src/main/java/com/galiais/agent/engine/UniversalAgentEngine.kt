@@ -2010,7 +2010,33 @@ class AgentHubController(val repo: ConversationRepository) {
             val rawInput = toolCall.optJSONObject("rawInput") ?: params
             val options = params.arr("options").objects().mapNotNull { option ->
                 val id = option.str("optionId")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                PermissionOption(id, option.str("name") ?: id, option.optString("kind"))
+                // AGY 危险 Allow Always 选项在 _meta["agy.security.warning"] 携带警示文案。
+                val warn = option.optJSONObject("_meta")?.optJSONObject("agy.security.warning")
+                    ?.let { it.str("message")?.trim()?.takeIf { m -> m.isNotEmpty() } ?: it.str("title")?.trim()?.takeIf { t -> t.isNotEmpty() } }
+                    ?.take(512)
+                PermissionOption(id, option.str("name") ?: id, option.optString("kind"), warn)
+            }
+            // Antigravity 的 interaction_ 权限请求实为单选提问卡：不得按审批自动放行。
+            val toolCallId = toolCall.str("toolCallId") ?: params.str("toolCallId") ?: ""
+            if (toolCallId.startsWith("interaction_") && options.isNotEmpty() && key != null) {
+                val q = Question(
+                    id = "interaction",
+                    header = "",
+                    text = title,
+                    options = options.map { it.name.ifBlank { it.id } },
+                    allowOther = false,
+                    secret = false,
+                    multiSelect = false,
+                )
+                repo.addRequest(PendingRequest.UserInput(
+                    engine = kind,
+                    requestId = reqId,
+                    conversation = key,
+                    questions = listOf(q),
+                    protocol = "acp_interaction",
+                    rawClaudeInput = jsonOf("options" to JSONArray(options.map { jsonOf("id" to it.id, "label" to it.name.ifBlank { it.id }) })),
+                ))
+                return
             }
             val planMd = rawInput.str("plan")
                 ?: rawInput.str("planMarkdown")
@@ -2029,6 +2055,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 ))
             }
             val diffChanges = extractAcpFileDiffs(toolKind, rawInput, toolCall.arr("content").objects())
+            val securityWarning = options.mapNotNull { it.warning }.firstOrNull()
             repo.addRequest(PendingRequest.ToolApproval(
                 engine = kind,
                 requestId = reqId,
@@ -2041,6 +2068,8 @@ class AgentHubController(val repo: ConversationRepository) {
                 isExitPlanMode = isPlanReview,
                 planMarkdown = planMd,
                 planFilePath = planPath,
+                description = securityWarning,
+                defaultToNo = securityWarning != null && options.any { it.kind == "allow_always" },
             ))
             return
         }
@@ -2242,7 +2271,7 @@ class AgentHubController(val repo: ConversationRepository) {
                             repo.update(key) { it.copy(remoteSessionId = remoteSessionId) }
                         }
                         if (stopReason != "cancelled" && isSoftAgentErrorMessage(finalText)) {
-                            val cleanErr = stripSoftErrorPrefix(finalText).ifBlank { "${kind.label} 执行失败" }
+                            val cleanErr = formatAgyErrorNotice(finalText) ?: stripSoftErrorPrefix(finalText).ifBlank { "${kind.label} 执行失败" }
                             repo.findItem(key, "")
                             repo.update(key) { st ->
                                 val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items, cleanErr)
@@ -2517,7 +2546,12 @@ class AgentHubController(val repo: ConversationRepository) {
             }
             "tool_call", "tool_call_update" -> {
                 clearTransientNetworkFocusIfPresent(repo, key)
-                val callId = update.str("toolCallId") ?: ("tool-" + newId())
+                val explicitCallId = update.str("toolCallId")?.takeIf { it.isNotBlank() }
+                // 缺工具 ID 时用 title/kind/rawInput 生成稳定哈希，让后续无 ID 的 tool_call_update 能配对到同一张卡。
+                val callId = explicitCallId ?: run {
+                    val seed = listOf(update.optString("title"), update.optString("kind"), update.opt("rawInput")?.toString().orEmpty()).joinToString("|")
+                    "tool-" + seed.hashCode().toUInt().toString(16)
+                }
                 val existing = repo.findItem(key, callId)
                 val title = update.str("title")?.takeIf { it.isNotBlank() }
                     ?: (existing as? TimelineItem.ToolCall)?.name.orEmpty()
@@ -2591,7 +2625,7 @@ class AgentHubController(val repo: ConversationRepository) {
                     isCommand -> {
                         commandStartedAt.putIfAbsent(callId, System.currentTimeMillis())
                         val cmd = rawCommand ?: (existing as? TimelineItem.CommandRun)?.command ?: title.ifBlank { "执行命令" }
-                        val cmdCwd = rawInputObj?.str("cwd") ?: rawInputObj?.str("Cwd")
+                        val cmdCwd = rawInputObj?.str("cwd") ?: rawInputObj?.str("Cwd") ?: rawInputObj?.str("WorkingDirectory")
                         val exitCode = (rawOutputAny as? JSONObject)?.let { o ->
                             if (o.has("exitCode")) o.optInt("exitCode") else if (o.has("exit_code")) o.optInt("exit_code") else null
                         } ?: if (st == ItemStatus.COMPLETED) 0 else null
@@ -2643,6 +2677,18 @@ class AgentHubController(val repo: ConversationRepository) {
                         artifactType = artType,
                     ))
                 }
+            }
+            "plan_update" -> {
+                clearTransientNetworkFocusIfPresent(repo, key)
+                val plan = update.optJSONObject("plan")
+                val planType = plan?.str("type") ?: "items"
+                if (plan != null && planType == "items") {
+                    val steps = parsePlanSteps(plan.optJSONArray("entries") ?: JSONArray())
+                    repo.update(key) { it.copy(plan = steps, planExplanation = if (steps.isEmpty()) null else (update.str("title") ?: it.planExplanation)) }
+                }
+            }
+            "plan_removed" -> {
+                repo.update(key) { it.copy(plan = emptyList(), planExplanation = null) }
             }
             "focus_update" -> {
                 val focus = update.str("focus") ?: update.str("text")
@@ -2817,14 +2863,25 @@ class AgentHubController(val repo: ConversationRepository) {
             }
         }
         if (diffs.isNotEmpty() || rawInput == null) return diffs
-        val path = rawInput.str("path") ?: rawInput.str("file_path") ?: rawInput.str("filePath") ?: return emptyList()
+        val path = rawInput.str("path") ?: rawInput.str("file_path") ?: rawInput.str("filePath")
+            ?: rawInput.str("Path") ?: rawInput.str("AbsolutePath") ?: rawInput.str("TargetFile") ?: return emptyList()
+        // Antigravity 大写别名：{Path, Content} / {Path, Edits:[{Target, Replacement}]}。
+        val edits = rawInput.optJSONArray("Edits")?.objects().orEmpty()
+        if (edits.isNotEmpty()) {
+            val body = edits.joinToString("\n") {
+                val target = it.str("Target") ?: it.str("target").orEmpty()
+                val replacement = it.str("Replacement") ?: it.str("replacement").orEmpty()
+                unifiedDiff(path, target, replacement)
+            }
+            return listOf(FileDiff(path, "update", body))
+        }
         return when {
             rawInput.has("old_string") || rawInput.has("new_string") ->
                 listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("old_string"), rawInput.optString("new_string"))))
             rawInput.has("oldText") || rawInput.has("newText") ->
                 listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("oldText"), rawInput.optString("newText"))))
-            kind == "write" && rawInput.has("content") ->
-                listOf(FileDiff(path, "add", unifiedDiff(path, "", rawInput.optString("content"))))
+            (kind == "write" || kind == "edit") && (rawInput.has("content") || rawInput.has("Content")) ->
+                listOf(FileDiff(path, "add", unifiedDiff(path, "", rawInput.optString("content").ifBlank { rawInput.optString("Content") })))
             kind == "delete" ->
                 listOf(FileDiff(path, "delete", ""))
             else -> emptyList()
@@ -2961,6 +3018,7 @@ class AgentHubController(val repo: ConversationRepository) {
             )
         }
         repo.persistOptions(newKey)
+        settings.setConversationLinuxEnvId(newKey, settings.conversationLinuxEnvId(key))
         return newKey
     }
 
@@ -3255,11 +3313,13 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         repo.update(key, restoringHistory = true) { state ->
             state.copy(
                 summary = state.summary.copy(
-                    title = if (before?.summary?.title == state.summary.title) session.str("title") ?: state.summary.title else state.summary.title,
+                    // 本地首条预览/重命名优先，Hub 记录的占位或旧标题不得覆盖。
+                    title = if (before?.summary?.title == state.summary.title)
+                        mergeListedTitle(state.summary.title, session.str("title").orEmpty()) else state.summary.title,
                     cwd = session.str("cwd") ?: state.summary.cwd,
                 ),
                 items = state.mergeHistoryItems(before, items),
-                historyCursor = res.str("nextCursor"),
+                historyCursor = mergeHistoryCursor(state.items, state.historyCursor, items, res.str("nextCursor")),
                 plan = if (before?.plan !== state.plan) state.plan else if (session.has("plan") || restoredSteps.isNotEmpty()) restoredSteps else state.plan,
                 planExplanation = if (before?.plan !== state.plan) state.planExplanation else if (session.has("plan")) restoredPlanExpl else restoredPlanExpl ?: state.planExplanation,
                 loaded = true,
@@ -3622,7 +3682,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val stopReason = res.optString("stopReason", "end_turn")
             val finalText = res.optString("text")
             if (stopReason != "cancelled" && isSoftAgentErrorMessage(finalText)) {
-                val cleanErr = stripSoftErrorPrefix(finalText).ifBlank { "${kind.label} 执行失败" }
+                val cleanErr = formatAgyErrorNotice(finalText) ?: stripSoftErrorPrefix(finalText).ifBlank { "${kind.label} 执行失败" }
                 repo.findItem(key, "")
                 repo.update(key) { st ->
                     val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items, cleanErr)
@@ -3898,6 +3958,19 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
     override fun resolve(request: PendingRequest, decision: Decision) {
         when (request) {
             is PendingRequest.UserInput -> {
+                if (request.protocol == "acp_interaction") {
+                    val chosen = when (decision) {
+                        is Decision.Answers -> decision.values.values.flatten().firstOrNull()
+                        is Decision.SkipQuestions -> decision.values.values.flatten().firstOrNull()
+                        else -> null
+                    }
+                    val opts = request.rawClaudeInput?.optJSONArray("options")?.objects().orEmpty()
+                    val selected = chosen?.let { label -> opts.firstOrNull { (it.str("label") ?: it.str("id")) == label } }
+                    val outcome = if (selected == null) jsonOf("outcome" to jsonOf("outcome" to "cancelled"))
+                        else jsonOf("outcome" to jsonOf("outcome" to "selected", "optionId" to selected.str("id")))
+                    runtime.hubRespond(request.requestId, outcome)
+                    return
+                }
                 when (decision) {
                     is Decision.Answers -> {
                         val answersObj = JSONObject()

@@ -4,8 +4,11 @@ import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationSnapshotCache
 import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.ConversationSummary
+import com.galiais.agent.engine.AGENT_FAILURE_RETRY_DELAY_MS
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.FAILURE_CONTINUATION_PROMPT
 import com.galiais.agent.engine.ItemStatus
+import com.galiais.agent.engine.MAX_AGENT_FAILURE_RETRIES
 import com.galiais.agent.engine.NETWORK_CONTINUATION_PROMPT
 import com.galiais.agent.engine.NetworkRecoveryGate
 import com.galiais.agent.engine.TimelineItem
@@ -16,6 +19,13 @@ import com.galiais.agent.engine.discardUncommittedTurnStepItems
 import com.galiais.agent.engine.evictClaudeAbandonedStreamBlocks
 import com.galiais.agent.engine.extractClaudeTaskExitCode
 import com.galiais.agent.engine.formatAgentNetworkReason
+import com.galiais.agent.engine.formatAgyErrorNotice
+import com.galiais.agent.engine.isAgyMediaBudgetError
+import com.galiais.agent.engine.isAgyQuotaNotice
+import com.galiais.agent.engine.isAgyRetryNotice
+import com.galiais.agent.engine.isAgySessionLostNotice
+import com.galiais.agent.engine.isAgyPredictionPermissionDenied
+import com.galiais.agent.engine.isAgyVerificationError
 import com.galiais.agent.engine.formatClaudeApiRetryFocus
 import com.galiais.agent.engine.formatCodexStreamRetryFocus
 import com.galiais.agent.engine.hasCurrentTurnNotice
@@ -137,6 +147,18 @@ class NetworkResilienceTest {
             }
         }
         assertEquals(60_000L, computeAgentRetryDelayMs(15))
+    }
+
+    @Test
+    fun failureRetriesAreBoundedToFiveAttemptsEveryFiveSeconds() {
+        // 非网络类失败（如 API Error 400）也自动重试：最多 5 次、固定间隔 5 秒。
+        assertEquals(5, MAX_AGENT_FAILURE_RETRIES)
+        assertEquals(5_000L, AGENT_FAILURE_RETRY_DELAY_MS)
+        // 失败重试提示词属内部合成消息，不得在时间线渲染为真实用户气泡。
+        assertTrue(isSyntheticNetworkContinuationPrompt(FAILURE_CONTINUATION_PROMPT))
+        assertTrue(isSyntheticNetworkContinuationPrompt(NETWORK_CONTINUATION_PROMPT))
+        // 合成续跑提示词不得被当成可重试的网络错误。
+        assertFalse(isRetryableAgentNetworkError(FAILURE_CONTINUATION_PROMPT))
     }
 
     @Test
@@ -570,6 +592,36 @@ class NetworkResilienceTest {
         assertEquals(cleanLocationErr, stripSoftErrorPrefix(locationErr))
         assertFalse(isSoftAgentErrorMessage("⚠️ 注意：操作前请先备份。"))
         assertFalse(isSoftAgentErrorMessage("状态栏示例：\n```text\n⚠ 完全访问 ▾\n```"))
+
+        // Antigravity 失败分类：配额/空回复重试/会话损坏/验证/预测权限与提示文案
+        val quota = "⚠ Individual quota reached. Please upgrade your subscription. Resets in 2h30m0s."
+        val mediaBudget = "⚠ agent executor error: resolving message[52] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824"
+        val verification = "⚠ PERMISSION_DENIED (code 403): reason:VALIDATION_REQUIRED"
+        assertTrue(isAgyQuotaNotice(quota))
+        assertTrue(isSoftAgentErrorMessage(quota))
+        assertFalse(isRetryableAgentNetworkError(quota))
+        assertTrue(isAgyRetryNotice("⚠ Model produced invalid output."))
+        assertTrue(isSoftAgentErrorMessage("⚠ Model produced invalid output."))
+        assertTrue(isRetryableAgentNetworkError("⚠ Model produced invalid output."))
+        assertTrue(isAgyMediaBudgetError(mediaBudget))
+        assertTrue(isAgySessionLostNotice(mediaBudget))
+        assertTrue(isSoftAgentErrorMessage(mediaBudget))
+        assertFalse(isRetryableAgentNetworkError(mediaBudget))
+        assertTrue(formatAgyErrorNotice(mediaBudget)!!.contains("24 MiB 上限"))
+        val corrupted = "⚠ Corrupted thought signature: bad (code 400)"
+        assertTrue(isAgySessionLostNotice(corrupted))
+        assertFalse(isRetryableAgentNetworkError(corrupted))
+        assertTrue(isAgySessionLostNotice("⚠ Agent connection was lost and could not be re-established: Failed to rebuild agent: boom"))
+        assertTrue(isAgyVerificationError(verification))
+        assertTrue(formatAgyErrorNotice(verification)!!.contains("需要完成 Google 账号验证"))
+        assertFalse(isRetryableAgentNetworkError(verification))
+        assertTrue(isAgyPredictionPermissionDenied("⚠ Error 403 PERMISSION_DENIED: permission aiplatform.endpoints.predict denied"))
+        assertTrue(isSoftAgentErrorMessage("⚠ Error 403 PERMISSION_DENIED: permission aiplatform.endpoints.predict denied"))
+        assertEquals(
+            "Google 拒绝了 API Key：API key not valid. Please pass a valid API key.",
+            formatAgyErrorNotice("⚠ agent executor error: generating and executing: Error 400, Message: API key not valid. Please pass a valid API key., Status: INVALID_ARGUMENT, Details: [map[reason:API_KEY_INVALID]]"),
+        )
+        assertEquals(null, formatAgyErrorNotice("普通助手回复，不是错误"))
         assertEquals(null, splitTrailingSoftAgentError("示例：\n```text\n⚠ FAILED_PRECONDITION (code 400): demo\n```"))
 
         // 单独软错误消息升格为 error Notice；正文末尾拼接的 `\n⚠ ...` 拆分为正文 + error Notice

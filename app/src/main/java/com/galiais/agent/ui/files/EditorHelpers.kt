@@ -79,7 +79,7 @@ internal fun applySmartEnterIndent(prev: TextFieldValue, next: TextFieldValue, t
     if (!prefixOk || !suffixOk) return next
 
     val prevLineStart = next.text.lastIndexOf('\n', (cursor - 2).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
-    val prevLine = next.text.substring(prevLineStart, cursor - 1)
+    val prevLine = next.text.substring(prevLineStart, (cursor - 1).coerceAtLeast(prevLineStart))
     val baseIndent = prevLine.takeWhile { it == ' ' || it == '\t' }
     val trimmedPrev = prevLine.trimEnd()
     val extraIndent = if (trimmedPrev.endsWith("{") || trimmedPrev.endsWith(":") || trimmedPrev.endsWith("(") || trimmedPrev.endsWith("[")) {

@@ -75,8 +75,35 @@ async function readFirstPromptFromJsonl(filePath) {
   return "";
 }
 
+// 只读文件尾部有界窗口（最多 4 MiB），长会话子代理日志不全量读入内存。
+const JSONL_TAIL_MAX_BYTES = 4 * 1024 * 1024;
+
+async function readTailText(filePath, maxBytes = JSONL_TAIL_MAX_BYTES) {
+  let fh;
+  try {
+    fh = await fs.open(filePath, "r");
+    const st = await fh.stat();
+    const size = Number(st.size) || 0;
+    if (size <= 0) return "";
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    await fh.read(buf, 0, buf.length, start);
+    let text = buf.toString("utf8");
+    // 从中间截断时丢弃首行残片，避免解析出半截 JSON。
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return text;
+  } catch {
+    return "";
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
 async function readAllMessagesFromJsonl(filePath, maxLines = 400) {
-  const raw = await fs.readFile(filePath, "utf8").catch(() => "");
+  const raw = await readTailText(filePath);
   if (!raw) return [];
   const out = [];
   for (const line of raw.split(/\r?\n/)) {

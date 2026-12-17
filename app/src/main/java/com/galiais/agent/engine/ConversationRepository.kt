@@ -35,6 +35,15 @@ import org.json.JSONObject
 internal fun restartAffects(channel: EngineKind, engine: EngineKind): Boolean =
     if (channel == EngineKind.HUB) !engine.isClaudeFamily && !engine.isCodexFamily else engine == channel
 
+/**
+ * 引擎连接断开时，是否应把当前轮次标记为已结束。
+ * - 仅 App 侧 RPC 连接断开（disconnected=true, giveUp=false）：guest 里的引擎可能仍在执行同一轮次，
+ *   不得宣告结束，否则界面显示“已结束”而引擎仍在跑；保留 running 等自动重连后由引擎续上。
+ * - 自动重连彻底失败（giveUp=true）或引擎守护进程确实重启：上一轮结果已不可知，结束流式并置为非运行中。
+ */
+internal fun engineDisconnectEndsTurn(disconnected: Boolean, giveUp: Boolean): Boolean =
+    !disconnected || giveUp
+
 /** Traverse authoritative pages once, even when a stale cursor repeats. */
 internal suspend fun <T : Any> requireForkTarget(
     target: String, readPage: suspend (String?) -> Pair<T?, String?>,
@@ -732,10 +741,20 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     private fun mergeListedSummary(listed: ConversationSummary, previous: ConversationState?, current: ConversationState?): ConversationState {
         if (current == null) return initialState(listed).copy(running = listed.running)
-        val title = if (current.summary.title != previous?.summary?.title) current.summary.title else listed.title
+        // 本地刚写入的标题（首条消息预览、用户重命名）优先于列表摘要；只有占位标题才采用引擎返回的标题。
+        val title = mergeListedTitle(current.summary.title, listed.title)
         val resolvedParent = listed.parent ?: current.summary.parent
         val resolvedParentKind = if (resolvedParent == null) null else current.summary.parentKind ?: listed.parentKind
-        return current.copy(summary = listed.copy(title = title, parent = resolvedParent, parentKind = resolvedParentKind).asIndependentCopy())
+        // 列表摘要缺失 cwd/gitBranch/tag 时保留本地已识别的值，避免刷新一次就丢工作目录。
+        val merged = listed.copy(
+            title = title,
+            parent = resolvedParent,
+            parentKind = resolvedParentKind,
+            cwd = listed.cwd ?: current.summary.cwd,
+            gitBranch = listed.gitBranch ?: current.summary.gitBranch,
+            tag = listed.tag ?: current.summary.tag,
+        )
+        return current.copy(summary = merged.asIndependentCopy())
     }
 
     /** 重新拉取内置与已安装外部 Agent 的会话列表；已打开会话的时间线保留。 */
@@ -834,7 +853,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 val hydrated = snap.items.map { restoreMessageMetadata(k, it) }
                 val hydratedSnap = snap.copy(items = hydrated)
                 putPreloadedSnapshot(k, hydratedSnap)
-                prewarmTimelinePreview(k, hydrated, hydratedSnap.turnDurations, running = false)
+                prewarmTimelinePreview(k, hydrated, hydratedSnap.turnDurations, running = hydratedSnap.running)
             }
         }
     }
@@ -954,6 +973,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun update(key: ConversationKey, restoringHistory: Boolean = false, block: (ConversationState) -> ConversationState) {
+        if (key in deletingConversations) return
         flushStreamingDeltas(key)
         val current = conversationsFlow.value
         val existing = current[key] ?: initialState(ConversationSummary(key, "新会话", "", null, System.currentTimeMillis()))
@@ -1034,9 +1054,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     private fun scheduleSnapshotSave(key: ConversationKey, snapshotState: ConversationState) {
         snapshotSaveJobs.remove(key)?.cancel()
         snapshotSaveJobs[key] = scope.launch {
+            // 执行中的会话也按 350ms 防抖持续落盘（含 running 标记），运行环境重启或引擎断开后
+            // 依据该快照自动恢复“执行中”的界面状态与已输出内容；空闲会话维持原防抖节流。
             delay(350L)
             val latest = state(key) ?: snapshotState
-            if (!latest.loaded || latest.running || latest.items.isEmpty()) return@launch
+            if (!latest.loaded || latest.items.isEmpty()) return@launch
             withContext(Dispatchers.IO) {
                 runCatching { snapshotCache.save(key, latest) }
             }
@@ -1063,10 +1085,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
     }
 
+    /** 从尾部查找 id 对应条目（通常命中流式尾部，避免正向扫描整段长会话）。 */
+    private fun lastIndexById(items: List<TimelineItem>, id: String): Int {
+        for (i in items.indices.reversed()) if (items[i].id == id) return i
+        return -1
+    }
+
     /** 新增或替换时间线条目（按 id，优先从尾部匹配降低长会话查找开销）。 */
     fun upsertItem(key: ConversationKey, item: TimelineItem) {
         update(key) { state ->
-            val index = state.items.indexOfLast { it.id == item.id }
+            val index = lastIndexById(state.items, item.id)
             val items = if (index >= 0) state.items.toMutableList().also { it[index] = item.preserveUserImages(state.items[index]) } else state.items + item
             state.copy(items = items, summary = state.summary.copy(updatedAt = System.currentTimeMillis()))
         }
@@ -1086,14 +1114,18 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     /** 修改已有条目；条目不存在时用 [create] 生成。 */
     fun <T : TimelineItem> mutateItem(key: ConversationKey, id: String, create: () -> T?, transform: (TimelineItem) -> TimelineItem) {
         flushStreamingDeltas(key)
-        val item = state(key)?.items?.lastOrNull { it.id == id }
+        val itemsNow = state(key)?.items ?: return
+        val idxNow = lastIndexById(itemsNow, id)
+        val item = if (idxNow >= 0) itemsNow[idxNow] else null
         val next = if (item != null) transform(item) else create()?.let(transform) ?: return
         upsertItem(key, next)
     }
 
     fun findItem(key: ConversationKey, id: String): TimelineItem? {
         flushStreamingDeltas(key)
-        return state(key)?.items?.lastOrNull { it.id == id }
+        val items = state(key)?.items ?: return null
+        val idx = lastIndexById(items, id)
+        return if (idx >= 0) items[idx] else null
     }
 
     fun addRequest(request: PendingRequest) {
@@ -1272,9 +1304,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     if (st.items.isNotEmpty() || st.loaded) st
                     else st.copy(
                         items = preloaded.items,
+                        running = preloaded.running,
                         model = st.model ?: preloaded.model,
                         turnDurations = if (st.turnDurations.isEmpty()) preloaded.turnDurations else st.turnDurations,
                         historyCursor = st.historyCursor ?: preloaded.historyCursor,
+                        backgroundTasks = if (st.backgroundTasks.isEmpty()) preloaded.backgroundTasks else st.backgroundTasks,
+                        claudeBackgroundedToolIds = if (st.claudeBackgroundedToolIds.isEmpty()) preloaded.claudeBackgroundedToolIds else st.claudeBackgroundedToolIds,
                     )
                 }
             }
@@ -1292,14 +1327,17 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                         val hydrated = withContext(Dispatchers.IO) {
                             snap.items.map { restoreMessageMetadata(key, it) }
                         }
-                        prewarmTimelinePreview(key, hydrated, snap.turnDurations, running = false)
+                        prewarmTimelinePreview(key, hydrated, snap.turnDurations, running = snap.running)
                         update(key, restoringHistory = true) { st ->
                             if (st.items.isNotEmpty() || st.loaded) st
                             else st.copy(
                                 items = hydrated,
+                                running = snap.running,
                                 model = st.model ?: snap.model,
                                 turnDurations = if (st.turnDurations.isEmpty()) snap.turnDurations else st.turnDurations,
                                 historyCursor = st.historyCursor ?: snap.historyCursor,
+                                backgroundTasks = if (st.backgroundTasks.isEmpty()) snap.backgroundTasks else st.backgroundTasks,
+                                claudeBackgroundedToolIds = if (st.claudeBackgroundedToolIds.isEmpty()) snap.claudeBackgroundedToolIds else st.claudeBackgroundedToolIds,
                             )
                         }
                     }
@@ -1310,7 +1348,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                if (state(key) != null) update(key) { it.copy(historyError = error.localizedMessage ?: "读取会话失败") }
+                if (state(key) != null) update(key) {
+                    // 历史读取失败与轮次是否结束无关：只记错误，不清 running（running 归各引擎 turn 事件管）。
+                    it.copy(historyError = error.localizedMessage ?: "读取会话失败")
+                }
                 throw error
             }
         }
@@ -1957,7 +1998,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             // 若回退的是当前页最早一轮且前方仍有未加载历史，仅补拉最近 1 页（非全量）避免界面空白。
             if (needsSinglePageRefill) {
                 runCatching { adapter(resolvedKey.engine).load(resolvedKey) }
-                    .onFailure { Log.w("GALIAIS", "回退后补拉前序单页历史失败", it) }
+                    .onFailure { error ->
+                        Log.w("GALIAIS", "回退后补拉前序单页历史失败", error)
+                        if (state(resolvedKey) != null) update(resolvedKey) {
+                            it.copy(historyError = it.historyError ?: "回退后补拉历史失败：${error.localizedMessage ?: "未知错误"}")
+                        }
+                    }
                 val outgoing = optimisticResend?.let {
                     retainSentImages(resolvedKey, it.clientMessageId, it.text, it.attachments)
                 }
@@ -2485,7 +2531,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             (runtime.app as? com.galiais.agent.GaliaisApplication)?.mobileUse
                 ?.cancelPendingSelfBuildInstall("已中断当前任务，已取消待执行的自动安装")
             if (!delegation.cancelConversation(key)) {
-                adapter(key.engine).interrupt(key)
+                runCatching { adapter(key.engine).interrupt(key) }
                 delegation.confirmInterrupted(key)
             }
         } finally { stoppingConversations.remove(key) }
@@ -2504,7 +2550,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             (runtime.app as? com.galiais.agent.GaliaisApplication)?.mobileUse
                 ?.cancelPendingSelfBuildInstall("任务已暂停，已取消待执行的自动安装")
             if (!delegation.cancelConversation(key)) {
-                adapter(key.engine).interrupt(key)
+                runCatching { adapter(key.engine).interrupt(key) }
                 delegation.confirmInterrupted(key)
             }
             update(key) { st ->
@@ -2572,11 +2618,30 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 }
                 loadingJobs.remove(key)?.cancel()
                 loadedOrder.remove(key)
-                update(key) { it.copy(running = false, activeTurnId = null, loaded = false,
-                    items = it.items.map { item -> item.finishStreaming(System.currentTimeMillis()) },
-                    loadingEarlier = false, historyCursor = null) }
-                upsertItem(key, TimelineItem.Notice("engine-restarted",
-                    if (disconnected) "引擎已断开，请在 Agent 管理页重新加载" else "引擎已重启，请核对上一轮执行结果", error = true))
+                if (disconnected) {
+                    // 仅 App 侧 RPC 连接断开：guest 里的引擎可能仍在执行同一轮次。
+                    // 此时不得宣告轮次结束或结束流式气泡，否则界面显示“已结束”而引擎仍在跑。
+                    // 保留 running 与流式态，等自动重连成功后重开会话并由引擎续上。
+                    val giveUp = event.params.optBoolean("giveUp")
+                    if (engineDisconnectEndsTurn(disconnected, giveUp)) {
+                        update(key) { it.copy(running = false, activeTurnId = null, loaded = false,
+                            items = it.items.map { item -> item.finishStreaming(System.currentTimeMillis()) },
+                            loadingEarlier = false, historyCursor = null) }
+                        upsertItem(key, TimelineItem.Notice("engine-disconnected",
+                            "引擎重连失败，请核对任务状态后在 Agent 管理页重新加载", error = true))
+                    } else {
+                        update(key) { it.copy(loaded = false, loadingEarlier = false, historyCursor = null) }
+                        upsertItem(key, TimelineItem.Notice("engine-disconnected",
+                            "与引擎的连接已断开，正在自动重连；若任务仍在执行，重连后会继续显示", error = true))
+                    }
+                } else {
+                    // 引擎守护进程确实重启：上一轮结果未知，结束流式并置为非运行中。
+                    update(key) { it.copy(running = false, activeTurnId = null, loaded = false,
+                        items = it.items.map { item -> item.finishStreaming(System.currentTimeMillis()) },
+                        loadingEarlier = false, historyCursor = null) }
+                    upsertItem(key, TimelineItem.Notice("engine-restarted",
+                        "引擎已重启，请核对上一轮执行结果", error = true))
+                }
             }
         } else {
             if (channel == "gateway" || channel == "codex") syncProviderConfigurations(force = true)

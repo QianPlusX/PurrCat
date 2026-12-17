@@ -876,5 +876,9 @@ try {
 } finally {
   child.kill();
   await new Promise(resolve => server.close(resolve));
-  fs.rmSync(homeDir, {recursive: true, force: true});
+  // The gateway child may still be flushing its usage files when the server closes.
+  for (let attempt = 0; ; attempt++) {
+    try { fs.rmSync(homeDir, {recursive: true, force: true}); break; }
+    catch (error) { if (attempt >= 20) throw error; await new Promise(resolve => setTimeout(resolve, 50)); }
+  }
 }

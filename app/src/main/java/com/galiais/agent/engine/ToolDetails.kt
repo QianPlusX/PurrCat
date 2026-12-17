@@ -22,8 +22,9 @@ internal fun toolValueText(value: Any?): String = when (value) {
         "resource" -> toolValueText(value.obj("resource")?.let { it.str("text") ?: it.str("uri") })
         "text", "inputtext", "output_text" -> value.optString("text")
         else -> when {
-            (value.has("stdout") || value.has("stderr")) && value.keys().asSequence().all { it in setOf("stdout", "stderr", "exitCode", "exit_code") } -> listOfNotNull(
-                value.str("stdout")?.takeIf { it.isNotBlank() },
+            (value.has("stdout") || value.has("stderr") || value.has("combinedOutput") || value.has("combined_output")) &&
+                value.keys().asSequence().all { it in setOf("stdout", "stderr", "combinedOutput", "combined_output", "exitCode", "exit_code") } -> listOfNotNull(
+                (value.str("stdout") ?: value.str("combinedOutput") ?: value.str("combined_output"))?.takeIf { it.isNotBlank() },
                 value.str("stderr")?.takeIf { it.isNotBlank() }?.let { "stderr:\n$it" },
             ).joinToString("\n")
             value.length() == 1 && listOf("text", "output", "content", "message").any(value::has) ->
@@ -63,6 +64,7 @@ internal fun TimelineItem.preserveToolDetails(previous: TimelineItem?, preserveS
         )
         this is TimelineItem.FileEdit && previous is TimelineItem.FileEdit -> copy(
             changes = changes.ifEmpty { previous.changes }, status = statusOrPrevious(status, previous.status),
+            result = result?.takeIf { it.isNotBlank() } ?: previous.result,
         )
         else -> this
     }

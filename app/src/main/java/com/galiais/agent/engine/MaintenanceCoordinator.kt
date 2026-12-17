@@ -54,7 +54,7 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
         background {
             repo.settings.state.collect {
                 records.value.filter { s -> s.enabled && s.plan.repairs > 0 &&
-                    (s.plan.target !in it.trustedProjects || it.workerFingerprint() != s.plan.route) }
+                    ((!it.claudeAlwaysTrust && s.plan.target !in it.trustedProjects) || it.workerFingerprint() != s.plan.route) }
                     .forEach { pause(it.plan.id, "项目或角色授权已变化") }
             }
         }

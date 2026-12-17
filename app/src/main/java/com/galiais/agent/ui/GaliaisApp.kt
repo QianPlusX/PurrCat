@@ -619,6 +619,14 @@ fun GaliaisApp(app: GaliaisApplication) {
             }
             composable("settings/selfbuild") { SelfBuildSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/mobile-server") { MobileServerConsoleScreen(app, snackbar, onBack = ::safePopBack) }
+            composable("settings/magpie") {
+                MagpieScreen(
+                    app = app,
+                    snackbar = snackbar,
+                    onBack = ::safePopBack,
+                    onOpenRuntime = { safeNavigate("settings/runtime") },
+                )
+            }
             composable("settings/debug") {
                 DebugToolboxScreen(
                     app = app,

@@ -297,6 +297,7 @@ private fun InstalledAgentRow(
             Text(it.lineSequence().first(), style = SolTheme.typography.bodySmall, color = G.danger)
         }
         if (manifest.managedCli && !AgentCatalog.isClonedProfile(manifest.id)) {
+            // 内置 CLI 由 APK 提供，用「更新 / 恢复内置版本」管理，不提供卸载。
             CliUpdateControls(app, manifest.id, showCheck = false, showVersionLine = false, onlyWhenActionable = true)
         } else if (manifest.id == "pi") {
             if (status?.installing == true) {
@@ -305,9 +306,36 @@ private fun InstalledAgentRow(
                         app.conversations.launchOperation("取消安装失败") { app.conversations.hub.cancelInstall(manifest.id) }
                     })
                 }
-            } else if (!isReady) InstallPiButton(app, manifest, runtimeReady)
+            } else if (!isReady) {
+                InstallPiButton(app, manifest, runtimeReady)
+            } else {
+                // 装完后按钮不能整行消失：显示卸载入口。
+                AgentUninstallButton(app, manifest, runtimeReady)
+            }
+        } else if (!manifest.managedCli && isReady && status.installing != true) {
+            AgentUninstallButton(app, manifest, runtimeReady)
         }
     }
+}
+
+/** 已安装 agent 的卸载入口：确认后移除本地 CLI 程序，会话历史与配置目录保留。 */
+@Composable
+private fun AgentUninstallButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) {
+    var confirm by remember { mutableStateOf(false) }
+    CompactActionButton("卸载", danger = true, enabled = ready, onClick = { confirm = true })
+    if (confirm) GaliaisConfirmDialog(
+        title = "卸载 ${manifest.name}？",
+        message = "将卸载 ${manifest.name} 的本地 CLI 程序，已保存的会话历史与配置目录不会删除。",
+        confirmText = "确认卸载",
+        onConfirm = {
+            confirm = false
+            app.conversations.launchOperation("卸载 ${manifest.name} 失败") {
+                app.conversations.hub.uninstall(manifest)
+                app.conversations.notify("已卸载 ${manifest.name}")
+            }
+        },
+        onDismiss = { confirm = false },
+    )
 }
 
 

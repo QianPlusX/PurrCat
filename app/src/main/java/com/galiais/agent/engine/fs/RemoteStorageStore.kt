@@ -69,15 +69,21 @@ class RemoteStorageStore(private val storageFile: File) {
 
     private fun load(): List<RemoteMountConfig> {
         if (!storageFile.exists()) return emptyList()
-        val array = JSONArray(storageFile.readText())
-        return List(array.length()) { i ->
-            val o = array.getJSONObject(i)
-            val p = RemoteProtocol.entries.first { it.id == o.getString("protocol") }
-            RemoteMountConfig(o.getString("id"), o.getString("name"), p, o.getString("endpoint"),
-                o.optInt("port", p.defaultPort), o.optString("basePath", "/"), o.optString("username"),
-                o.optString("password"), o.optString("region", "us-east-1"), o.optString("bucket"),
-                o.optBoolean("pathStyle", true), o.optBoolean("useTls", true),
-                if (o.isNull("sshHostId")) null else o.getString("sshHostId"))
+        // 数据文件损坏或含已下线的协议名时不能让访问方闪退；坏文件先留档再按空配置启动。
+        val array = runCatching { JSONArray(storageFile.readText()) }.getOrElse {
+            runCatching { storageFile.renameTo(File(storageFile.parentFile, "${storageFile.name}.corrupt-${System.currentTimeMillis()}")) }
+            return emptyList()
+        }
+        return (0 until array.length()).mapNotNull { i ->
+            runCatching {
+                val o = array.getJSONObject(i)
+                val p = RemoteProtocol.entries.firstOrNull { it.id == o.getString("protocol") } ?: return@runCatching null
+                RemoteMountConfig(o.getString("id"), o.getString("name"), p, o.getString("endpoint"),
+                    o.optInt("port", p.defaultPort), o.optString("basePath", "/"), o.optString("username"),
+                    o.optString("password"), o.optString("region", "us-east-1"), o.optString("bucket"),
+                    o.optBoolean("pathStyle", true), o.optBoolean("useTls", true),
+                    if (o.isNull("sshHostId")) null else o.getString("sshHostId"))
+            }.getOrNull()
         }
     }
 }

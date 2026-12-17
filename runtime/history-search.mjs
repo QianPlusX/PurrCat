@@ -1142,7 +1142,7 @@ async function parseAntigravityParentSubagentLinks(brainRoot, parentIds) {
   const uniqueParents = [...new Set((parentIds || []).map(x => String(x || "").trim()).filter(x => /^[a-zA-Z0-9._-]{4,128}$/.test(x)))];
   for (const pid of uniqueParents) {
     const transcriptPath = path.join(brainRoot, pid, ".system_generated", "logs", "transcript.jsonl");
-    const raw = await fsp.readFile(transcriptPath, "utf8").catch(() => "");
+    const raw = await readBoundedTailText(transcriptPath);
     if (!raw) continue;
     const pendingInvocations = [];
     for (const line of raw.split(/\r?\n/)) {
@@ -1500,6 +1500,32 @@ export async function resolveAntigravitySubagentByHint({
   return null;
 }
 
+// 长 transcript.jsonl 只读取尾部有界窗口（保留最近的用户输入与回复），避免整文件读入内存导致 OOM。
+const AGY_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
+
+async function readBoundedTailText(filePath, maxBytes = AGY_TRANSCRIPT_TAIL_BYTES) {
+  let fh;
+  try {
+    fh = await fsp.open(filePath, "r");
+    const st = await fh.stat();
+    const size = Number(st.size) || 0;
+    if (size <= 0) return "";
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    await fh.read(buf, 0, buf.length, start);
+    let text = buf.toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return text;
+  } catch {
+    return "";
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
 export async function readAntigravityNativeTranscript(home, targetId, opts = {}) {
   const rawId = String(targetId || "").trim();
   const copying = opts.forSessionCopy === true;
@@ -1544,7 +1570,7 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
   } catch {}
 
   if (exists) {
-    const raw = await fsp.readFile(transcriptPath, "utf8").catch(() => "");
+    const raw = await readBoundedTailText(transcriptPath);
     let capturedPromptTitle = "";
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();

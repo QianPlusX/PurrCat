@@ -520,22 +520,22 @@ fun AddProjectSheet(
                 )
             }
         }
-    }
-
-    if (creatingSubdir) {
-        TextInputDialog("在 ${projectDisplayName(browseDir)} 新建文件夹", "", onDismiss = { creatingSubdir = false }) { folderName ->
-            creatingSubdir = false
-            val clean = folderName.trim().replace("/", "")
-            if (clean.isEmpty()) return@TextInputDialog
-            val target = browseDir.trimEnd('/') + "/" + clean
-            scope.launch {
-                try {
-                    files.createDirectory(target)
-                    browseDir = target
-                    pathInput = target
-                    reload++
-                } catch (e: Exception) {
-                    error = "创建文件夹失败：${e.message}"
+        // 输入框必须与抽屉在同一窗口渲染，否则会被抽屉窗口遮住。
+        if (creatingSubdir) {
+            TextInputDialog("在 ${projectDisplayName(browseDir)} 新建文件夹", "", onDismiss = { creatingSubdir = false }) { folderName ->
+                creatingSubdir = false
+                val clean = folderName.trim().replace("/", "")
+                if (clean.isEmpty()) return@TextInputDialog
+                val target = browseDir.trimEnd('/') + "/" + clean
+                scope.launch {
+                    try {
+                        files.createDirectory(target)
+                        browseDir = target
+                        pathInput = target
+                        reload++
+                    } catch (e: Exception) {
+                        error = "创建文件夹失败：${e.message}"
+                    }
                 }
             }
         }

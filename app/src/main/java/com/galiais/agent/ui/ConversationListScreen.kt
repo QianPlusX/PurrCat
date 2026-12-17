@@ -1525,7 +1525,7 @@ private fun NewConversationSheet(
         else -> "Agent 自带配置"
     }
     val external = LocalExternalTrees.current.externalDisplayPath(cwd.trim())
-    val trusted = cwd.trim() in settings.trustedProjects
+    val trusted = settings.claudeAlwaysTrust || cwd.trim() in settings.trustedProjects
     val selectableProviders = settings.allSelectableProviders()
     val needsKey = engine == EngineKind.CLAUDE && selectedProvider == null && !settings.hasClaudeKey && !settings.hasClaudeOauthToken && settings.claudeBaseUrl == null
     val needsModel = selectedProvider != null && !selectedProvider.id.startsWith(com.galiais.agent.engine.CustomProvider.GROUP_PREFIX) && model.isBlank() && engine.id in setOf("codex", "claude")

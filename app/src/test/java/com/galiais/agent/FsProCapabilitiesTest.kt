@@ -109,6 +109,26 @@ class FsProCapabilitiesTest {
         assertNull(RemoteStorageStore(path).getById("1"))
     }
 
+    @Test fun corruptMountAndVaultFilesDegradeInsteadOfCrashing() {
+        // 旧实现把下面这些输入直接交给 JSONArray/JSONObject，先确认输入本身会抛异常。
+        assertThrows(Exception::class.java) { org.json.JSONArray("[{\"id\":\"1\",\"name\":") }
+        assertThrows(Exception::class.java) { org.json.JSONArray("[{\"protocol\":\"telnet\"}]").let { it.getJSONObject(0) }
+            .let { o -> java.util.EnumSet.allOf(RemoteProtocol::class.java).first { p -> p.id == o.getString("protocol") } } }
+        val mounts = file("broken-mounts.json", "[{\"id\":\"1\",\"name\":")
+        assertTrue(RemoteStorageStore(mounts).mounts.value.isEmpty())
+        assertFalse(mounts.exists())
+        assertTrue(tmp.root.listFiles()!!.any { it.name.startsWith("${mounts.name}.corrupt-") })
+        val mixed = file("mixed-mounts.json",
+            """[{"id":"gone","name":"n","protocol":"telnet","endpoint":"h"},{"id":"b","name":"n","protocol":"s3","endpoint":"h"}]""")
+        assertEquals(listOf("b"), RemoteStorageStore(mixed).mounts.value.map { it.id })
+        val brokenVault = file("broken-vault.json", "{\"passwords\":[\"ok\"")
+        assertEquals(emptyList<String>(), PasswordVault(brokenVault).passwords.value)
+        assertNull(PasswordVault(brokenVault).lastMatchedPassword)
+        val oddVault = file("odd-vault.json", """{"passwords":["a",null,7,"b"],"lastMatchedPassword":null}""")
+        assertEquals(listOf("a", "b"), PasswordVault(oddVault).passwords.value)
+        assertNull(PasswordVault(oddVault).lastMatchedPassword)
+    }
+
     @Test fun folderDiffAndDirectionalSync() {
         val left = tmp.newFolder("left")
         val right = tmp.newFolder("right")

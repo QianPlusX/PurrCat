@@ -5,6 +5,7 @@ import androidx.navigationevent.NavigationEvent
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.engine.fs.FileTab
+import com.galiais.agent.ui.ModalWindowStack
 import com.galiais.agent.ui.TabChange
 import com.galiais.agent.ui.backDirection
 import com.galiais.agent.ui.ds.computeSlidingIndicatorBoundsPx
@@ -310,5 +311,45 @@ class UiTransitionAndTabStabilityTest {
 
         val filesScreen = uiFile("FilesScreen.kt")
         assertTrue(filesScreen.contains("PageLayers(") && filesScreen.contains("rememberBackPreview("))
+    }
+
+    @Test
+    fun modalWindowStackKeepsOnlyTheLatestSheetOnTop() {
+        val first = Any()
+        val second = Any()
+        ModalWindowStack.push(first)
+        assertTrue(ModalWindowStack.isTop(first))
+        assertEquals(1, ModalWindowStack.depth())
+
+        // 后显示的弹窗必须完全盖住先显示的弹窗。
+        ModalWindowStack.push(second)
+        assertFalse(ModalWindowStack.isTop(first))
+        assertTrue(ModalWindowStack.isTop(second))
+        assertEquals(2, ModalWindowStack.depth())
+
+        // 顶层弹窗关闭后，先前被覆盖的弹窗恢复可见。
+        ModalWindowStack.pop(second)
+        assertTrue(ModalWindowStack.isTop(first))
+        assertEquals(1, ModalWindowStack.depth())
+
+        // 重复登记同一窗口不会留下悬挂层。
+        ModalWindowStack.push(first)
+        assertEquals(1, ModalWindowStack.depth())
+        ModalWindowStack.pop(first)
+        assertEquals(0, ModalWindowStack.depth())
+        assertFalse(ModalWindowStack.isTop(first))
+    }
+
+    @Test
+    fun nestedDialogsInsideSheetsStayInTheSheetWindow() {
+        // 抽屉内的确认框必须渲染在抽屉内容里，否则会被抽屉窗口遮住。
+        val fileDialogs = uiFile("files/FileDialogs.kt")
+        val sheetStart = fileDialogs.indexOf("fun FileBookmarksAndTrashSheet(")
+        assertTrue(sheetStart > 0)
+        val sheetBody = fileDialogs.substring(sheetStart)
+        val confirmIndex = sheetBody.indexOf("GaliaisConfirmDialog(")
+        assertTrue(confirmIndex > 0)
+        val contentStart = sheetBody.indexOf("GaliaisSheet(")
+        assertTrue(contentStart in 0 until confirmIndex)
     }
 }
