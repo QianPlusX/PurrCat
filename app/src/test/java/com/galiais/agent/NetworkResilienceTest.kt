@@ -12,6 +12,7 @@ import com.galiais.agent.engine.MAX_AGENT_FAILURE_RETRIES
 import com.galiais.agent.engine.NETWORK_CONTINUATION_PROMPT
 import com.galiais.agent.engine.NetworkRecoveryGate
 import com.galiais.agent.engine.shouldParkNetworkRetry
+import com.galiais.agent.engine.isDeterministicAgentFailure
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.collectClaudeRetractedMessageUuids
 import com.galiais.agent.engine.computeAgentRetryDelayMs
@@ -205,6 +206,17 @@ class NetworkResilienceTest {
         // 网页代替 API 响应不能当助手正文展示。
         assertTrue(isSoftAgentErrorMessage("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"))
         assertFalse(isSoftAgentErrorMessage("这是正常的 Markdown 回答，提到 <html> 标签。"))
+    }
+
+    @Test
+    fun deterministicFailuresSkipFailureRetries() {
+        // 参数/鉴权/上下文超限等确定性错误重试只会重复失败。
+        assertTrue(isDeterministicAgentFailure("API Error: 400 invalid request"))
+        assertTrue(isDeterministicAgentFailure("Prompt is too long"))
+        assertTrue(isDeterministicAgentFailure("400 Bad Request"))
+        // 未知失败与进程退出仍保留一次失败重试机会。
+        assertFalse(isDeterministicAgentFailure("Claude Code exited; no task was replayed"))
+        assertFalse(isDeterministicAgentFailure(null))
     }
 
     @Test

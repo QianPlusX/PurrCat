@@ -12,6 +12,8 @@ import com.galiais.agent.engine.claudeSyntheticGoalNotice
 import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
+import com.galiais.agent.engine.hasUncheckedClaudeActions
+import com.galiais.agent.engine.parseClaudeModelFallbackBlock
 import com.galiais.agent.engine.hubSessionNeedsReloadOnReconnect
 import com.galiais.agent.engine.isToggleableCodexFeatureName
 import com.galiais.agent.engine.parseAntigravityUsageWindows
@@ -264,6 +266,26 @@ class AgentProtocolAdaptationTest {
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "").contains("后台任务占用"))
         assertTrue(formatClaudeStartupFailure("bypass_root", "").contains("Root"))
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "x").isNotBlank())
+    }
+
+    @Test
+    fun uncheckedClaudeActionsAreWarningsNotFailures() {
+        fun result(denial: org.json.JSONObject) = org.json.JSONObject().put("subtype", "success")
+            .put("is_error", true).put("permission_denials", org.json.JSONArray().put(denial))
+        assertTrue(hasUncheckedClaudeActions(result(org.json.JSONObject().put("auto_mode_unchecked", "Bash: rm -rf"))))
+        assertFalse(hasUncheckedClaudeActions(result(org.json.JSONObject().put("tool_name", "Bash"))))
+        assertFalse(hasUncheckedClaudeActions(org.json.JSONObject().put("subtype", "success").put("is_error", false)))
+    }
+
+    @Test
+    fun claudeModelFallbackBlockIsVisible() {
+        val fallback = parseClaudeModelFallbackBlock(org.json.JSONObject().put("type", "fallback")
+            .put("from", org.json.JSONObject().put("model", "claude-opus-5-5"))
+            .put("to", org.json.JSONObject().put("model", "claude-sonnet-5-5")))
+        assertEquals("claude-opus-5-5" to "claude-sonnet-5-5", fallback)
+        assertNull(parseClaudeModelFallbackBlock(org.json.JSONObject().put("type", "text")))
+        assertNull(parseClaudeModelFallbackBlock(org.json.JSONObject().put("type", "fallback")
+            .put("from", org.json.JSONObject().put("model", "same")).put("to", org.json.JSONObject().put("model", "same"))))
     }
 
     @Test

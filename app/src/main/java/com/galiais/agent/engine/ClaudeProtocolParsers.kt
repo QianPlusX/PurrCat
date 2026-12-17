@@ -96,6 +96,27 @@ internal fun extractClaudeCacheWrite1h(usage: JSONObject?): Long {
     return usage.optLong("cacheCreationEphemeral1hInputTokens", 0L).coerceAtLeast(0L)
 }
 
+/**
+ * Claude auto 模式无法检查部分调用时，result 标记 `is_error` 但保留完整回复，并在
+ * `permission_denials[].auto_mode_unchecked` 说明原因（对齐 Orca）：不能当整轮失败报错。
+ */
+internal fun hasUncheckedClaudeActions(message: JSONObject): Boolean {
+    if (message.optString("subtype") != "success" || !message.optBoolean("is_error")) return false
+    val denials = message.optJSONArray("permission_denials") ?: return false
+    return (0 until denials.length()).any { i ->
+        !denials.optJSONObject(i)?.str("auto_mode_unchecked").isNullOrBlank()
+    }
+}
+
+/** assistant content 里的模型回退块 `{type:"fallback", from:{model}, to:{model}}`（对齐 Orca）：静默换模型必须可见。 */
+internal fun parseClaudeModelFallbackBlock(block: JSONObject): Pair<String, String>? {
+    if (block.optString("type") != "fallback") return null
+    val from = block.optJSONObject("from")?.str("model")?.trim().orEmpty()
+    val to = block.optJSONObject("to")?.str("model")?.trim().orEmpty()
+    if (from.isEmpty() || to.isEmpty() || from == to) return null
+    return from.take(128) to to.take(128)
+}
+
 /** 压缩边界提示：live 流用 snake_case，保存的 transcript 用 camelCase，两种都读。 */
 internal data class ClaudeCompactionBoundary(val label: String, val postTokens: Long)
 

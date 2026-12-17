@@ -886,6 +886,16 @@ internal fun formatAgentNetworkReason(raw: String?): String {
 }
 
 /**
+ * 确定性错误（鉴权、参数、配额、上下文超限等）：重试只会重复失败，不能进入“本轮失败”自动重试。
+ */
+internal fun isDeterministicAgentFailure(detail: String?): Boolean {
+    val text = detail?.trim().orEmpty()
+    if (text.isEmpty()) return false
+    if (isAgyQuotaNotice(text) || isAgyMediaBudgetError(text) || isAgyVerificationError(text) || isAgyPredictionPermissionDenied(text)) return true
+    return NON_RETRYABLE_ERROR_RE.containsMatchIn(text)
+}
+
+/**
  * 重试预算耗尽后是否应挂起等待前台/网络恢复（对齐 Orca #5049 的 parked reconnect）。
  * 用户主动中断、运行环境不可用、或错误本身不可重试时不应复活，避免无限重试循环。
  */

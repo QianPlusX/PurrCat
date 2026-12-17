@@ -390,6 +390,10 @@ class ClaudeEngine(
                                 "thinking" -> block.str("thinking")?.takeIf { it.isNotBlank() }?.let { thinkingText ->
                                     upsertLocal(TimelineItem.Reasoning(id = id, text = thinkingText, streaming = false))
                                 }
+                                "fallback" -> parseClaudeModelFallbackBlock(block)?.let { (from, to) ->
+                                    upsertLocal(TimelineItem.Notice("fallback-$messageId-$index", "已切换模型：$from → $to"))
+                                    curModel = to
+                                }
                                 "tool_use" -> {
                                     val tName = block.optString("name")
                                     val tInput = block.optJSONObject("input")
@@ -2863,6 +2867,10 @@ class ClaudeEngine(
                             ))
                             if (live) recordClaudeUuidItem(key.id, msgUuid, id)
                         }
+                        "fallback" -> parseClaudeModelFallbackBlock(block)?.let { (from, to) ->
+                            repo.upsertItem(key, TimelineItem.Notice("fallback-$messageId-$index", "已切换模型：$from → $to"))
+                            repo.update(key) { it.copy(model = to) }
+                        }
                         "tool_use" -> {
                             val tName = block.optString("name")
                             val tInput = block.optJSONObject("input")
@@ -3154,6 +3162,10 @@ class ClaudeEngine(
                     }
                 } else if (failed && live && authStoppedSessions.remove(key.id)) {
                     // 已由 api_retry 写入认证失败提示，不再重复报错。
+                } else if (failed && live && hasUncheckedClaudeActions(message)) {
+                    // 自动模式无法检查部分调用：回复已完整，只提示未放行的调用，不按整轮失败报错或重试。
+                    repo.upsertItem(key, TimelineItem.Notice("unchecked-actions-${message.optString("uuid", newId())}",
+                        "部分工具调用未经权限检查，已按未放行处理"))
                 } else if (failed && live) {
                     val detail = message.optJSONArray("errors")?.strings()?.joinToString("\n")?.ifBlank { null } ?: message.str("result") ?: message.optString("subtype")
                     val startupFailure = message.str("startup_failure_reason")?.takeIf { it.isNotBlank() }
@@ -3176,6 +3188,7 @@ class ClaudeEngine(
                         !isInterrupted &&
                         !userInterruptedSessions.contains(key.id) &&
                         !isRetryableAgentNetworkError(detail) &&
+                        !isDeterministicAgentFailure(detail) &&
                         failureRetryCount < MAX_AGENT_FAILURE_RETRIES
                     if (shouldFailureRetry) {
                         repo.update(key) { st ->
@@ -3797,6 +3810,7 @@ class ClaudeEngine(
                 if (wasRunning &&
                     !isInterruptedClose &&
                     !isRetryableAgentNetworkError(rawReason) &&
+                    !isDeterministicAgentFailure(rawReason) &&
                     failureRetryCount < MAX_AGENT_FAILURE_RETRIES
                 ) {
                     scheduleFailureRetry(key, rawReason, failureRetryCount)
