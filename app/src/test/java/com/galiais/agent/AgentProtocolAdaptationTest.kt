@@ -11,6 +11,7 @@ import com.galiais.agent.engine.claudeAuthRetryStatus
 import com.galiais.agent.engine.claudeSyntheticGoalNotice
 import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
+import com.galiais.agent.engine.mergeClaudeSessionList
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
 import com.galiais.agent.engine.parseClaudeLocalCommandOutput
 import com.galiais.agent.engine.parseClaudeCommandMessageText
@@ -271,6 +272,21 @@ class AgentProtocolAdaptationTest {
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "").contains("后台任务占用"))
         assertTrue(formatClaudeStartupFailure("bypass_root", "").contains("Root"))
         assertTrue(formatClaudeStartupFailure("session_held_by_background", "x").isNotBlank())
+    }
+
+    @Test
+    fun claudeSessionListMergesCrossWorkspaceRecords() {
+        val rich = org.json.JSONObject().put("sessionId", "same-id").put("cwd", "/home/agent/workspace/vela-ide")
+            .put("firstPrompt", "继续调研 Vela IDE").put("lastModified", 200L)
+        val thin = org.json.JSONObject().put("sessionId", "same-id").put("lastModified", 999L)
+        val other = org.json.JSONObject().put("sessionId", "other-id").put("lastModified", 100L)
+        assertEquals(listOf("same-id", "other-id"),
+            mergeClaudeSessionList(listOf(thin, rich, other)).map { it.getString("sessionId") })
+        // 内容更完整的记录优先，即使更新时间更早。
+        assertEquals("/home/agent/workspace/vela-ide",
+            mergeClaudeSessionList(listOf(thin, rich)).single().getString("cwd"))
+        // 同一记录重复传入时按 id 去重。
+        assertEquals(1, mergeClaudeSessionList(listOf(rich, rich)).size)
     }
 
     @Test

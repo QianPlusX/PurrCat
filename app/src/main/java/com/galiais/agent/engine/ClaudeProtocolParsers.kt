@@ -97,6 +97,26 @@ internal fun extractClaudeCacheWrite1h(usage: JSONObject?): Long {
 }
 
 /**
+ * 合并同一 sessionId 的多份列表记录：不同项目目录可能返回同名会话，
+ * 优先保留内容更完整、更新时间更晚的条目，避免跨工作区会话互相覆盖。
+ */
+internal fun mergeClaudeSessionList(records: List<JSONObject>): List<JSONObject> {
+    val byId = LinkedHashMap<String, JSONObject>()
+    for (record in records) {
+        val id = record.str("sessionId")?.takeIf { it.isNotBlank() } ?: continue
+        val previous = byId[id] ?: run { byId[id] = record; continue }
+        fun score(o: JSONObject): Int =
+            (if (o.str("cwd") != null) 4 else 0) +
+                (if (o.str("summary")?.isNotBlank() == true || o.str("customTitle")?.isNotBlank() == true) 2 else 0) +
+                (if (o.str("firstPrompt")?.isNotBlank() == true) 1 else 0)
+        val better = score(record) > score(previous) ||
+            (score(record) == score(previous) && record.optLong("lastModified") > previous.optLong("lastModified"))
+        if (better) byId[id] = record
+    }
+    return byId.values.toList()
+}
+
+/**
  * 本地斜杠命令输出帧（`system/local_command`，content 为
  * `<local-command-stdout>…</local-command-stdout>`）：/goal、/cost 等的唯一可见反馈，
  * 必须转成状态行。返回 (文本, 是否错误)。

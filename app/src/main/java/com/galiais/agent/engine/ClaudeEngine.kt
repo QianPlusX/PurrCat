@@ -163,53 +163,69 @@ class ClaudeEngine(
 
     private suspend fun listSessions(includeArchived: Boolean): List<ConversationSummary> {
         val summaries = linkedMapOf<ConversationKey, ConversationSummary>()
-        var offset = 0
-        while (true) {
-            val resp = call("session/list", jsonOf("limit" to 100, "offset" to offset))
-            if (offset == 0 && resp.has("activeSessions")) {
-                val activeList = resp.arr("activeSessions").objects()
-                val activeIds = mutableSetOf<String>()
-                val busyIds = mutableSetOf<String>()
-                for (a in activeList) {
-                    val sid = a.str("sessionId") ?: continue
-                    activeIds += sid
-                    if (a.optBoolean("busy", false)) busyIds += sid
-                }
-                connected.clear()
-                connected += activeIds
-                for (sid in busyIds) {
-                    val k = key(sid)
-                    if (repo.state(k) != null) repo.update(k) { it.copy(running = true) }
-                }
-                // listSessions 快照只在本地无任何在途流式项时才可纠正 running=false：
-                // CLI 侧 busy=false 存在合法窗口（result 已发但尾部 delta 还在路上、SDK 重建 query 的瞬时消失）。
-                for (sid in activeIds) {
-                    val k = key(sid)
-                    val st = repo.state(k) ?: continue
-                    if (st.running && sid !in busyIds && st.items.none { it.streaming }) {
-                        repo.update(k) { it.copy(running = false, turnStartedAt = null) }
+        val listed = buildList {
+            // SDK 默认列全项目；同时补齐各已知工作区，兼容旧版 CLI 只按当前 cwd 列举的行为。
+            val seen = HashSet<String>()
+            suspend fun addPage(cwd: String?) {
+                var offset = 0
+                while (true) {
+                    val params = jsonOf("limit" to 100, "offset" to offset)
+                    cwd?.let { params.put("cwd", it) }
+                    val resp = call("session/list", params)
+                    if (cwd == null && offset == 0 && resp.has("activeSessions")) {
+                        val activeIds = mutableSetOf<String>()
+                        val busyIds = mutableSetOf<String>()
+                        for (a in resp.arr("activeSessions").objects()) {
+                            val sid = a.str("sessionId") ?: continue
+                            activeIds += sid
+                            if (a.optBoolean("busy", false)) busyIds += sid
+                        }
+                        connected.clear(); connected += activeIds
+                        for (sid in busyIds) {
+                            val k = key(sid)
+                            if (repo.state(k) != null) repo.update(k) { it.copy(running = true) }
+                        }
+                        for (sid in activeIds) {
+                            val k = key(sid)
+                            val st = repo.state(k) ?: continue
+                            if (st.running && sid !in busyIds && st.items.none { it.streaming }) {
+                                repo.update(k) { it.copy(running = false, turnStartedAt = null) }
+                            }
+                        }
                     }
+                    val page = resp.arr("sessions").objects()
+                    for (info in page) {
+                        val id = info.str("sessionId") ?: continue
+                        if (seen.add(id)) add(info)
+                    }
+                    if (page.size < 100) break
+                    offset += page.size
                 }
             }
-            val page = resp.arr("sessions").objects()
-            for (info in page) {
-                val archived = info.optBoolean("archived", false)
-                if (!includeArchived && archived) continue
-                val item = ConversationSummary(
-                    key = key(info.getString("sessionId")),
-                    title = sessionTitle(info) ?: "未命名会话",
-                    preview = info.optString("firstPrompt"),
-                    cwd = info.str("cwd"),
-                    updatedAt = normalizeTime(info.optLong("lastModified")),
-                    archived = archived,
-                    tag = info.str("tag"),
-                    gitBranch = info.str("gitBranch"),
-                )
-                summaries[item.key] = item
-            }
-            if (page.size < 100) return summaries.values.toList()
-            offset += page.size
+            addPage(null)
+            val roots = buildSet {
+                add(normalizeDir(settings.state.value.defaultCwd))
+                settings.state.value.projects.mapTo(this, ::normalizeDir)
+                repo.conversations.value.values.mapNotNull { it.summary.cwd }.mapTo(this, ::normalizeDir)
+            }.filter { it.isNotBlank() && it != normalizeDir(repo.runtime.app.filesDir.absolutePath) }
+            for (root in roots) runCatching { addPage(root) }
         }
+        for (info in mergeClaudeSessionList(listed)) {
+            val archived = info.optBoolean("archived", false)
+            if (!includeArchived && archived) continue
+            val item = ConversationSummary(
+                key = key(info.getString("sessionId")),
+                title = sessionTitle(info) ?: "未命名会话",
+                preview = info.optString("firstPrompt"),
+                cwd = info.str("cwd"),
+                updatedAt = normalizeTime(info.optLong("lastModified")),
+                archived = archived,
+                tag = info.str("tag"),
+                gitBranch = info.str("gitBranch"),
+            )
+            summaries[item.key] = item
+        }
+        return summaries.values.toList()
     }
 
     private data class ClaudeHistory(
