@@ -12,6 +12,7 @@ import com.galiais.agent.engine.claudeSyntheticGoalNotice
 import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
 import com.galiais.agent.engine.mergeClaudeSessionList
+import com.galiais.agent.engine.isCodexAuthenticationFailure
 import com.galiais.agent.engine.parseCodexGoalStatus
 import com.galiais.agent.engine.setCodexThreadNameWithRolloutRetry
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
@@ -286,6 +287,15 @@ class AgentProtocolAdaptationTest {
         assertEquals("usageLimited", parseCodexGoalStatus(org.json.JSONObject().put("status", "usageLimited")))
         assertNull(parseCodexGoalStatus(org.json.JSONObject().put("goal", org.json.JSONObject().put("objective", "x"))))
         assertNull(parseCodexGoalStatus(null))
+    }
+
+    @Test
+    fun codexAuthFailureDetectedOnlyForUnauthorizedOr401() {
+        assertTrue(isCodexAuthenticationFailure("unauthorized", null, "sign-in expired"))
+        assertTrue(isCodexAuthenticationFailure(null, org.json.JSONObject().put("status", 401), "stream failed"))
+        assertTrue(isCodexAuthenticationFailure(null, null, "response failed (code 401)"))
+        assertFalse(isCodexAuthenticationFailure("rateLimit", org.json.JSONObject().put("status", 429), "too many"))
+        assertFalse(isCodexAuthenticationFailure(null, null, "connection reset"))
     }
 
     @Test

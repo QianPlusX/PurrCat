@@ -2746,7 +2746,9 @@ class CodexEngine(
                         if (!codeInfo.isNullOrBlank() && !errorMsg.contains(codeInfo, ignoreCase = true)) append(" [$codeInfo]")
                         if (!extraDetail.isNullOrBlank() && !errorMsg.contains(extraDetail)) append(" · $extraDetail")
                     }
-                    val noticeText = if (currentRetryCount > 0) {
+                    val noticeText = if (isCodexAuthenticationFailure(codeInfo, error, errorMsg)) {
+                        "Codex 登录凭据已失效，请重新登录" + if (errorMsg.isNotBlank() && !errorMsg.contains(codeInfo ?: "")) "：$errorMsg" else ""
+                    } else if (currentRetryCount > 0) {
                         "${formatAgentNetworkReason(errorMsg)}，已自动重试 $currentRetryCount 次仍失败：$formattedBase"
                     } else formattedBase
                     repo.update(key) { st ->
@@ -3105,8 +3107,14 @@ class CodexEngine(
                             if (cleaned === st.items) st else st.copy(items = cleaned)
                         }
                         val resolvedTurnId = params.str("turnId") ?: repo.state(key)?.activeTurnId ?: newId()
-                        if (!hasCurrentTurnNotice(repo.state(key)?.items.orEmpty(), message, error = true)) {
-                            repo.upsertItem(key, TimelineItem.Notice("error-$resolvedTurnId", message, error = true))
+                        val errObj = params.obj("error")
+                        val notice = if (isCodexAuthenticationFailure(
+                                errObj?.opt("codexErrorInfo")?.toString()?.takeIf { it.isNotBlank() && it != "null" },
+                                errObj, message,
+                            )
+                        ) "Codex 登录凭据已失效，请重新登录：$message" else message
+                        if (!hasCurrentTurnNotice(repo.state(key)?.items.orEmpty(), notice, error = true)) {
+                            repo.upsertItem(key, TimelineItem.Notice("error-$resolvedTurnId", notice, error = true))
                         }
                     } ?: repo.notify(message)
                 }

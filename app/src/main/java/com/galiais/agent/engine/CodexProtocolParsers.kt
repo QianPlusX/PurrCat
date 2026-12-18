@@ -299,6 +299,16 @@ internal fun parseCodexGoalStatus(obj: JSONObject?): String? {
 }
 
 /**
+ * Codex 认证失败（对齐 orca `codexAuthenticationFailure`）：只有协议的 `unauthorized`
+ * 变体、或携带 HTTP 401 的错误证明登录已失效，其余按普通网络错误处理。
+ */
+internal fun isCodexAuthenticationFailure(codeInfo: String?, error: JSONObject?, message: String): Boolean {
+    if (codeInfo.orEmpty().equals("unauthorized", ignoreCase = true)) return true
+    if (error?.optInt("status", -1) == 401) return true
+    return Regex("""\b401\b""").containsMatchIn(message)
+}
+
+/**
  * 新线程首次记录尚未落盘时 `thread/name/set` 会以 "rollout at … is empty" 拒绝；
  * 按 orca 语义做两次短退避重试后兜底，避免重命名静默失败。
  * [request] 执行一次 `thread/name/set`，返回异常由调用方抛。
