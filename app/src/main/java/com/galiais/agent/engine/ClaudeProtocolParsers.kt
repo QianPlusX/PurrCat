@@ -148,6 +148,18 @@ internal fun parseClaudeCommandMessageText(text: String): String? {
     return (cleanName + if (args.isEmpty()) "" else " $args").take(4096)
 }
 
+/**
+ * 阻断式 Stop hook 的反馈以 meta user 轮注入（`Stop hook feedback:\n<原因>`，exit-2 钩子再带
+ * `[命令]: ` 前缀）。对齐 orca 转成状态行，不能静默丢弃让用户看不到为何继续。
+ */
+internal fun parseClaudeStopHookFeedback(text: String?): String? {
+    val raw = text?.trim().orEmpty()
+    if (!raw.startsWith("Stop hook feedback:")) return null
+    val body = raw.removePrefix("Stop hook feedback:").trim()
+        .replace(Regex("""(?m)^\[[^\]\n]+\]:\s*"""), "").trim()
+    return body.take(2000).takeIf { it.isNotEmpty() }
+}
+
 /** Claude 后台任务完成通知帧：`origin.kind=="task-notification"`（对齐 Orca），绝不能显示成用户气泡。 */
 internal fun isClaudeTaskNotificationFrame(message: JSONObject): Boolean =
     message.optJSONObject("origin")?.str("kind") == "task-notification"

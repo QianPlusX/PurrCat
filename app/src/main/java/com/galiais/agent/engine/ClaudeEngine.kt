@@ -512,6 +512,9 @@ class ClaudeEngine(
                         val body = message.optJSONObject("message") ?: continue
                         val content = body.opt("content")
                         val resultAgentId = extractClaudeToolUseResultAgentId(message)
+                        parseClaudeStopHookFeedback(extractClaudeUserRawText(message))?.let { reason ->
+                            upsertLocal(TimelineItem.Notice(message.str("uuid") ?: "stop-hook-hist-$index", "Stop hook 要求继续：$reason"))
+                        }
                         claudeUserMessage(message)?.takeUnless { isSyntheticNonUserTimelineMessage(it.text) }
                             ?.let { upsertLocal(repo.restoreHistoryMessage(key, it)) }
                         val blocks = (content as? JSONArray)?.objects() ?: continue
@@ -3010,6 +3013,9 @@ class ClaudeEngine(
                         it.copy(running = true, turnStartedAt = it.turnStartedAt ?: System.currentTimeMillis(),
                             focusText = "后台任务完成，Claude 正在继续处理…")
                     }
+                }
+                if (live) parseClaudeStopHookFeedback(extractClaudeUserRawText(message))?.let { reason ->
+                    repo.upsertItem(key, TimelineItem.Notice("stop-hook-${message.str("uuid") ?: newId()}", "Stop hook 要求继续：$reason"))
                 }
                 claudeUserMessage(message)?.takeUnless { isSyntheticNonUserTimelineMessage(it.text) }
                     ?.let { u ->

@@ -17,6 +17,7 @@ import com.galiais.agent.engine.parseCodexGoalStatus
 import com.galiais.agent.engine.setCodexThreadNameWithRolloutRetry
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
 import com.galiais.agent.engine.parseClaudeLocalCommandOutput
+import com.galiais.agent.engine.parseClaudeStopHookFeedback
 import com.galiais.agent.engine.parseClaudeCommandMessageText
 import com.galiais.agent.engine.hasUncheckedClaudeActions
 import com.galiais.agent.engine.claudeUserMessage
@@ -287,6 +288,17 @@ class AgentProtocolAdaptationTest {
         assertEquals("usageLimited", parseCodexGoalStatus(org.json.JSONObject().put("status", "usageLimited")))
         assertNull(parseCodexGoalStatus(org.json.JSONObject().put("goal", org.json.JSONObject().put("objective", "x"))))
         assertNull(parseCodexGoalStatus(null))
+    }
+
+    @Test
+    fun stopHookFeedbackBecomesStatusRow() {
+        assertEquals("测试未通过，请修复", parseClaudeStopHookFeedback("Stop hook feedback:\n测试未通过，请修复"))
+        // exit-2 钩子会带 [命令]: 前缀，逐行剥掉。
+        assertEquals("请先提交代码\n然后继续",
+            parseClaudeStopHookFeedback("Stop hook feedback:\n[check.sh]: 请先提交代码\n[check.sh]: 然后继续"))
+        assertNull(parseClaudeStopHookFeedback("Stop hook feedback:"))
+        assertNull(parseClaudeStopHookFeedback("普通用户消息"))
+        assertNull(parseClaudeStopHookFeedback(null))
     }
 
     @Test
