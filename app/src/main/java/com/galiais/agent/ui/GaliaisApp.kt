@@ -187,6 +187,23 @@ fun GaliaisApp(app: GaliaisApplication) {
         tab = 0
         openConversation(target)
     }
+    // 进程被杀或运行环境重启后恢复上次会话：等运行环境就绪与会话列表加载完成，仅恢复一次。
+    val runtimeSnapshot by app.runtime.snapshot.collectAsState()
+    val conversationSummaries by app.conversations.summaries.collectAsState()
+    var restoredLastConversation by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(runtimeSnapshot.state, conversationSummaries, pendingOpenConv) {
+        if (restoredLastConversation || pendingOpenConv != null) return@LaunchedEffect
+        if (runtimeSnapshot.state != "ready" || conversationSummaries.isEmpty()) return@LaunchedEffect
+        restoredLastConversation = true
+        if (navigation.currentBackStackEntry?.destination?.route?.startsWith("chat/") == true) return@LaunchedEffect
+        val key = ConversationKey.parseRoute(app.settings.lastOpenedConversation()) ?: return@LaunchedEffect
+        if (conversationSummaries.none { it.key == key }) {
+            app.settings.setLastOpenedConversation(null)
+            return@LaunchedEffect
+        }
+        tab = 0
+        openConversation(key)
+    }
     val pendingProviderImport by app.conversations.pendingProviderImport.collectAsState()
     LaunchedEffect(pendingProviderImport) {
         if (pendingProviderImport != null && navigation.currentBackStackEntry?.destination?.route != "settings/providers") {

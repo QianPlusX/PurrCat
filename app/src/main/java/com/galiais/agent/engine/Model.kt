@@ -55,6 +55,18 @@ data class ConversationKey(val engine: EngineKind, val id: String) {
         fun decodeRouteId(raw: String): String =
             runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
 
+        /** 解析会话 route（`engine/encodedId`），校验越界字符；用于恢复上次打开会话。 */
+        fun parseRoute(raw: String?): ConversationKey? {
+            val clean = raw?.trim().orEmpty()
+            val slash = clean.indexOf('/')
+            if (slash <= 0 || slash == clean.lastIndex) return null
+            val engine = clean.substring(0, slash)
+            val id = decodeRouteId(clean.substring(slash + 1)).trim()
+            if (id.isEmpty() || id.length > 256 || id.contains("..") || id.contains('/') ||
+                id.contains('\\') || id.contains('\u0000')) return null
+            return ConversationKey(EngineKind.of(engine), id)
+        }
+
         fun normalizeEngineId(raw: String): String {
             val lower = raw.trim().lowercase()
             return SHORT_TO_ENGINE[lower] ?: lower

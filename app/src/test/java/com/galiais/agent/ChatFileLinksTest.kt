@@ -60,6 +60,19 @@ class ChatFileLinksTest {
     }
 
     @Test
+    fun conversationRouteRoundTripsAndRejectsEscapes() {
+        val key = ConversationKey(EngineKind.CODEX, "sess:with space")
+        assertEquals(key, ConversationKey.parseRoute(key.route))
+        assertEquals(ConversationKey(EngineKind.CLAUDE, "abcd1234"), ConversationKey.parseRoute("claude/abcd1234"))
+        assertNull(ConversationKey.parseRoute(null))
+        assertNull(ConversationKey.parseRoute("claude"))
+        assertNull(ConversationKey.parseRoute("claude/"))
+        assertNull(ConversationKey.parseRoute("claude/../etc"))
+        assertNull(ConversationKey.parseRoute("claude/a%2Fb"))
+        assertNull(ConversationKey.parseRoute("claude/a%5Cb"))
+    }
+
+    @Test
     fun sessionLinksRoundTripAndExtractAcrossEngines() {
         val agy = ConversationKey(EngineKind.of("antigravity"), "683d13a7-04f6-4b05-ae95-921d661e9c46")
         assertEquals("solbraid://session/antigravity/683d13a7-04f6-4b05-ae95-921d661e9c46", agy.sessionLink)

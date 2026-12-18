@@ -374,6 +374,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         activeConversationKey = key
         loadedOrder.remove(key)
         loadedOrder.add(key)
+        settings.setLastOpenedConversation(key.route)
         activeConversationObserver?.invoke(key)
     }
 
@@ -1076,6 +1077,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         snapshotSaveJobs.remove(key)?.cancel()
         loadedOrder.remove(key)
         delegation.clearSession(key)
+        if (settings.lastOpenedConversation() == key.route) settings.setLastOpenedConversation(null)
         publishConversations(conversationsFlow.value - key)
         requestsFlow.value = requestsFlow.value.filter { it.conversation != key }
         arenaGroupsFlow.value = arenaGroupsFlow.value.mapValues { it.value - key }.filterValues { it.size > 1 }

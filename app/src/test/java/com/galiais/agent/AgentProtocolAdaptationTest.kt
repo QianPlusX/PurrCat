@@ -8,6 +8,7 @@ import com.galiais.agent.engine.extractClaudeCacheWrite1h
 import com.galiais.agent.engine.formatClaudeStartupFailure
 import com.galiais.agent.engine.isClaudeMissingConversation
 import com.galiais.agent.engine.claudeAuthRetryStatus
+import com.galiais.agent.engine.isClaudeExternalAuth
 import com.galiais.agent.engine.claudeSyntheticGoalNotice
 import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
@@ -288,6 +289,15 @@ class AgentProtocolAdaptationTest {
         assertEquals("usageLimited", parseCodexGoalStatus(org.json.JSONObject().put("status", "usageLimited")))
         assertNull(parseCodexGoalStatus(org.json.JSONObject().put("goal", org.json.JSONObject().put("objective", "x"))))
         assertNull(parseCodexGoalStatus(null))
+    }
+
+    @Test
+    fun claudeExternalAuthDetectedFromApiKeySource() {
+        assertFalse(isClaudeExternalAuth(null, null))
+        assertTrue(isClaudeExternalAuth("custom-provider", null))
+        assertTrue(isClaudeExternalAuth(null, "ANTHROPIC_API_KEY"))
+        assertTrue(isClaudeExternalAuth(null, "apiKeyHelper"))
+        assertFalse(isClaudeExternalAuth(null, "none"))
     }
 
     @Test

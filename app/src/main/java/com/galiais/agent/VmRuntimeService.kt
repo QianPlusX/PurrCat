@@ -476,14 +476,17 @@ class VmRuntimeService : Service() {
                 startForeground(NOTIFICATION, notification(initText))
             }
         }
-        val stickyMode = if (settings.keepRuntimeOnExit || settings.residentStandby) START_STICKY else START_NOT_STICKY
+        val stickyMode = if (settings.keepRuntimeOnExit || settings.residentStandby ||
+            readTargetState() == "running" || state == "ready" || intent?.action == START) START_STICKY else START_NOT_STICKY
         when (intent?.action) {
             STOP -> {
+                (application as? GaliaisApplication)?.runtime?.noteUserStop()
                 if (settings.residentStandby) startedByCommand = true
                 requestStop(exitStandby = false)
                 return if (settings.residentStandby) START_STICKY else START_NOT_STICKY
             }
             EXIT_STANDBY -> {
+                (application as? GaliaisApplication)?.runtime?.noteUserStop()
                 requestExitStandby()
                 return START_NOT_STICKY
             }
@@ -520,7 +523,8 @@ class VmRuntimeService : Service() {
             val linux = LinuxRuntime(this, chosenMode)
             val target = readTargetState()
             val shouldRun = when (target) {
-                "running" -> settings.keepRuntimeOnExit && linux.ready && linux.vmProvisioned
+                // 目标仍是 running 说明不是手动停止（手动会写 stopped/standby）：系统回收后无条件恢复。
+                "running" -> linux.ready && linux.vmProvisioned
                 "standby", "stopped" -> false
                 else -> settings.keepRuntimeOnExit && linux.ready && linux.vmProvisioned
             }
@@ -1674,6 +1678,8 @@ class VmRuntimeService : Service() {
         } else {
             update("error", finalFailure, progress = null, step = 0, label = "", postNotification = true)
             stopForeground(STOP_FOREGROUND_DETACH)
+            // 非手动停止（启动失败、引擎/网关错误、服务意外结束）自动退避恢复。
+            (application as? GaliaisApplication)?.runtime?.scheduleRuntimeRecovery(finalFailure)
         }
         stopSelf()
     }

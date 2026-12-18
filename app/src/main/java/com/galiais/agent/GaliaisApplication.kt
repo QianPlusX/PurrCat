@@ -233,6 +233,10 @@ class GaliaisApplication : Application() {
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             com.galiais.agent.ui.ArtifactWebViewPool.clear()
         }
+        // 系统内存吃紧时自动恢复运行环境；服务进程本身被杀走 START_STICKY 目标状态恢复。
+        if (level >= TRIM_MEMORY_COMPLETE) {
+            runCatching { runtime.requestLowMemoryRecovery() }
+        }
     }
 
     private fun cleanupStaleLeases() {

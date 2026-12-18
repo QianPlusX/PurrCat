@@ -1395,6 +1395,13 @@ class AppSettings(context: Context) {
     fun setAutoStartRuntime(value: Boolean) = edit { putBoolean("runtime.autoStart", value) }
     fun setKeepRuntimeOnExit(value: Boolean) = edit { putBoolean("runtime.keepOnExit", value) }
     fun setResidentStandby(value: Boolean) = edit { putBoolean("runtime.residentStandby", value) }
+
+    /** 最近一次打开的会话 route（进程被杀/运行环境重启后恢复聊天页）。 */
+    fun lastOpenedConversation(): String? =
+        prefs.getString("chat.lastOpenedConversation", null)?.takeIf { it.isNotBlank() }
+    fun setLastOpenedConversation(route: String?) = edit {
+        if (route.isNullOrBlank()) remove("chat.lastOpenedConversation") else putString("chat.lastOpenedConversation", route)
+    }
     fun setChrootSystemHardening(value: Boolean) = edit { putBoolean("runtime.chrootSystemHardening", value) }
     fun setChrootPowerGuard(value: Boolean) = edit { putBoolean("runtime.chrootPowerGuard", value) }
     fun setChrootDisablePhantomKiller(value: Boolean) = edit { putBoolean("runtime.chrootDisablePhantomKiller", value) }

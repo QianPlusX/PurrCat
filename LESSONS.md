@@ -17,10 +17,18 @@
 
 2026-12-17 对照 Orca journal 层复查。用户停止产生的 error result 带 `terminal_reason=aborted_streaming/aborted_tools`，旧实现只认 subtype 与本地中断标记，重开后的轮次会被显示成「本轮失败」。代理/网关返回登录页或错误页时，网页正文被当成助手回答展示，或被当普通网络错误重试。Claude 对 401/403 的 `api_retry` 是盲目重试循环，旧实现只更新焦点文案，界面无限「重试中」。`/goal` 的合成回复（`model="<synthetic>"`）显示为助手气泡。hook 拦截提示词的信息帧完全没有处理，用户只看到轮次莫名结束。压缩边界只读 live 流的 snake_case 字段，保存的 transcript（camelCase）历史回放缺 token 变化。
 
-`terminal_reason` 提前结束按用户停止处理；网页代替 API 响应统一分类（链路问题可重试、登录页按认证失败、不当正文）；403 立即停止盲重试、401 第三次尝试停止，外部认证除外；确定性错误（参数/鉴权/配额/上下文超限）不进入“本轮失败”自动重试；`/goal` 与 hook 结果显示为状态行；压缩边界两种字段命名都读；assistant 内的 model fallback 块转提示并更新模型；auto 模式未检查调用的 result 只提示未放行调用，不按整轮失败报错或重试；后台任务完成通知（`origin.kind=task-notification`）不显示成用户气泡，非 meta 通知标记 Claude 自发轮次；本地斜杠命令输出（`system/local_command` 的 `<local-command-stdout>`）转为状态行，展开后的 `<command-name>` 用户消息还原为 `/命令 参数`；Codex 线程标题同样不覆盖本地非占位标题。跨工作区会话列表必须补齐各已知项目根目录并按 sessionId 去重，否则 Vela IDE 会话消失、新会话看似同名替换，导出请求被派到错误会话。用户中断 Codex 活跃目标时先发 `thread/goal/set(status=paused)`，否则 CLI 在 interrupt 后自行续跑；goal paused 状态不计入活跃目标。Codex 新线程首次记录未落盘时 `thread/name/set` 会以 "rollout at … is empty" 拒绝，重命名需按 orca 语义短退避重试，否则新会话重命名静默失败。Codex 认证失败只在 `codexErrorInfo=unauthorized` 或 HTTP 401 时提示重新登录，其余按网络错误处理，不得把限流当登录失效。阻断式 Stop hook 的反馈以 meta user 轮注入，必须转成「Stop hook 要求继续」状态行并剥掉 `[命令]: ` 前缀，否则用户看不到轮次为何继续。
+`terminal_reason` 提前结束按用户停止处理；网页代替 API 响应统一分类（链路问题可重试、登录页按认证失败、不当正文）；403 立即停止盲重试、401 第三次尝试停止，外部认证除外；确定性错误（参数/鉴权/配额/上下文超限）不进入“本轮失败”自动重试；`/goal` 与 hook 结果显示为状态行；压缩边界两种字段命名都读；assistant 内的 model fallback 块转提示并更新模型；auto 模式未检查调用的 result 只提示未放行调用，不按整轮失败报错或重试；后台任务完成通知（`origin.kind=task-notification`）不显示成用户气泡，非 meta 通知标记 Claude 自发轮次；本地斜杠命令输出（`system/local_command` 的 `<local-command-stdout>`）转为状态行，展开后的 `<command-name>` 用户消息还原为 `/命令 参数`；Codex 线程标题同样不覆盖本地非占位标题。跨工作区会话列表必须补齐各已知项目根目录并按 sessionId 去重，否则 Vela IDE 会话消失、新会话看似同名替换，导出请求被派到错误会话。用户中断 Codex 活跃目标时先发 `thread/goal/set(status=paused)`，否则 CLI 在 interrupt 后自行续跑；goal paused 状态不计入活跃目标。Codex 新线程首次记录未落盘时 `thread/name/set` 会以 "rollout at … is empty" 拒绝，重命名需按 orca 语义短退避重试，否则新会话重命名静默失败。Codex 认证失败只在 `codexErrorInfo=unauthorized` 或 HTTP 401 时提示重新登录，其余按网络错误处理，不得把限流当登录失效。阻断式 Stop hook 的反馈以 meta user 轮注入，必须转成「Stop hook 要求继续」状态行并剥掉 `[命令]: ` 前缀，否则用户看不到轮次为何继续。外部认证（自定义服务商或 `apiKeySource=ANTHROPIC_API_KEY|apiKeyHelper`）的 401 不触发盲重试停止。
 
-- JVM `NetworkResilienceTest.htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures` `NetworkResilienceTest.deterministicFailuresSkipFailureRetries` `AgentProtocolAdaptationTest.claudeAuthRetryStopsBlindAuthLoops` `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows` `AgentProtocolAdaptationTest.claudeHookOutcomeNoticesExplainBlockedPrompts` `AgentProtocolAdaptationTest.claudeAbortedTerminalReasonsAreUserStopsNotFailures` `AgentProtocolAdaptationTest.compactionBoundaryReadsLiveAndSavedShapes` `AgentProtocolAdaptationTest.claudeModelFallbackBlockIsVisible` `AgentProtocolAdaptationTest.uncheckedClaudeActionsAreWarningsNotFailures` `AgentProtocolAdaptationTest.taskNotificationFramesAreNotUserMessagesAndCanStartTurns` `AgentProtocolAdaptationTest.localCommandOutputAndCommandMessagesBecomeReadableRows` `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState` `AgentProtocolAdaptationTest.claudeSessionListMergesCrossWorkspaceRecords` `AgentProtocolAdaptationTest.codexRenameRetriesOnEmptyRollout` `AgentProtocolAdaptationTest.codexAuthFailureDetectedOnlyForUnauthorizedOr401` `AgentProtocolAdaptationTest.stopHookFeedbackBecomesStatusRow`
+- JVM `NetworkResilienceTest.htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures` `NetworkResilienceTest.deterministicFailuresSkipFailureRetries` `AgentProtocolAdaptationTest.claudeAuthRetryStopsBlindAuthLoops` `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows` `AgentProtocolAdaptationTest.claudeHookOutcomeNoticesExplainBlockedPrompts` `AgentProtocolAdaptationTest.claudeAbortedTerminalReasonsAreUserStopsNotFailures` `AgentProtocolAdaptationTest.compactionBoundaryReadsLiveAndSavedShapes` `AgentProtocolAdaptationTest.claudeModelFallbackBlockIsVisible` `AgentProtocolAdaptationTest.uncheckedClaudeActionsAreWarningsNotFailures` `AgentProtocolAdaptationTest.taskNotificationFramesAreNotUserMessagesAndCanStartTurns` `AgentProtocolAdaptationTest.localCommandOutputAndCommandMessagesBecomeReadableRows` `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState` `AgentProtocolAdaptationTest.claudeSessionListMergesCrossWorkspaceRecords` `AgentProtocolAdaptationTest.codexRenameRetriesOnEmptyRollout` `AgentProtocolAdaptationTest.codexAuthFailureDetectedOnlyForUnauthorizedOr401` `AgentProtocolAdaptationTest.stopHookFeedbackBecomesStatusRow` `AgentProtocolAdaptationTest.claudeExternalAuthDetectedFromApiKeySource`
 - Node `tools/self-test.mjs`
+
+## 运行环境非手动停止后未恢复
+
+2026-12-19 复查。启动失败、引擎/网关错误或服务意外结束时 `finishStop` 只把状态置为 error 并 `stopSelf`，不重启；系统低内存回收服务时 `START_STICKY` 与 `intent==null` 恢复都以 `keepRuntimeOnExit` 为前提，该设置关闭后同样不恢复。进程被杀后重开应用回到会话列表，上次打开的会话丢失。
+
+目标状态为 `running`（手动停止会写 `stopped`/`standby`）时视为非手动停止：`START_STICKY` 与恢复路径不再依赖 `keepRuntimeOnExit`；错误分支按 2s 起翻倍、上限 60s 退避自动恢复，最多 5 次，重新 ready 后清零。用户停止、退出待命与通知栏停止写入手动标记，阻止恢复。系统 `onTrimMemory` 达到 COMPLETE 时低内存重启一次（10 分钟冷却）。最近打开会话的 route 持久化到 `chat.lastOpenedConversation`，运行环境就绪且列表加载后恢复一次，删除会话时清除。
+
+- JVM `ChatFileLinksTest.conversationRouteRoundTripsAndRejectsEscapes` `NetworkResilienceTest.runtimeRecoveryBackoffDoublesAndCapsAtOneMinute`
 
 ## 网络重试耗尽后永久停摆与原生会话丢失
 
@@ -213,3 +221,11 @@
 等待按钮期间允许界面暂未挂载，仍须在原时限内找到并点击目标，失败也要撤销测试计划。长任务应保持设备端的测试进程直至正常结束，核对断言、最终状态和退出日志。仅凭 Shell 退出码或前次报告不能判定通过。
 
 - 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
+
+## 独立副屏 LocalSocket 跨域被 SELinux 拒绝
+
+2026-12-18 在 Android 17（SDK 37，SELinux Enforcing）复现。`solbraid mobile app launch` 报「副屏服务未启动，请检查 Root 或 Shizuku 授权」。auditd 为 `avc: denied { connectto } ... scontext=u:r:shell:s0 tcontext=u:r:untrusted_app_34:... tclass=unix_stream_socket`（path 是 `solbraid-display-...` 抽象 socket）：app 进程建 `LocalServerSocket`，Shizuku 起的 shell 域 `app_process` 去 connect 被拒，端上直接 `Permission denied`。旧实现与测试只覆盖了 socket 能连通的路径，没验证 enforcing 设备上的跨域连接。
+
+副屏的创建/截图/释放改由 Shizuku UserService 进程（shell 域 uid 2000）经既有 binder AIDL 提供（`createPrivateDisplay` / `screenshotPrivateDisplay` / `closePrivateDisplay`），app 不再建抽象 socket，也不再 `app_process` 起 `MobileDisplayHost`。shell 域创建独立 VirtualDisplay 已验证可行（displayId>0，独立焦点标志齐全）。
+
+- JVM `AccountTierAndModelSyncTest.androidSecurityAndCompatibilityAuditRegressions`

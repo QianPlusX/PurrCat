@@ -2503,7 +2503,9 @@ class ClaudeEngine(
                 }
                 "api_retry" -> if (live) {
                     // 401/403 的盲目重试永远清不掉：立即停止并提示重新登录，避免界面无限“重试中”。
-                    val authStatus = claudeAuthRetryStatus(message, externalAuth = repo.state(key)?.providerId != null)
+                    val curForAuth = repo.state(key)
+                    val authStatus = claudeAuthRetryStatus(message,
+                        externalAuth = isClaudeExternalAuth(curForAuth?.providerId, curForAuth?.claudeApiKeySource))
                     if (authStatus != null) {
                         authStoppedSessions += key.id
                         repo.scope.launch { runCatching { call("turn/interrupt", jsonOf("sessionId" to key.id)) } }

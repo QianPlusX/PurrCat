@@ -216,6 +216,42 @@ class RuntimeClient(val app: Application) {
     private var observer: AutoCloseable? = null
     @Volatile private var autoStartRequested = false
     @Volatile private var autoStartHandled = false
+    /** 用户主动停止/退出待命：失败自动恢复必须让位于手动停止。 */
+    @Volatile private var userStopped = false
+    private val recoveryAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+    private var recoveryJob: Job? = null
+
+    /** 手动停止入口（停止按钮、退出待命、通知栏停止）调用，阻止随后的失败自动恢复。 */
+    fun noteUserStop() {
+        userStopped = true
+        recoveryAttempts.set(0)
+        recoveryJob?.cancel()
+    }
+
+    /**
+     * 运行环境非手动停止（启动失败、引擎/网关错误、服务意外结束）后的自动恢复：
+     * 指数退避重试，最多 5 次；运行环境重新 ready 后清零。
+     */
+    internal fun scheduleRuntimeRecovery(reason: String) {
+        if (userStopped) return
+        val attempt = recoveryAttempts.incrementAndGet()
+        if (attempt > 5) {
+            Log.w("GALIAIS", "运行环境连续恢复失败 $attempt 次，停止自动恢复：$reason")
+            return
+        }
+        val delayMs = runtimeRecoveryBackoffMs(attempt)
+        recoveryJob?.cancel()
+        recoveryJob = scope.launch {
+            kotlinx.coroutines.delay(delayMs)
+            if (userStopped || snapshotFlow.value.ready) return@launch
+            Log.w("GALIAIS", "自动恢复运行环境（第 $attempt 次，${delayMs}ms）：$reason")
+            runCatching {
+                val mode = settingsState.effectiveRuntimeMode
+                app.startForegroundService(Intent(app, VmRuntimeService::class.java)
+                    .setAction(VmRuntimeService.START).putExtra(VmRuntimeService.EXTRA_MODE, mode))
+            }.onFailure { Log.w("GALIAIS", "自动恢复运行环境失败", it) }
+        }
+    }
 
     private val settingsState get() = (app as GaliaisApplication).settings.state.value
 
@@ -237,6 +273,7 @@ class RuntimeClient(val app: Application) {
     init {
         scope.launch {
             snapshot.map { it.state }.distinctUntilChanged().collect { state ->
+                if (state == "ready") { recoveryAttempts.set(0); userStopped = false }
                 if (state in setOf("stopped", "ready", "error")) refreshEnvironment()
             }
         }
@@ -705,7 +742,36 @@ class RuntimeClient(val app: Application) {
     fun respond(engine: EngineKind, id: Any, result: Any?) = connected().respond(id, result, engine.id)
     fun reject(engine: EngineKind, id: Any, code: Int, message: String) = connected().reject(id, code, message, engine.id)
 
-    fun start() = start(restartUpdatedRuntime = true)
+    fun start() {
+        userStopped = false
+        recoveryJob?.cancel()
+        start(restartUpdatedRuntime = true)
+    }
+
+    /**
+     * 系统低内存（onTrimMemory CRITICAL/COMPLETE）时的自动恢复：运行环境仍在 ready/error
+     * 且已安装时请求重启；服务进程被杀走 START_STICKY + 目标状态恢复（既有路径）。
+     */
+    fun requestLowMemoryRecovery() {
+        val runtime = service ?: return
+        val state = snapshotFlow.value.state
+        if (state == "stopped" || state == "standby") return
+        val linux = LinuxRuntime(app, settingsState.effectiveRuntimeMode)
+        if (!(linux.ready && linux.vmProvisioned)) return
+        // 持续低内存会连续回调，十分钟内只重启一次，避免恢复风暴。
+        val now = System.currentTimeMillis()
+        if (now - lastLowMemoryRecoveryAt < 10 * 60_000L) return
+        lastLowMemoryRecoveryAt = now
+        Log.w("GALIAIS", "系统低内存，自动恢复运行环境（当前状态 $state）")
+        scope.launch(Dispatchers.Main) {
+            userStopped = false
+            try { start(restartUpdatedRuntime = false) } catch (error: Exception) {
+                Log.w("GALIAIS", "低内存自动恢复运行环境失败", error)
+            }
+        }
+    }
+
+    @Volatile private var lastLowMemoryRecoveryAt = 0L
 
     private fun start(restartUpdatedRuntime: Boolean) {
         val mode = settingsState.effectiveRuntimeMode
@@ -728,6 +794,7 @@ class RuntimeClient(val app: Application) {
     }
 
     fun exitStandby() {
+        noteUserStop()
         if (VmRuntimeService.requestExitStandbyIfRunning()) return
         runCatching {
             app.startService(Intent(app, VmRuntimeService::class.java).setAction(VmRuntimeService.EXIT_STANDBY))
@@ -745,6 +812,7 @@ class RuntimeClient(val app: Application) {
         }
     }
     fun stop() {
+        noteUserStop()
         if (VmRuntimeService.requestStopIfRunning()) return
         runCatching {
             app.startService(Intent(app, VmRuntimeService::class.java).setAction(VmRuntimeService.STOP))
@@ -756,6 +824,8 @@ class RuntimeClient(val app: Application) {
     fun restart() = restart(modeOverride = null)
 
     fun restart(modeOverride: String?) {
+        userStopped = false
+        recoveryJob?.cancel()
         app.startForegroundService(
             Intent(app, VmRuntimeService::class.java)
                 .setAction(VmRuntimeService.RESTART)

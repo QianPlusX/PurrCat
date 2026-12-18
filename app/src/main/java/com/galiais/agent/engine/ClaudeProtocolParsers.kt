@@ -265,9 +265,12 @@ internal fun formatClaudeHookOutcomeNotice(text: String, outcomeKind: String? = 
 
 /**
  * Claude CLI 对 401/403 会盲目重试（`system/api_retry`），永远清不掉；对齐 Orca：
- * 403 立即停止；401 在第三次尝试后停止。自定义服务商/外部认证的 401 不中断，
- * 让瞬态网关错误自行恢复。
+ * 403 立即停止；401 在第三次尝试后停止。自定义服务商或外部认证
+ * （`apiKeySource=ANTHROPIC_API_KEY|apiKeyHelper`）的 401 不中断，让瞬态网关错误自行恢复。
  */
+internal fun isClaudeExternalAuth(providerId: String?, apiKeySource: String?): Boolean =
+    providerId != null || apiKeySource in setOf("ANTHROPIC_API_KEY", "apiKeyHelper")
+
 internal fun claudeAuthRetryStatus(message: JSONObject, externalAuth: Boolean): Int? {
     if (message.optString("type") != "system" || message.optString("subtype") != "api_retry") return null
     if (!message.str("parent_tool_use_id").isNullOrBlank()) return null

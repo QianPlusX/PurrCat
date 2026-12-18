@@ -16,6 +16,7 @@ import com.galiais.agent.engine.isDeterministicAgentFailure
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.collectClaudeRetractedMessageUuids
 import com.galiais.agent.engine.computeAgentRetryDelayMs
+import com.galiais.agent.engine.runtimeRecoveryBackoffMs
 import com.galiais.agent.engine.deduplicateTurnReasoningAndReplies
 import com.galiais.agent.engine.discardUncommittedTurnStepItems
 import com.galiais.agent.engine.evictClaudeAbandonedStreamBlocks
@@ -206,6 +207,16 @@ class NetworkResilienceTest {
         // 网页代替 API 响应不能当助手正文展示。
         assertTrue(isSoftAgentErrorMessage("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"))
         assertFalse(isSoftAgentErrorMessage("这是正常的 Markdown 回答，提到 <html> 标签。"))
+    }
+
+    @Test
+    fun runtimeRecoveryBackoffDoublesAndCapsAtOneMinute() {
+        assertEquals(2_000L, runtimeRecoveryBackoffMs(1))
+        assertEquals(4_000L, runtimeRecoveryBackoffMs(2))
+        assertEquals(32_000L, runtimeRecoveryBackoffMs(5))
+        assertEquals(60_000L, runtimeRecoveryBackoffMs(6))
+        assertEquals(60_000L, runtimeRecoveryBackoffMs(99))
+        assertEquals(2_000L, runtimeRecoveryBackoffMs(0))
     }
 
     @Test

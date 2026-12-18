@@ -847,6 +847,10 @@ internal fun needsNetworkRecoveryWait(message: String?): Boolean {
 internal fun computeAgentRetryDelayMs(attemptIndex: Int): Long =
     AGENT_NETWORK_RETRY_DELAYS_MS[attemptIndex.coerceIn(0, AGENT_NETWORK_RETRY_DELAYS_MS.lastIndex)]
 
+/** 运行环境失败自动恢复的退避：2s 起每次翻倍，上限 60 秒。 */
+internal fun runtimeRecoveryBackoffMs(attempt: Int): Long =
+    (2_000L shl (attempt.coerceIn(1, 6) - 1)).coerceAtMost(60_000L)
+
 internal fun formatAgentNetworkReason(raw: String?): String {
     val s = raw?.trim().orEmpty()
     val lower = s.lowercase()
