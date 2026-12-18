@@ -171,11 +171,11 @@ internal fun parseMarkdownCached(markdown: String, renderMath: Boolean, streamin
 
 @Composable
 private fun OptionalSelectionContainer(
-    enabled: Boolean,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    if (enabled) SelectionContainer(modifier = modifier, content = content) else content()
+    // 始终启用：流式边界上移除容器会销毁选区，长按菜单随之退化为只有“全选”。
+    SelectionContainer(modifier = modifier, content = content)
 }
 
 /** Compose 原生 Markdown 渲染：支持块级增量冻结、流式未闭合语法修复、6 种流式输出动效、标题、列表、Callout 引用、语法高亮代码块、表格、Diff、可排序 CSV、行内/块级数学公式及离线交互可视化组件。 */
@@ -360,7 +360,7 @@ private fun MarkdownBody(
                             items(blocks.size, key = { it }, contentType = { blocks[it]::class.java.simpleName }) { blockIdx ->
                                 val child = blocks[blockIdx]
                                 val isActiveTail = streaming && isLastSegment && blockIdx == blocks.lastIndex
-                                OptionalSelectionContainer(!streaming) {
+                                OptionalSelectionContainer {
                                     RenderedBlockView(
                                         block = child,
                                         compact = compact,
@@ -377,7 +377,7 @@ private fun MarkdownBody(
                             }
                         }
                     } else {
-                        OptionalSelectionContainer(!streaming) {
+                        OptionalSelectionContainer {
                             Column(verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp)) {
                                 blocks.forEachIndexed { blockIdx, child ->
                                     val isActiveTail = streaming && isLastSegment && blockIdx == blocks.lastIndex

@@ -478,7 +478,14 @@ async function testProviderGatewayE2E() {
     assert.equal(h3.providerCount, 1);
     assert.equal(h3.providers?.p_rl, undefined);
   } finally {
-    gw.kill("SIGTERM");
+    if (gw.exitCode === null && gw.signalCode === null) {
+      // 等待网关退出再删 HOME：子进程仍在写 usage 账本时删除会偶发 ENOTEMPTY。
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { gw.kill("SIGKILL"); resolve(); }, 3000);
+        gw.once("exit", () => { clearTimeout(timer); resolve(); });
+        gw.kill("SIGTERM");
+      });
+    }
     upstream.close();
     fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
   }
