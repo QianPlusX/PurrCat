@@ -1293,12 +1293,16 @@ async function syncExtensionsNow({registry, secrets}) {
   const effectiveSecrets = secrets || (await readJsonSafe(SECRETS_FILE, {}));
   const {count: codexMcpCount, changed: codexConfigChanged} = await syncCodexConfigToml(cleanReg, effectiveSecrets, previousRegistry);
   await writeJsonAtomic(REGISTRY_FILE, cleanReg, 0o600);
-  const antigravityMcpCount = await syncAntigravityMcpConfig(cleanReg, effectiveSecrets).catch(() => 0);
-  const piMcpCount = await syncPiMcpConfig(cleanReg, effectiveSecrets).catch(() => 0);
-  const skillStats = await syncSkillSymlinks(cleanReg);
-  const instrStats = await syncAllInstructions(cleanReg).catch(() => ({}));
-  const subagentStats = await syncAllSubagents(cleanReg).catch(() => ({}));
-  const hookStats = await syncAllHooks(cleanReg).catch(() => ({}));
+  // 各目标的写入互不依赖，并行做：串行时安装/卸载/保存要依次等完
+  // antigravity、pi、技能链接、指令、子代理、钩子六段写盘
+  const [antigravityMcpCount, piMcpCount, skillStats, instrStats, subagentStats, hookStats] = await Promise.all([
+    syncAntigravityMcpConfig(cleanReg, effectiveSecrets).catch(() => 0),
+    syncPiMcpConfig(cleanReg, effectiveSecrets).catch(() => 0),
+    syncSkillSymlinks(cleanReg),
+    syncAllInstructions(cleanReg).catch(() => ({})),
+    syncAllSubagents(cleanReg).catch(() => ({})),
+    syncAllHooks(cleanReg).catch(() => ({})),
+  ]);
   return {ok: true, codexMcpCount, codexConfigChanged, antigravityMcpCount, piMcpCount, ...skillStats, ...instrStats, ...subagentStats, ...hookStats};
 }
 
