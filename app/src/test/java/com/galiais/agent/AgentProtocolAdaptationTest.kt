@@ -13,6 +13,7 @@ import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
 import com.galiais.agent.engine.mergeClaudeSessionList
 import com.galiais.agent.engine.parseCodexGoalStatus
+import com.galiais.agent.engine.setCodexThreadNameWithRolloutRetry
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
 import com.galiais.agent.engine.parseClaudeLocalCommandOutput
 import com.galiais.agent.engine.parseClaudeCommandMessageText
@@ -41,6 +42,7 @@ import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.ui.TurnBlockIncrementalCache
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -284,6 +286,25 @@ class AgentProtocolAdaptationTest {
         assertEquals("usageLimited", parseCodexGoalStatus(org.json.JSONObject().put("status", "usageLimited")))
         assertNull(parseCodexGoalStatus(org.json.JSONObject().put("goal", org.json.JSONObject().put("objective", "x"))))
         assertNull(parseCodexGoalStatus(null))
+    }
+
+    @Test
+    fun codexRenameRetriesOnEmptyRollout() = runBlocking {
+        // 新线程首次记录未落盘时 rollout empty 拒绝，短退避重试后成功。
+        var attempts = 0
+        setCodexThreadNameWithRolloutRetry({
+            attempts++
+            if (attempts < 3) throw IllegalStateException("rollout at /home/agent/.codex is empty")
+        }, "thread-1", "新标题")
+        assertEquals(3, attempts)
+        // 非 rollout 错误立即抛出，不做重试。
+        var seen = 0
+        try {
+            setCodexThreadNameWithRolloutRetry({ seen++; throw IllegalStateException("thread not found") }, "t", "n")
+        } catch (e: IllegalStateException) {
+            assertEquals("thread not found", e.message)
+        }
+        assertEquals(1, seen)
     }
 
     @Test

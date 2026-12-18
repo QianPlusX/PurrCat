@@ -298,6 +298,33 @@ internal fun parseCodexGoalStatus(obj: JSONObject?): String? {
     return goalObj.str("status")?.takeIf { it.isNotBlank() }
 }
 
+/**
+ * 新线程首次记录尚未落盘时 `thread/name/set` 会以 "rollout at … is empty" 拒绝；
+ * 按 orca 语义做两次短退避重试后兜底，避免重命名静默失败。
+ * [request] 执行一次 `thread/name/set`，返回异常由调用方抛。
+ */
+internal suspend fun setCodexThreadNameWithRolloutRetry(
+    request: suspend (JSONObject) -> Unit,
+    threadId: String,
+    name: String,
+    rolloutDelaysMs: List<Long> = listOf(50L, 200L),
+): Unit {
+    for (delay in rolloutDelaysMs) {
+        try {
+            request(jsonOf("threadId" to threadId, "name" to name))
+            return
+        } catch (error: Exception) {
+            val msg = error.message.orEmpty()
+            if (!EMPTY_ROLLOUT_RE.containsMatchIn(msg)) throw error
+            runCatching { Thread.sleep(delay) }
+        }
+    }
+    // 重试耗尽后仍尝试一次，把最终结果交给调用方处理。
+    request(jsonOf("threadId" to threadId, "name" to name))
+}
+
+private val EMPTY_ROLLOUT_RE = Regex("""\brollout at .+ is empty\b""", RegexOption.IGNORE_CASE)
+
 internal fun parseCodexPredictionText(obj: JSONObject?): String? {
     if (obj == null) return null
     val res = obj.obj("result")

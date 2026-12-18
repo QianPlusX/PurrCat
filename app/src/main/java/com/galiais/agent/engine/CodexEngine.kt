@@ -1307,7 +1307,8 @@ class CodexEngine(
 
     override suspend fun rename(key: ConversationKey, title: String) {
         titleJobs.remove(key.id)?.cancel()
-        call("thread/name/set", jsonOf("threadId" to key.id, "name" to title))
+        // 新线程首次记录未落盘时 name/set 会以 rollout empty 拒绝，做短退避重试。
+        setCodexThreadNameWithRolloutRetry({ call("thread/name/set", it) }, key.id, title)
         if (key.id in newEmptyThreads) emptyThreadNames[key.id] = title
     }
 
