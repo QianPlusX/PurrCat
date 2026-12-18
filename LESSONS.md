@@ -28,7 +28,7 @@
 
 前台恢复或网络回调触发 `network/poke` 时，先给所有在途 ACP watcher 重置进度时间，再唤醒网络等待者；`network/poke` 返回新增 `refreshed` 计数。
 
-- Node `tools/self-test.mjs`（`refreshPromptWatchersAfterResume` 断言）
+- Node `tools/self-test.mjs`
 
 ## 运行环境非手动停止后未恢复
 
