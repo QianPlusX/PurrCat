@@ -5541,7 +5541,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     }
 
     case "network/poke": {
-      return {ok: true, woken: wakeNetworkWaiters()};
+      // 前台/网络恢复时顺带给在途 ACP 轮次新的静止窗口，避免 Doze 期间的无帧被误判 stall。
+      let refreshed = 0;
+      for (const drv of drivers.values()) {
+        if (typeof drv?.refreshPromptWatchersAfterResume === "function") {
+          refreshed += drv.refreshPromptWatchersAfterResume() || 0;
+        }
+      }
+      return {ok: true, woken: wakeNetworkWaiters(), refreshed};
     }
 
     case "network/test": {

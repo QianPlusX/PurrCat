@@ -22,6 +22,14 @@
 - JVM `NetworkResilienceTest.htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures` `NetworkResilienceTest.deterministicFailuresSkipFailureRetries` `AgentProtocolAdaptationTest.claudeAuthRetryStopsBlindAuthLoops` `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows` `AgentProtocolAdaptationTest.claudeHookOutcomeNoticesExplainBlockedPrompts` `AgentProtocolAdaptationTest.claudeAbortedTerminalReasonsAreUserStopsNotFailures` `AgentProtocolAdaptationTest.compactionBoundaryReadsLiveAndSavedShapes` `AgentProtocolAdaptationTest.claudeModelFallbackBlockIsVisible` `AgentProtocolAdaptationTest.uncheckedClaudeActionsAreWarningsNotFailures` `AgentProtocolAdaptationTest.taskNotificationFramesAreNotUserMessagesAndCanStartTurns` `AgentProtocolAdaptationTest.localCommandOutputAndCommandMessagesBecomeReadableRows` `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState` `AgentProtocolAdaptationTest.claudeSessionListMergesCrossWorkspaceRecords` `AgentProtocolAdaptationTest.codexRenameRetriesOnEmptyRollout` `AgentProtocolAdaptationTest.codexAuthFailureDetectedOnlyForUnauthorizedOr401` `AgentProtocolAdaptationTest.stopHookFeedbackBecomesStatusRow` `AgentProtocolAdaptationTest.claudeExternalAuthDetectedFromApiKeySource`
 - Node `tools/self-test.mjs`
 
+## 熄屏恢复后 ACP 轮次被误判 stall
+
+2026-12-20 对照 orca「system suspend sticky、resume 给每个 stream 一次新的 inactivity 窗口」复查。设备 Doze/熄屏期间 ACP 没有帧到达，`promptWatchers.lastProgressAt` 不更新；亮屏后 stall tick 用旧时间戳判定超时，正在执行的轮次被误判「响应长时间无输出」并中断。
+
+前台恢复或网络回调触发 `network/poke` 时，先给所有在途 ACP watcher 重置进度时间，再唤醒网络等待者；`network/poke` 返回新增 `refreshed` 计数。
+
+- Node `tools/self-test.mjs`（`refreshPromptWatchersAfterResume` 断言）
+
 ## 运行环境非手动停止后未恢复
 
 2026-12-19 复查。启动失败、引擎/网关错误或服务意外结束时 `finishStop` 只把状态置为 error 并 `stopSelf`，不重启；系统低内存回收服务时 `START_STICKY` 与 `intent==null` 恢复都以 `keepRuntimeOnExit` 为前提，该设置关闭后同样不恢复。进程被杀后重开应用回到会话列表，上次打开的会话丢失。

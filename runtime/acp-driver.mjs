@@ -921,6 +921,13 @@ export class AcpDriver {
     this.promptWatchers.delete(id);
   }
 
+  /** 设备从 Doze/熄屏恢复时给每个在途轮次一次新的静止窗口，避免后台静止被误判为模型 stall。 */
+  refreshPromptWatchersAfterResume() {
+    const now = Date.now();
+    for (const watcher of this.promptWatchers.values()) watcher.lastProgressAt = now;
+    return this.promptWatchers.size;
+  }
+
   touchPromptWatchers(sessionId = "", update = null) {
     const now = Date.now();
     for (const watcher of this.promptWatchers.values()) {
