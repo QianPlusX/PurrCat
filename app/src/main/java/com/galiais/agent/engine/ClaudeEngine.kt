@@ -4202,6 +4202,9 @@ internal fun isClaudeApiErrorMessage(message: JSONObject): Boolean {
         return true
     }
     val body = message.optJSONObject("message") ?: return false
+    if (message.optString("subtype") == "local_command" ||
+        message.has("local_command_source") || message.has("local_command_run") || message.has("commandRun")
+    ) return false // 本地斜杠命令回执由 local_command 状态行负责，不当错误吞掉。
     if (body.str("model") == "<synthetic>") {
         val text = body.arr("content").objects()
             .filter { it.optString("type") == "text" }

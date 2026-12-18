@@ -497,6 +497,16 @@ class NetworkResilienceTest {
             isClaudeApiErrorMessage(
                 JSONObject()
                     .put("type", "assistant")
+                    .put("subtype", "local_command")
+                    .put("message", JSONObject()
+                        .put("model", "<synthetic>")
+                        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", "Goal set: 测试")))),
+            ),
+        )
+        assertFalse(
+            isClaudeApiErrorMessage(
+                JSONObject()
+                    .put("type", "assistant")
                     .put("isApiErrorMessage", false)
                     .put("message", JSONObject()
                         .put("model", "claude-sonnet-4-6")
