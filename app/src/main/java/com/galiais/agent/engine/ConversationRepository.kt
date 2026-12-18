@@ -2863,12 +2863,27 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     fun saveProvider(provider: CustomProvider, apiKey: String?, clearKey: Boolean = false, apiKeysPool: List<String>? = null) {
         settings.saveProvider(provider, apiKey, clearKey, apiKeysPool)
-        if (runtime.snapshot.value.ready) syncProviders()
+        // 同步（网关 + Codex 配置）慢，放后台：保存对话框立即关闭，别让
+        // 「保存中…」等到同步完（用户：保存很慢）
+        syncProvidersSoon()
     }
 
     fun deleteProvider(id: String) {
         settings.deleteProvider(id)
-        if (runtime.snapshot.value.ready) syncProviders()
+        syncProvidersSoon()
+    }
+
+    private fun syncProvidersSoon() {
+        if (!runtime.snapshot.value.ready) return
+        scope.launch {
+            try {
+                syncProviderConfigurations()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                Log.w("GALIAIS", "服务商同步失败", e)
+            }
+        }
     }
 
     fun saveRoutingGroup(group: RoutingGroup) {
