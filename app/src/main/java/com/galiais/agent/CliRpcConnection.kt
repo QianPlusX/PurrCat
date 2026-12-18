@@ -226,6 +226,9 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
         try {
             try { ownedProcess?.close() } catch (error: Exception) { cleanupError = error }
         } finally {
+            // 给读线程一次有界排空机会，避免丢掉 CLI 退出前的最后一帧 result；
+            // 继承管道的子进程若仍持有写端，超时后强制回收，不让 close 永久悬挂。
+            try { reader.awaitTermination(2, TimeUnit.SECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
             timers.shutdownNow(); writer.shutdownNow(); reader.shutdownNow()
         }
         cleanupError?.let { throw it }
