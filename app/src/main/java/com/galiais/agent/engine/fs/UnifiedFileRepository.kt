@@ -71,6 +71,13 @@ class UnifiedFileRepository(
     val rootWriteUnlocked: StateFlow<Boolean> = rootWriteUnlockedFlow.asStateFlow()
 
     internal val rootDaemon = RootFsDaemon(app) { rootWriteUnlockedFlow.value }
+    /** 目录大小增量索引：首算后缓存，浏览时 O(1)；变更后由调用方失效父目录。 */
+    internal val folderSizes by lazy {
+        FolderSizeIndex(File(app.filesDir, "folder-size-index.json"),
+            resolve = { ref: FileRef -> runCatching { File(physicalPathFor(ref.scope, ref.path)) }.getOrNull() })
+    }
+    fun folderSize(ref: FileRef): Long? = folderSizes.cached(ref)
+    suspend fun refreshFolderSize(ref: FileRef): Long? = folderSizes.size(ref)
     private val prefs = app.getSharedPreferences("solbraid-files-v2", Context.MODE_PRIVATE)
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
 
@@ -1362,6 +1369,8 @@ class UnifiedFileRepository(
             if (hasRoot) rootDaemon.rename(srcFile.absolutePath, dstFile.absolutePath, root)
             else error("重命名失败，请检查目标是否已存在或权限不足")
         }
+        folderSizes.invalidateParentOf(ref)
+        folderSizes.invalidate(ref)
         FileRef(ref.scope, dstPath)
     }
 
@@ -1373,6 +1382,7 @@ class UnifiedFileRepository(
             val target = prepareTransferTarget(ref.scope, parentDir, "${stem}_copy$ext", node.isDirectory, ConflictPolicy.RENAME)
                 ?: error("无法创建副本")
             copySingleRef(ref, target, AtomicBoolean(false)) {}
+            folderSizes.invalidateParentOf(target)
             return@withContext target
         }
         val parent = ref.parentPath
@@ -1419,6 +1429,8 @@ class UnifiedFileRepository(
             check(LocalFsHelper.withGuestParent(linuxDomainRoot(ref.scope, ref.path), phys) { it.renameTo(trashTarget) }) { "无法移入回收站，文件已保留" }
             val entry = TrashEntry(id, ref.scope, norm, ref.name, isDir, size, System.currentTimeMillis(), trashTarget.absolutePath)
             saveTrash(listOf(entry) + trashFlow.value)
+            folderSizes.invalidateParentOf(ref)
+            folderSizes.invalidate(ref)
             return@withContext
         }
         if (usesRootBackend(ref.scope)) {
@@ -1433,6 +1445,8 @@ class UnifiedFileRepository(
                 if (hasRoot) rootDaemon.remove(phys.absolutePath, linuxDomainRoot(ref.scope, ref.path)) else throw error
             }
         }
+        folderSizes.invalidateParentOf(ref)
+        folderSizes.invalidate(ref)
     }
 
     internal fun supportsTrash(ref: FileRef): Boolean = !ref.scope.isRootElevated && !isSafPath(ref.scope, ref.normalizedPath) && directMount(ref.path) == null

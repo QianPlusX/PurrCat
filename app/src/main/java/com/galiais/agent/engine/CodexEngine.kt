@@ -90,6 +90,10 @@ class CodexEngine(
 
     private fun key(threadId: String) = ConversationKey(kind, threadId)
     private suspend fun call(method: String, params: JSONObject? = null): JSONObject {
+        if (params != null && params.has("threadId")) {
+            // 链接/引用里的线程 id 可能夹带反引号与正文；发出前规整，避免 CLI 因非法 id 拒绝整次请求。
+            params.put("threadId", normalizeCodexThreadId(params.optString("threadId")) ?: error("线程标识无效，请重新打开会话"))
+        }
         if (method == "thread/start" || method == "thread/resume" || method == "thread/fork") {
             settings.codexSearchRoute?.let { params?.put("useSearchMcp", it == "mcp") }
         }

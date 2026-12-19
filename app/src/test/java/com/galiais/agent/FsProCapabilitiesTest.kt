@@ -129,6 +129,36 @@ class FsProCapabilitiesTest {
         assertNull(PasswordVault(oddVault).lastMatchedPassword)
     }
 
+    @Test fun folderSizeIndexCachesInvalidatesAndPersists() = kotlinx.coroutines.runBlocking {
+        val root = tmp.newFolder("size-root")
+        java.io.File(root, "a/b").mkdirs()
+        java.io.File(root, "a/x.txt").writeText("12345")
+        java.io.File(root, "a/b/y.txt").writeText("1234567890")
+        java.io.File(root, "z.txt").writeText("1")
+        val store = java.io.File(tmp.root, "sizes.json")
+        val index = FolderSizeIndex(store, resolve = { ref: FileRef -> java.io.File(root, ref.path.trimStart('/')) })
+        val a = FileRef(FileScope.LINUX_WORKSPACE, "/a")
+        assertEquals(15L, index.size(a))
+        assertEquals(15L, index.cached(a))
+        // 新增文件后失效，重算得到新值；未失效前仍命中缓存。
+        java.io.File(root, "a/new.txt").writeText("123")
+        assertEquals(15L, index.cached(a))
+        index.invalidate(a)
+        assertEquals(null, index.cached(a))
+        assertEquals(18L, index.size(a))
+        // 重新打开索引文件可从磁盘恢复缓存（落盘在后台线程，等待写入完成）。
+        val deadline = System.currentTimeMillis() + 3_000
+        while (System.currentTimeMillis() < deadline &&
+            !(store.isFile && store.readText().contains("18"))) Thread.sleep(20)
+        val reloaded = FolderSizeIndex(store, resolve = { ref: FileRef -> java.io.File(root, ref.path.trimStart('/')) })
+        assertEquals(18L, reloaded.cached(a))
+        // 损坏文件降级为空并按新数据重建。
+        store.writeText("{broken")
+        val rebuilt = FolderSizeIndex(store, resolve = { ref: FileRef -> java.io.File(root, ref.path.trimStart('/')) })
+        assertEquals(null, rebuilt.cached(a))
+        assertEquals(18L, rebuilt.size(a))
+    }
+
     @Test fun folderDiffAndDirectionalSync() {
         val left = tmp.newFolder("left")
         val right = tmp.newFolder("right")

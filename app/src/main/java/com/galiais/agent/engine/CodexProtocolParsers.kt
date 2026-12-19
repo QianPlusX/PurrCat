@@ -292,6 +292,14 @@ internal fun parseCodexGoalText(obj: JSONObject?): String? {
     return (obj.str("objective") ?: obj.str("goal"))?.takeIf { it.isNotBlank() }
 }
 
+/** 线程标识来自链接/引用时可能夹带反引号、urn 前缀或正文；只保留合法字符并去掉 urn:uuid: 前缀。 */
+internal fun normalizeCodexThreadId(raw: String?): String? {
+    val cleaned = raw?.trim().orEmpty()
+        .takeWhile { it.code < 128 && (it.isLetterOrDigit() || it == '-' || it == '_' || it == '.' || it == ':') }
+        .removePrefix("urn:uuid:")
+    return cleaned.takeIf { it.isNotEmpty() && it.length <= 128 && !it.contains("..") }
+}
+
 /** goal 对象的状态字段（active/paused/completed/usageLimited），缺失按 null 处理。 */
 internal fun parseCodexGoalStatus(obj: JSONObject?): String? {
     val goalObj = obj?.obj("goal") ?: return obj?.str("status")?.takeIf { it.isNotBlank() }

@@ -771,6 +771,7 @@ internal fun FileListRow(
     selectionMode: Boolean,
     selected: Boolean,
     highlighted: Boolean = false,
+    folderSize: Long? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onOpenActions: () -> Unit,
@@ -845,6 +846,7 @@ internal fun FileListRow(
                         append("→ ").append(node.symlinkTarget)
                     } else {
                         if (!node.isDirectory) append(formatFileSize(node.size)).append(" · ")
+                        else if (folderSize != null) append(formatFileSize(folderSize)).append(" · ")
                         if (node.lastModifiedMs > 0L) append(ROW_TIME_FMT.get()?.format(Date(node.lastModifiedMs)) ?: "")
                         if (node.permissions.isNotBlank()) {
                             if (isNotEmpty()) append(" · ")

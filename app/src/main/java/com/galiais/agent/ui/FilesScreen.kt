@@ -1188,12 +1188,18 @@ fun FilesScreen(
                                     compact = viewMode == ViewMode.COMPACT,
                                 ) {
                                     val sel = node.path in selectedPaths
+                                    // 目录大小走增量索引：命中即秒显，未命中后台统计后刷新本行。
+                                    var dirSize by remember(node.path) { mutableStateOf(app.fileManager.folderSize(node.ref)) }
+                                    LaunchedEffect(node.path) {
+                                        if (dirSize == null) dirSize = app.fileManager.refreshFolderSize(node.ref)
+                                    }
                                     FileListRow(
                                         node = node,
                                         viewMode = viewMode,
                                         selectionMode = selectionMode,
                                         selected = sel,
                                         highlighted = revealedFile?.ref == node.ref,
+                                        folderSize = dirSize,
                                         onClick = { openNodeSmart(node) },
                                         onLongClick = { selectedPaths = if (sel) selectedPaths - node.path else selectedPaths + node.path },
                                         onOpenActions = { actionSheetNode = node },

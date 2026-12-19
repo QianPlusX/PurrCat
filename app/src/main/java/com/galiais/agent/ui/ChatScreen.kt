@@ -2377,7 +2377,14 @@ fun ChatScreen(
             }
             val latestOpenConversation by rememberUpdatedState(onOpenConversation)
             val stableOpenConversation: (ConversationKey) -> Unit = remember(app) {
-                { target -> latestOpenConversation(app.conversations.resolveSessionLinkTarget(target)) }
+                { target ->
+                    val resolved = app.conversations.resolveSessionLinkTarget(target)
+                    // 链接可能带残缺 id：确认会话存在再跳转，避免推进一个注定失败的空页（返回也会丢原会话）。
+                    val known = app.conversations.state(resolved) != null ||
+                        app.conversations.summaries.value.any { it.key == resolved }
+                    if (known) latestOpenConversation(resolved)
+                    else app.conversations.notify("未找到该会话，可能已被删除或尚未加载")
+                }
             }
             val sessionTitleResolver: (ConversationKey) -> String? = remember(app) {
                 { target -> app.conversations.findSessionTitleForLink(target) }

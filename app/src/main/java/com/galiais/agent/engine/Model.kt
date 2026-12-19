@@ -81,7 +81,11 @@ data class ConversationKey(val engine: EngineKind, val id: String) {
             if (cleaned.isEmpty()) return null
             val match = SESSION_LINK_RE.matchEntire(cleaned) ?: return null
             val engineId = normalizeEngineId(match.groupValues[1])
-            val decodedId = decodeRouteId(match.groupValues[2]).trim()
+            // 链接后常紧跟中文或反引号（“sb://s/cx/01a2…会话里有”）：只取安全标识字符，避免把正文吞进 id。
+            // 先按编码形态截断（%XX 已转义、无空格中文），再解码，避免误伤合法的空格/中文 id。
+            val rawId = decodeRouteId(match.groupValues[2].trim()
+                .takeWhile { it.code < 128 && (it.isLetterOrDigit() || it in "._:%-+") })
+            val decodedId = rawId.removePrefix("urn:uuid:")
             if (decodedId.isEmpty() || decodedId.length > 256 ||
                 decodedId.contains("..") || decodedId.contains('/') ||
                 decodedId.contains('\\') || decodedId.contains('\u0000')

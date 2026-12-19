@@ -246,6 +246,7 @@ suspend fun UnifiedFileRepository.importExternalUris(
                         report(name, idx, bytesDone)
                     }
                     totalFiles += count
+                    folderSizes.invalidate(FileRef(targetScope, targetDir))
                 } finally {
                     extractDir.deleteRecursively()
                 }
@@ -274,6 +275,7 @@ suspend fun UnifiedFileRepository.importExternalUris(
                     } ?: error("无法读取外部文件：$rawName")
                     bytesDone += tmp.length()
                     writeLocalFileTo(dstRef, tmp)
+                    folderSizes.invalidateParentOf(dstRef)
                     totalFiles++
                 } finally {
                     tmp.delete()

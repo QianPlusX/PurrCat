@@ -22,6 +22,14 @@
 - JVM `NetworkResilienceTest.htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures` `NetworkResilienceTest.deterministicFailuresSkipFailureRetries` `AgentProtocolAdaptationTest.claudeAuthRetryStopsBlindAuthLoops` `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows` `AgentProtocolAdaptationTest.claudeHookOutcomeNoticesExplainBlockedPrompts` `AgentProtocolAdaptationTest.claudeAbortedTerminalReasonsAreUserStopsNotFailures` `AgentProtocolAdaptationTest.compactionBoundaryReadsLiveAndSavedShapes` `AgentProtocolAdaptationTest.claudeModelFallbackBlockIsVisible` `AgentProtocolAdaptationTest.uncheckedClaudeActionsAreWarningsNotFailures` `AgentProtocolAdaptationTest.taskNotificationFramesAreNotUserMessagesAndCanStartTurns` `AgentProtocolAdaptationTest.localCommandOutputAndCommandMessagesBecomeReadableRows` `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState` `AgentProtocolAdaptationTest.claudeSessionListMergesCrossWorkspaceRecords` `AgentProtocolAdaptationTest.codexRenameRetriesOnEmptyRollout` `AgentProtocolAdaptationTest.codexAuthFailureDetectedOnlyForUnauthorizedOr401` `AgentProtocolAdaptationTest.stopHookFeedbackBecomesStatusRow` `AgentProtocolAdaptationTest.claudeExternalAuthDetectedFromApiKeySource`
 - Node `tools/self-test.mjs`
 
+## 会话链接 id 污染与目录大小索引
+
+2026-12-19 复查。消息里的会话链接后紧跟中文正文时，解析把正文吞进会话 id，打开报 `invalid thread id`；失败页入栈后返回也回不到原会话。Codex 线程 id 夹带反引号或 `urn:uuid:` 前缀时整次 RPC 被拒。文件列表不显示目录大小，只能进入后用 du 类工具，proot 内全盘扫描 79 万文件需 278 秒。
+
+链接解析先在编码形态按 ASCII 安全字符截断再解码，并剥离 `urn:uuid:`；Codex 发送前规整线程 id；链接目标不存在时只提示不跳转，避免坏页入栈。目录大小走增量索引：首次按需统计子树并缓存（O(1) 命中），删除/重命名/上传后失效父目录重算，结果原子落盘、损坏降级为空。
+
+- JVM `ChatFileLinksTest.sessionLinkStopsAtTrailingProseAndUrnPrefix` `ChatFileLinksTest.codexThreadIdsAreSanitizedBeforeRpc` `FsProCapabilitiesTest.folderSizeIndexCachesInvalidatesAndPersists`
+
 ## 会话历史快照全局单槽且写消息不失效
 
 2026-12-20 对照 orca at-rest 历史缓存复查。`claude-host` 的 `historySnapshot` 是全局单槽：两个会话交替翻页时后者覆盖前者；写新消息（turn/start、turn/steer）后不失效，上拉历史命中旧缓存看不到本轮新消息；删除会话与 fork 分支也共用同一槽。

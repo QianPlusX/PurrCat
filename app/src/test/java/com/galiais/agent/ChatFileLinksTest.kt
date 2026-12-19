@@ -60,6 +60,25 @@ class ChatFileLinksTest {
     }
 
     @Test
+    fun sessionLinkStopsAtTrailingProseAndUrnPrefix() {
+        // 链接后紧跟中文正文时不得把正文吞进 id（曾导致打开会话报 invalid thread id）。
+        val key = ConversationKey.parseSessionLink("sb://s/cx/01a28be4会话里有调研记录")
+        assertEquals(ConversationKey(EngineKind.CODEX, "01a28be4"), key)
+        assertEquals(ConversationKey(EngineKind.CODEX, "01a28be4-1cac-7930-8318-4f868b3dfe84"),
+            ConversationKey.parseSessionLink("sb://s/cx/urn:uuid:01a28be4-1cac-7930-8318-4f868b3dfe84"))
+    }
+
+    @Test
+    fun codexThreadIdsAreSanitizedBeforeRpc() {
+        assertEquals("01a28be4-1cac-7930-8318-4f868b3dfe84",
+            com.galiais.agent.engine.normalizeCodexThreadId("urn:uuid:01a28be4-1cac-7930-8318-4f868b3dfe84"))
+        assertEquals("01a28be4", com.galiais.agent.engine.normalizeCodexThreadId("01a28be4会话"))
+        assertNull(com.galiais.agent.engine.normalizeCodexThreadId("`01a28be4`"))
+        assertNull(com.galiais.agent.engine.normalizeCodexThreadId("会话"))
+        assertNull(com.galiais.agent.engine.normalizeCodexThreadId(null))
+    }
+
+    @Test
     fun conversationRouteRoundTripsAndRejectsEscapes() {
         val key = ConversationKey(EngineKind.CODEX, "sess:with space")
         assertEquals(key, ConversationKey.parseRoute(key.route))
