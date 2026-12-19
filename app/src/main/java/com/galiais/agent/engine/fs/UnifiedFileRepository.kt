@@ -15,6 +15,7 @@ import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.RUNTIME_MODE_ROOT
 import com.galiais.agent.engine.RuntimeClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,6 +79,20 @@ class UnifiedFileRepository(
     }
     fun folderSize(ref: FileRef): Long? = folderSizes.cached(ref)
     suspend fun refreshFolderSize(ref: FileRef): Long? = folderSizes.size(ref)
+
+    private val folderIndexStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 运行环境就绪后启动一次全盘索引：先秒显磁盘快照，再后台全量重建并挂监听；失败静默降级为按需统计。 */
+    fun startFolderIndex() {
+        if (!folderIndexStarted.compareAndSet(false, true)) return
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+            for (scope in listOf(FileScope.LINUX_WORKSPACE, FileScope.ANDROID_STORAGE)) {
+                runCatching { folderSizes.rebuild(FileRef(scope, scope.defaultRoot)) }
+            }
+        }
+    }
+
+    fun stopFolderIndex() = folderSizes.stopWatching()
     private val prefs = app.getSharedPreferences("solbraid-files-v2", Context.MODE_PRIVATE)
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
 

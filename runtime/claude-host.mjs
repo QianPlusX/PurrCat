@@ -924,9 +924,13 @@ async function openSession(params) {
     finally { opening.delete(id); }
   }
   const cwd = await directory(params.cwd);
-  await grantClaudeFolderTrust(cwd);
-  const userEnv = await loadEffectiveUserEnv(cwd, process.env.PATH || "").catch(() => ({}));
-  const netCfg = await readDownloadNetwork(process.env.HOME || "/home/agent").catch(() => null);
+  // 信任检查、用户环境、下载网络配置与 MCP 清单互不依赖：并行预检，避免每次打开/恢复会话串行等待。
+  const mcpsPromise = loadMcpServersForClaude(cwd);
+  const [, userEnv, netCfg] = await Promise.all([
+    grantClaudeFolderTrust(cwd),
+    loadEffectiveUserEnv(cwd, process.env.PATH || "").catch(() => ({})),
+    readDownloadNetwork(process.env.HOME || "/home/agent").catch(() => null),
+  ]);
   const baseEnv = claudeBaseEnv();
   const netEnv = netCfg ? downloadEnvironment(netCfg, {...baseEnv, ...userEnv}) : {};
   const env = {...baseEnv, ...userEnv, ...netEnv, DISABLE_AUTOUPDATER: "1"};
@@ -1067,7 +1071,7 @@ async function openSession(params) {
     // 统一放宽 MCP 工具超时，避免用户配置的长耗时外部 MCP 在默认短超时下中断
     if (!env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = String(2 * 60 * 60 * 1000);
     try {
-      const loadedMcps = await loadMcpServersForClaude(cwd);
+      const loadedMcps = await mcpsPromise;
       // 按名称字典序注入 MCP，避免不同启动次序造成 Claude toolSchemas 哈希漂移触发 tools_changed 缓存失效；
       // 若兼容模式下包含内置 solbraid_plugin_ctl，则自动升级为进程内 SDK 服务器（零额外 Node 子进程）
       for (const name of Object.keys(loadedMcps || {}).sort()) {

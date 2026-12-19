@@ -576,6 +576,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                             // 优先拉取会话列表并释放首屏加载态，避免冷启动时等待 SSH/扩展/工单串行完成才展示会话列表与预热快照。
                             refresh().join()
                             initialSyncDoneFlow.value = true
+                            // 文件页首次进入前先启动全盘目录大小索引（后台、可失败降级）。
+                            runCatching { (runtime.app as? com.galiais.agent.GaliaisApplication)?.fileManager?.startFolderIndex() }
                             loadingFlow.value = false
                             if (!runtime.isServiceReady) return@launch
                             try { envSsh.syncAllOnReady() }
