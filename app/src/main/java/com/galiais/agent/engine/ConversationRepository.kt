@@ -574,7 +574,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                                 if (runtime.isServiceReady) notify("外部 Agent 配置失败：${error.message}")
                             }
                             // 优先拉取会话列表并释放首屏加载态，避免冷启动时等待 SSH/扩展/工单串行完成才展示会话列表与预热快照。
-                            if (runtime.isServiceReady) refresh().join()
+                            refresh().join()
                             initialSyncDoneFlow.value = true
                             loadingFlow.value = false
                             if (!runtime.isServiceReady) return@launch
@@ -762,7 +762,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     fun refresh(): Job {
         refreshJob?.cancel()
         val job = scope.launch {
-            if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
+            if (!runtime.snapshot.value.ready) return@launch
+            // 服务连接完成与就绪快照可能有数帧错位；首次拉取必须真正执行，否则冷启动列表残缺且不会自愈。
+            var waited = 0L
+            while (!runtime.isServiceReady && waited < 3_000L) { delay(50L); waited += 50L }
+            if (!runtime.isServiceReady) return@launch
             loadingFlow.value = true
             try {
                 val cloneEngines = settings.state.value.agentProfiles

@@ -3628,10 +3628,11 @@ async function testPerfectReadEditCreateRuntime() {
     fs.mkdirSync(path.join(mcpHome, "workspace"), {recursive: true});
     const testKernel = new PluginKernel({home: mcpHome});
     await testKernel.boot();
+    // PRoot 会把 socket 路径加上 rootfs 前缀；过长的 AF_UNIX 路径会 EACCES，测试用短路径。
     const ctlSock = process.platform === "win32"
       ? `\\\\.\\pipe\\solbraid-fs-test-${process.pid}-${Date.now()}`
-      : path.join(mcpHome, ".galiais", "run", "plugin-ctl.sock");
-    const ctlTok = path.join(mcpHome, ".galiais", "run", "plugin-ctl.token");
+      : path.join(tmp, "c.sock");
+    const ctlTok = path.join(tmp, "c.token");
     const ctlSrv = await startPluginControlServer(testKernel, {socketPath: ctlSock, tokenFile: ctlTok});
     try {
       const mcpChild = spawn(process.execPath, [path.join(rootDir, "runtime", "plugin-mcp.mjs")], {
@@ -3706,8 +3707,8 @@ async function testMobileUseAndDualModeParity() {
   await kernel.boot();
   const sock = process.platform === "win32"
     ? `\\\\.\\pipe\\solbraid-mobile-test-${process.pid}-${Date.now()}`
-    : path.join(tmp, ".galiais", "run", "plugin-ctl.sock");
-  const tokFile = path.join(tmp, ".galiais", "run", "plugin-ctl.token");
+    : path.join(tmp, "c.sock");
+  const tokFile = path.join(tmp, "c.token");
   const srv = await startPluginControlServer(kernel, {
     socketPath: sock,
     tokenFile: tokFile,
