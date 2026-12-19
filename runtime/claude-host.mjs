@@ -1394,10 +1394,8 @@ function isRealUserPrompt(m) {
 
 function scheduleAsyncDeleteSession(id, opts) {
   pendingDeleteIds.add(id);
-  if (historySnapshot?.id === id) {
-    clearTimeout(historyExpiry);
-    historySnapshot = null;
-  }
+  historySnapshotDrop(id);
+
   void sdk.deleteSession(id, opts).catch(() => {}).finally(() => {
     pendingDeleteIds.delete(id);
   });
@@ -1522,12 +1520,32 @@ async function resolveClaudeDirOpts(cwdValue, sessionId) {
   const dir = await resolveClaudeSessionDir(cwdValue, sessionId);
   return dir ? {dir} : {};
 }
-let historySnapshot, historyExpiry;
+// 历史分页快照按会话缓存：多会话交替翻页不必反复全量读盘；写入新消息或删除会话时立即失效。
+const historySnapshots = new Map();
+const HISTORY_SNAPSHOT_TTL_MS = 60_000;
+const HISTORY_SNAPSHOT_MAX = 8;
+function historySnapshotGet(id, dir) {
+  const entry = historySnapshots.get(id);
+  if (!entry) return null;
+  if (entry.dir !== dir) { historySnapshots.delete(id); return null; }
+  if (Date.now() > entry.expiresAt) { historySnapshots.delete(id); return null; }
+  entry.expiresAt = Date.now() + HISTORY_SNAPSHOT_TTL_MS;
+  return entry.messages;
+}
+function historySnapshotSet(id, dir, messages) {
+  historySnapshots.delete(id);
+  historySnapshots.set(id, {dir, messages, expiresAt: Date.now() + HISTORY_SNAPSHOT_TTL_MS});
+  while (historySnapshots.size > HISTORY_SNAPSHOT_MAX) {
+    const oldest = historySnapshots.keys().next().value;
+    historySnapshots.delete(oldest);
+  }
+}
+function historySnapshotDrop(id) { historySnapshots.delete(id); }
 async function readHistory(params) {
   const id = uuid(params.sessionId);
   if (params.transfer) return readHistoryChunk(id, params.transfer, params.offset);
   const opts = await resolveClaudeDirOpts(params.cwd, id);
-  let messages = historySnapshot?.id === id && historySnapshot.dir === opts.dir && params.cursor ? historySnapshot.messages : null;
+  let messages = params.cursor ? historySnapshotGet(id, opts.dir) : null;
   if (!messages) {
     messages = filterRetractedClaudeMessages(await sdk.getSessionMessages(id, {...opts, includeSystemMessages: true}));
     for (const m of messages) {
@@ -1535,12 +1553,8 @@ async function readHistory(params) {
     }
   }
   const page = historyWindow(messages, params.cursor, params.turnLimit, isRealUserPrompt, m => m.uuid);
-  clearTimeout(historyExpiry);
-  historySnapshot = page.start > 0 ? {id, dir: opts.dir, messages} : null;
-  if (historySnapshot) {
-    historyExpiry = setTimeout(() => { historySnapshot = null; }, 60_000);
-    historyExpiry.unref();
-  }
+  if (page.start > 0) historySnapshotSet(id, opts.dir, messages);
+  else historySnapshotDrop(id);
   return historyResponse(id, {messages: messages.slice(page.start, page.end), nextCursor: page.nextCursor,
     priorState: params.cursor == null && page.start ? priorHistoryState(messages, page.start) : []});
 }
@@ -1791,10 +1805,7 @@ async function dispatch(method, params) {
         const cachedMsgs = remappedMsgs.map(m => (Array.isArray(m?.message?.content)
           ? {...m, message: {...m.message, content: m.message.content.map(historyBlock)}}
           : m));
-        clearTimeout(historyExpiry);
-        historySnapshot = {id: forked.sessionId, dir: opts.dir, messages: cachedMsgs};
-        historyExpiry = setTimeout(() => { historySnapshot = null; }, 60_000);
-        historyExpiry.unref();
+        historySnapshotSet(forked.sessionId, opts.dir, cachedMsgs);
       }
       scheduleAsyncDeleteSession(id, opts);
       return {
@@ -2047,6 +2058,8 @@ async function dispatch(method, params) {
         throw error;
       }
       session.lastActivity=Date.now();
+      // 写入新消息后该会话的历史快照已过期：否则上拉历史会命中旧缓存，看不到本轮新消息。
+      historySnapshotDrop(session.id);
       return {messageId};
     }
     case "turn/steer": {
@@ -2077,6 +2090,7 @@ async function dispatch(method, params) {
         throw error;
       }
       session.lastActivity = Date.now();
+      historySnapshotDrop(session.id);
       if (!wasBusy) {
         // steer 回退为新回合时向客户端补发 turn-started，避免 App 端 running 状态机失步。
         event("claude/turnStarted", {sessionId: session.id, messageId, clientMessageId: messageId});

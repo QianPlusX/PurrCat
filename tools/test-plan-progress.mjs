@@ -71,7 +71,7 @@ export async function testPlanProgress() {
 
   const claudeSource = await fs.readFile(new URL("../runtime/claude-host.mjs", import.meta.url), "utf8");
   const historyStart = claudeSource.indexOf("function priorHistoryState(");
-  const historyEnd = claudeSource.indexOf("\nlet historySnapshot", historyStart);
+  const historyEnd = claudeSource.indexOf("\n// 历史分页快照按会话缓存", historyStart);
   assert.ok(historyStart >= 0 && historyEnd > historyStart);
   const priorHistoryState = vm.runInNewContext(claudeSource.slice(historyStart, historyEnd) + "\npriorHistoryState");
   const messages = [];

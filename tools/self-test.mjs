@@ -2793,6 +2793,8 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   assert.ok(claudeHostSrc.includes("reattached: true"), "claude-host must support idempotent session reattach");
   assert.ok(claudeHostSrc.includes("activeSessions: listActiveSessionsSnapshot()"), "claude-host must include activeSessions in session/list");
   assert.ok(claudeHostSrc.includes("alreadyGone: true"), "claude-host must tolerate deleting unmaterialized empty sessions");
+  assert.ok(claudeHostSrc.includes("const historySnapshots = new Map()"), "claude-host must cache history per session, not in a single global slot");
+  assert.ok(claudeHostSrc.includes("historySnapshotDrop(session.id)"), "claude-host must drop the history snapshot after a new prompt is written");
 
   const guestMuxSrc = fs.readFileSync(path.join(rootDir, "runtime", "guest-mux.mjs"), "utf8");
   assert.ok(guestMuxSrc.includes("resolveCodexBinaryWithFallback"), "guest-mux must fallback to bundled codex if updated binary is unusable");

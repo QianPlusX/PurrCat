@@ -22,6 +22,14 @@
 - JVM `NetworkResilienceTest.htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures` `NetworkResilienceTest.deterministicFailuresSkipFailureRetries` `AgentProtocolAdaptationTest.claudeAuthRetryStopsBlindAuthLoops` `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows` `AgentProtocolAdaptationTest.claudeHookOutcomeNoticesExplainBlockedPrompts` `AgentProtocolAdaptationTest.claudeAbortedTerminalReasonsAreUserStopsNotFailures` `AgentProtocolAdaptationTest.compactionBoundaryReadsLiveAndSavedShapes` `AgentProtocolAdaptationTest.claudeModelFallbackBlockIsVisible` `AgentProtocolAdaptationTest.uncheckedClaudeActionsAreWarningsNotFailures` `AgentProtocolAdaptationTest.taskNotificationFramesAreNotUserMessagesAndCanStartTurns` `AgentProtocolAdaptationTest.localCommandOutputAndCommandMessagesBecomeReadableRows` `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState` `AgentProtocolAdaptationTest.claudeSessionListMergesCrossWorkspaceRecords` `AgentProtocolAdaptationTest.codexRenameRetriesOnEmptyRollout` `AgentProtocolAdaptationTest.codexAuthFailureDetectedOnlyForUnauthorizedOr401` `AgentProtocolAdaptationTest.stopHookFeedbackBecomesStatusRow` `AgentProtocolAdaptationTest.claudeExternalAuthDetectedFromApiKeySource`
 - Node `tools/self-test.mjs`
 
+## 会话历史快照全局单槽且写消息不失效
+
+2026-12-20 对照 orca at-rest 历史缓存复查。`claude-host` 的 `historySnapshot` 是全局单槽：两个会话交替翻页时后者覆盖前者；写新消息（turn/start、turn/steer）后不失效，上拉历史命中旧缓存看不到本轮新消息；删除会话与 fork 分支也共用同一槽。
+
+改为按会话 id 缓存（Map，TTL 60 秒、上限 8 个会话），读取时按 id+dir 命中并顺延 TTL；写新消息、删除会话时立即丢弃对应会话快照，fork 分支写入自己的条目。
+
+- Node `tools/self-test.mjs`
+
 ## 熄屏恢复后 ACP 轮次被误判 stall
 
 2026-12-20 对照 orca「system suspend sticky、resume 给每个 stream 一次新的 inactivity 窗口」复查。设备 Doze/熄屏期间 ACP 没有帧到达，`promptWatchers.lastProgressAt` 不更新；亮屏后 stall tick 用旧时间戳判定超时，正在执行的轮次被误判「响应长时间无输出」并中断。
