@@ -1528,17 +1528,26 @@ async function resolveClaudeDirOpts(cwdValue, sessionId) {
 const historySnapshots = new Map();
 const HISTORY_SNAPSHOT_TTL_MS = 60_000;
 const HISTORY_SNAPSHOT_MAX = 8;
+// transcript 指纹：文件大小与 mtime。写入消息后指纹必变，快照随之作废。
+function historyTranscriptSignature(id, dir) {
+  if (!dir) return "";
+  try {
+    const st = fsSync.statSync(path.join(dir, `${id}.jsonl`));
+    return `${st.size}:${st.mtimeMs}`;
+  } catch { return ""; }
+}
 function historySnapshotGet(id, dir) {
   const entry = historySnapshots.get(id);
   if (!entry) return null;
   if (entry.dir !== dir) { historySnapshots.delete(id); return null; }
   if (Date.now() > entry.expiresAt) { historySnapshots.delete(id); return null; }
+  if (entry.signature && entry.signature !== historyTranscriptSignature(id, dir)) { historySnapshots.delete(id); return null; }
   entry.expiresAt = Date.now() + HISTORY_SNAPSHOT_TTL_MS;
   return entry.messages;
 }
 function historySnapshotSet(id, dir, messages) {
   historySnapshots.delete(id);
-  historySnapshots.set(id, {dir, messages, expiresAt: Date.now() + HISTORY_SNAPSHOT_TTL_MS});
+  historySnapshots.set(id, {dir, messages, signature: historyTranscriptSignature(id, dir), expiresAt: Date.now() + HISTORY_SNAPSHOT_TTL_MS});
   while (historySnapshots.size > HISTORY_SNAPSHOT_MAX) {
     const oldest = historySnapshots.keys().next().value;
     historySnapshots.delete(oldest);
@@ -2062,8 +2071,7 @@ async function dispatch(method, params) {
         throw error;
       }
       session.lastActivity=Date.now();
-      // 写入新消息后该会话的历史快照已过期：否则上拉历史会命中旧缓存，看不到本轮新消息。
-      historySnapshotDrop(session.id);
+      // 写入新消息后 transcript 指纹变化，历史快照按指纹自动作废。
       return {messageId};
     }
     case "turn/steer": {
@@ -2094,7 +2102,6 @@ async function dispatch(method, params) {
         throw error;
       }
       session.lastActivity = Date.now();
-      historySnapshotDrop(session.id);
       if (!wasBusy) {
         // steer 回退为新回合时向客户端补发 turn-started，避免 App 端 running 状态机失步。
         event("claude/turnStarted", {sessionId: session.id, messageId, clientMessageId: messageId});

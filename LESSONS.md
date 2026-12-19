@@ -26,7 +26,7 @@
 
 2026-12-19 复查。消息里的会话链接后紧跟中文正文时，解析把正文吞进会话 id，打开报 `invalid thread id`；失败页入栈后返回也回不到原会话。Codex 线程 id 夹带反引号或 `urn:uuid:` 前缀时整次 RPC 被拒。文件列表不显示目录大小，只能进入后用 du 类工具，proot 内全盘扫描 79 万文件需 278 秒。
 
-链接解析先在编码形态按 ASCII 安全字符截断再解码，并剥离 `urn:uuid:`；Codex 发送前规整线程 id；链接目标不存在时只提示不跳转，避免坏页入栈。目录大小走增量索引：首次按需统计子树并缓存（O(1) 命中），删除/重命名/上传后失效父目录重算，结果原子落盘、损坏降级为空。需要全盘实时聚合时另外做一次全量聚合扫描（只走宿主，不进 proot），随后用文件系统监听事件增量更新并沿父链传播；监听溢出或重建后重新扫描，重启先用磁盘快照秒出旧值。Claude 会话打开的信任检查、用户环境、下载网络与 MCP 清单互不依赖，必须并行预检，否则每次都串行等待。
+链接解析先在编码形态按 ASCII 安全字符截断再解码，并剥离 `urn:uuid:`；Codex 发送前规整线程 id；链接目标不存在时只提示不跳转，避免坏页入栈。目录大小走增量索引：首次按需统计子树并缓存（O(1) 命中），删除/重命名/上传后失效父目录重算，结果原子落盘、损坏降级为空。需要全盘实时聚合时另外做一次全量聚合扫描（只走宿主，不进 proot），随后用文件系统监听事件增量更新并沿父链传播；监听溢出或重建后重新扫描，重启先用磁盘快照秒出旧值。Claude 会话打开的信任检查、用户环境、下载网络与 MCP 清单互不依赖，必须并行预检，否则每次都串行等待。历史快照按 transcript 文件指纹（大小+mtime）判定新鲜度：写入消息后指纹变化自动作废，不变则复用，避免反复全量重读几十 MB 的 transcript。
 
 - JVM `ChatFileLinksTest.sessionLinkStopsAtTrailingProseAndUrnPrefix` `ChatFileLinksTest.codexThreadIdsAreSanitizedBeforeRpc` `FsProCapabilitiesTest.folderSizeIndexCachesInvalidatesAndPersists`
 
