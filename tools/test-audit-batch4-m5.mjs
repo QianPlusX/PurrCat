@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
+import fs from "node:fs";
 import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
 import net from "node:net";
 import {tmpdir} from "node:os";
@@ -79,6 +80,20 @@ test("hub resize reaches the target foreground process group and changes stty si
     socket?.destroy();
     await hub.closeAll();
     bridge.kill();
+  }
+});
+
+test("terminal falls back to the default workspace when the requested cwd is gone", async () => {
+  const home = tmpdir();
+  fs.mkdirSync(path.join(home, "workspace"), {recursive: true});
+  const hub = createTerminalHub({home, baseEnv: () => process.env, notify() {}});
+  try {
+    const missing = path.join(home, "does-not-exist-" + Date.now());
+    const res = await hub.openPty({cwd: missing, streamOnly: true});
+    assert.equal(res.cwdRecovered, true, "missing cwd must fall back instead of refusing to start");
+    assert.equal(res.cwd, path.join(home, "workspace"));
+  } finally {
+    await hub.closeAll();
   }
 });
 

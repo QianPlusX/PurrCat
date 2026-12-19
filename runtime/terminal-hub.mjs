@@ -435,8 +435,20 @@ export function createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, p
     let entry, tempDir, cleanup = () => {};
     try {
       await ensureStreamServer();
-      const target = await fs.realpath(cwd || path.join(home, "workspace"));
-      if (!(await fs.stat(target)).isDirectory()) throw new Error("终端工作目录不存在");
+      const fallback = path.join(home, "workspace");
+      let target;
+      try {
+        target = await fs.realpath(cwd || fallback);
+        if (!(await fs.stat(target)).isDirectory()) target = null;
+      } catch { target = null; }
+      // 对齐 orca startup-cwd-missing-dir-recovery：目录被删除/改名时回退到默认工作区，
+      // 让终端照常打开并显示一次警告，而不是直接拒绝启动。
+      let cwdRecovered = false;
+      if (!target) {
+        target = await fs.realpath(fallback);
+        cwdRecovered = true;
+        if (!(await fs.stat(target)).isDirectory()) throw new Error("终端工作目录不存在");
+      }
       let terminal = null, serializer = null;
       if (!streamOnly) {
         const {Terminal} = require("./terminal-headless.cjs");
@@ -659,7 +671,7 @@ s.on("error", e => { process.stderr.write(e.message + "\\n"); process.exit(1); }
         child.once("error", reject);
       });
       changed();
-      return {ptyId: entry.id, cwd: target, streamPort, streamToken, session: describe(entry)};
+      return {ptyId: entry.id, cwd: target, cwdRecovered, streamPort, streamToken, session: describe(entry)};
     } catch (error) {
       if (entry) await closePty({ptyId: entry.id});
       else { await cleanup(); if (tempDir) await fs.rm(tempDir, {recursive: true, force: true}); }

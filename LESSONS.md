@@ -71,6 +71,14 @@
 - JVM `PerfAndFlickerTest.mergeHistoryItemsKeepsEarlierLocalPagesWhenAuthoritativePageIsTailWindow` `PerfAndFlickerTest.listedTitleNeverReplacesLocalPreviewOrRename` `PerfAndFlickerTest.historyCursorIsNotRestoredWhenLocalHistoryIsComplete` `PerfAndFlickerTest.snapshotSliceTrimsToByteBudgetWithoutBreakingTurns`
 - Node `tools/self-test.mjs`
 
+## 终端工作目录消失就打不开
+
+2026-12-19 对照 orca terminal-session.startup-cwd-missing-dir-recovery 复查。工作目录被删除或改名后，终端直接抛「终端工作目录不存在」，用户无法开终端。
+
+改为回退到默认工作区（`<home>/workspace`）照常启动，并在返回里带 `cwdRecovered`，调用方可提示目录已失效。
+
+- Node `tools/test-audit-batch4-m5.mjs`
+
 ## 持久化索引损坏拖垮会话与文件入口
 
 2026-12-16 复查。`remote-mounts.json`、`archive-passwords.json` 截断后构造直接抛 JSON 异常，两处都是应用单例，首个访问者（文件页、归档解压）闪退。同一模式还出现在消息文档 `index.json` 和附件草稿 inflight `manifest.json`，分别中断会话加载、发送确认与引擎清理。此前只验证了正常写入与读回，没有坏数据用例。
