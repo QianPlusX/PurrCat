@@ -111,11 +111,11 @@
     "sha256": "00db35367a7c07c371cf222fa7c7f2a8ccf14e54f9dd262ba3d4cc705380c5bf"
   },
   "magpie": {
-    "version": "0.1.6435",
+    "version": "0.1.6435-50-gf04a3a2905",
     "binary": "magpie/magpie-linux-arm64",
     "abi": "arm64-v8a",
-    "size": 112525472,
-    "sha256": "925553f7c210d59130bbffa8f05e21f6625898452f7d958f093757d007859d55"
+    "size": 94961824,
+    "sha256": "00646405fdb778752bab13a568f2ba48fe5287bd3dd77eea692b94b73cc079df"
   },
   "terminal": [
     {

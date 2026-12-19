@@ -1549,16 +1549,16 @@ async function readHistory(params) {
   const id = uuid(params.sessionId);
   if (params.transfer) return readHistoryChunk(id, params.transfer, params.offset);
   const opts = await resolveClaudeDirOpts(params.cwd, id);
-  let messages = params.cursor ? historySnapshotGet(id, opts.dir) : null;
+  // 打开会话不再全量重读 transcript：回合之间复用已解析快照，写入新消息时立即失效。
+  let messages = historySnapshotGet(id, opts.dir);
   if (!messages) {
     messages = filterRetractedClaudeMessages(await sdk.getSessionMessages(id, {...opts, includeSystemMessages: true}));
     for (const m of messages) {
       if (Array.isArray(m.message?.content)) m.message.content = m.message.content.map(historyBlock);
     }
+    historySnapshotSet(id, opts.dir, messages);
   }
   const page = historyWindow(messages, params.cursor, params.turnLimit, isRealUserPrompt, m => m.uuid);
-  if (page.start > 0) historySnapshotSet(id, opts.dir, messages);
-  else historySnapshotDrop(id);
   return historyResponse(id, {messages: messages.slice(page.start, page.end), nextCursor: page.nextCursor,
     priorState: params.cursor == null && page.start ? priorHistoryState(messages, page.start) : []});
 }

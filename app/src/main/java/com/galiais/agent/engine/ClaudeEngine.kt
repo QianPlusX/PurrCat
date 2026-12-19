@@ -30,6 +30,8 @@ class ClaudeEngine(
     private val streaming = mutableMapOf<String, String>()
     // commands_changed 推送的最新非内置斜杠命令缓存（按 sessionId）。
     private val sessionCommands = mutableMapOf<String, List<SlashCommand>>()
+    /** 命令目录缓存时间：未连接时按 TTL 复用，避免每次打开命令面板都发 command/list RPC。 */
+    private val sessionCommandsAt = mutableMapOf<String, Long>()
     private val pendingSubmits = mutableMapOf<ConversationKey, PendingSubmit>()
     private val turnWaiters = mutableMapOf<String, CompletableDeferred<String>>()
     private val dialogRequests = mutableSetOf<String>()
@@ -1189,6 +1191,7 @@ class ClaudeEngine(
         awaitingFirstResult -= key.id
         sessionCumulativeTokens.remove(key.id)
         sessionCommands.remove(key.id)
+        sessionCommandsAt.remove(key.id)
     }
 
     override suspend fun compact(key: ConversationKey) {
@@ -2037,7 +2040,11 @@ class ClaudeEngine(
 
     override suspend fun commands(key: ConversationKey): List<SlashCommand> {
         if (key.id !in connected) {
-            sessionCommands[key.id]?.takeIf { it.isNotEmpty() }?.let { return it }
+            val cachedAt = sessionCommandsAt[key.id] ?: 0L
+            val cacheTtl = if (sessionCommands[key.id].isNullOrEmpty()) COMMANDS_EMPTY_TTL_MS else COMMANDS_TTL_MS
+            if (sessionCommands.containsKey(key.id) && System.currentTimeMillis() - cachedAt < cacheTtl) {
+                return sessionCommands[key.id].orEmpty()
+            }
             val cwd = repo.state(key)?.summary?.cwd
             if (cwd.isNullOrBlank()) return emptyList()
             return try {
@@ -2051,7 +2058,8 @@ class ClaudeEngine(
                         builtin = cmd.optBoolean("builtin", false),
                     )
                 }
-                if (fetched.isNotEmpty()) sessionCommands[key.id] = fetched
+                sessionCommands[key.id] = fetched
+                sessionCommandsAt[key.id] = System.currentTimeMillis()
                 fetched
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -2071,6 +2079,7 @@ class ClaudeEngine(
                 )
             }
             sessionCommands[key.id] = fetched
+            sessionCommandsAt[key.id] = System.currentTimeMillis()
             fetched
         } catch (cancel: CancellationException) {
             throw cancel
@@ -2561,6 +2570,7 @@ class ClaudeEngine(
                 "commands_changed" -> if (live) {
                     // SDK 语义：用消息里的 commands[] 整表替换客户端缓存；只保留非内置（skill/MCP/插件）命令，
                     // 内置命令由 UI 的 builtInSlashCommands 表负责，避免重复。
+                    sessionCommandsAt[key.id] = System.currentTimeMillis()
                     sessionCommands[key.id] = message.arr("commands").objects().mapNotNull { cmd ->
                         val name = cmd.str("name")?.removePrefix("/")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                         SlashCommand(
@@ -4019,6 +4029,10 @@ class ClaudeEngine(
  * 因此默认 `"auto"` 主动请求 `"summarized"`，确保 Claude 与 Antigravity 一样默认展示思考过程，
  * 同时完整保留用户显式选择的 `"highlights"` 与 `"none"`（`"omitted"`）。
  */
+/** 未连接会话的命令目录缓存：有内容 60 秒、空结果 15 秒复用，避免每次打开命令面板都发 RPC。 */
+private const val COMMANDS_TTL_MS = 60_000L
+private const val COMMANDS_EMPTY_TTL_MS = 15_000L
+
 internal fun resolveClaudeThinkingDisplay(effectiveSummary: String?): String = when (effectiveSummary?.trim()?.lowercase()) {
     "none", "omitted" -> "omitted"
     "highlights" -> "highlights"
