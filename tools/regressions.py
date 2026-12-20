@@ -33,7 +33,14 @@ NODE = {
 }
 SELF_TESTS = {"tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs"}
-TAP = ["tools/test-catalog-frames.mjs", "tools/test-cli-watch.mjs", "tools/test-audit-batch4-m5.mjs"]
+TAP = [
+    "tools/test-catalog-frames.mjs", "tools/test-cli-watch.mjs",
+    "tools/test-audit-batch1-m3.mjs", "tools/test-audit-batch1-m6.mjs",
+    "tools/test-audit-batch2-m3-render.mjs", "tools/test-audit-batch2-m4.mjs",
+    "tools/test-audit-batch3-m5-fs.mjs", "tools/test-audit-batch3-m6-debug.mjs",
+    "tools/test-audit-batch3-m6-pc.mjs", "tools/test-audit-batch4-m4.mjs",
+    "tools/test-audit-batch4-m5.mjs", "tools/test-audit-batch4-m6.mjs",
+]
 
 
 def git(*args):
