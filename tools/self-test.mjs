@@ -2799,6 +2799,10 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   assert.ok(claudeHostSrc.includes("const historySnapshots = new Map()"), "claude-host must cache history per session, not in a single global slot");
   assert.ok(claudeHostSrc.includes("historyTranscriptSignature"), "claude-host must invalidate the history snapshot by transcript signature");
   assert.ok(claudeHostSrc.includes("entry.signature !== historyTranscriptSignature(id, dir)"), "claude-host must re-read history when the transcript changed");
+  // 权限模式被 Claude 拒绝时按阶梯降级（对齐 orca claude-permission-mode-ladder），不得整次失败。
+  assert.ok(claudeHostSrc.includes("function claudePermissionModeLadder(mode)"), "claude-host must fall back to an allowed permission mode");
+  assert.ok(claudeHostSrc.includes("function claudePermissionModeRefusal(error, step)"), "claude-host must classify a permission refusal");
+  assert.ok(claudeHostSrc.includes("refused: refused.mode, refusedReason: refused.reason"), "claude-host must report the refused permission mode");
 
   const guestMuxSrc = fs.readFileSync(path.join(rootDir, "runtime", "guest-mux.mjs"), "utf8");
   assert.ok(guestMuxSrc.includes("resolveCodexBinaryWithFallback"), "guest-mux must fallback to bundled codex if updated binary is unusable");

@@ -22,6 +22,14 @@
 - JVM `NetworkResilienceTest.htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures` `NetworkResilienceTest.deterministicFailuresSkipFailureRetries` `AgentProtocolAdaptationTest.claudeAuthRetryStopsBlindAuthLoops` `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows` `AgentProtocolAdaptationTest.claudeHookOutcomeNoticesExplainBlockedPrompts` `AgentProtocolAdaptationTest.claudeAbortedTerminalReasonsAreUserStopsNotFailures` `AgentProtocolAdaptationTest.compactionBoundaryReadsLiveAndSavedShapes` `AgentProtocolAdaptationTest.claudeModelFallbackBlockIsVisible` `AgentProtocolAdaptationTest.uncheckedClaudeActionsAreWarningsNotFailures` `AgentProtocolAdaptationTest.taskNotificationFramesAreNotUserMessagesAndCanStartTurns` `AgentProtocolAdaptationTest.localCommandOutputAndCommandMessagesBecomeReadableRows` `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState` `AgentProtocolAdaptationTest.claudeSessionListMergesCrossWorkspaceRecords` `AgentProtocolAdaptationTest.codexRenameRetriesOnEmptyRollout` `AgentProtocolAdaptationTest.codexAuthFailureDetectedOnlyForUnauthorizedOr401` `AgentProtocolAdaptationTest.stopHookFeedbackBecomesStatusRow` `AgentProtocolAdaptationTest.claudeExternalAuthDetectedFromApiKeySource`
 - Node `tools/self-test.mjs`
 
+## 权限模式被 Claude 拒绝时整次切换失败
+
+2026-12-20 对照 orca `claude-permission-mode-ladder` 复查。`session/setPermissionMode` 直接调 SDK 的 `setPermissionMode`：Claude 拒绝某档权限时（auto 被设置禁用、bypass 在受限模式或未以 `--dangerously-skip` 启动）整个 RPC 抛错，用户切不了权限模式；即使降级成功，界面也会显示请求值而不是 Claude 实际接受的档位。orca 按阶梯降级（bypass → default，auto → default）并记录被拒档位与原因。
+
+`claude-host` 侧新增降级阶梯与拒绝分类：只把明确的权限拒绝（`bypass_disabled`/`bypass_restricted`/`bypass_not_launched`、`auto_mode_settings`、"Cannot set permission mode to auto"、"auto mode disabled by settings"）当作可降级，其余错误照常上抛；生效档位与被拒档位一并返回。App 侧按实际生效档位写回状态并提示「已回退为 …」，不静默显示请求值。
+
+- Node `tools/self-test.mjs`
+
 ## Claude 目标回显只显示状态行不维护目标状态
 
 2026-12-20 对照 orca claude-thread-goal 与 codex-goal-journal-rows 复查。Codex 通过 `thread/goal/updated` 事件直接维护目标锚点；Claude CLI 没有该 RPC，只通过 `model="<synthetic>"` 助手回显 `Goal set/active/paused/cleared/complete`，旧实现只把它转成状态行，不写 `activeGoal`，也不推断完成。于是「目标」胶囊不显示、Stop hook 的目标检查反馈无法区分普通 hook、历史回放后目标状态丢失，用户既看不到当前目标，也看不到目标完成。

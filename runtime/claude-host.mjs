@@ -335,6 +335,30 @@ function answer(packet) {
     pending.finish(result.behavior === "cancelled" ? {behavior:"cancelled"} : {behavior:"completed",result:result.result});
   }
 }
+// Claude 拒绝某档权限时的降级阶梯（对齐 orca claude-permission-mode-ladder）。
+// auto 被设置禁用或当前不可用时退回 default；bypass 受限时依次退回 default。
+function claudePermissionModeLadder(mode) {
+  if (mode === "bypassPermissions") return ["bypassPermissions", "default"];
+  if (mode === "auto") return ["auto", "default"];
+  return [mode];
+}
+
+// 只把「Claude 明确拒绝该档权限」当作可降级理由；其它错误照常上抛。
+function claudePermissionModeRefusal(error, step) {
+  const code = String(error?.errorCode || error?.cause?.errorCode || "");
+  const message = String(error?.message || error?.cause?.message || "");
+  if (step === "bypassPermissions") {
+    if (code === "bypass_disabled" || code === "bypass_restricted" || code === "bypass_not_launched") return true;
+    return /bypassPermissions (because it is disabled by settings|not supported in restricted mode)/i.test(message) ||
+      /not launched with --dangerously-skip/i.test(message);
+  }
+  if (step === "auto") {
+    if (code === "auto_mode_settings") return true;
+    return /Cannot set permission mode to auto/i.test(message) || /auto mode disabled by settings/i.test(message);
+  }
+  return false;
+}
+
 function closeSession(session) {
   if (session.closed) return;
   session.closed = true;
@@ -1836,9 +1860,24 @@ async function dispatch(method, params) {
       if (!["default","acceptEdits","plan","auto","dontAsk","bypassPermissions"].includes(mode)) throw new Error("Unsupported Claude Code permission mode: " + mode);
       const sess = getSession(params);
       if (!sess.query) return {mode};
-      const res = await sess.query.setPermissionMode(mode);
-      const effectiveMode = (typeof res?.mode === "string" && res.mode) ? res.mode : mode;
-      return {mode: effectiveMode};
+      // Claude 可能拒绝某档权限（auto 被设置禁用、bypass 受限）。对齐 orca permission-mode-ladder：
+      // 按阶梯降级到 Claude 实际接受的档位，并把被拒的档位与原因带回给调用方。
+      const ladder = claudePermissionModeLadder(mode);
+      let lastError = null;
+      let refused = null;
+      for (const step of ladder) {
+        try {
+          const res = await sess.query.setPermissionMode(step);
+          const effectiveMode = (typeof res?.mode === "string" && res.mode) ? res.mode : step;
+          return {mode: effectiveMode, ...(refused ? {refused: refused.mode, refusedReason: refused.reason} : {})};
+        } catch (error) {
+          const refusal = claudePermissionModeRefusal(error, step);
+          if (!refusal) throw error;
+          lastError = error;
+          refused = {mode: step, reason: String(error?.message || error)};
+        }
+      }
+      throw lastError || new Error("Claude Code refused permission mode: " + mode);
     }
     case "session/listPermissionRules": {
       const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);

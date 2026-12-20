@@ -2,6 +2,7 @@ package com.galiais.agent.engine
 
 import com.galiais.agent.BuildConfig.APP_NAME
 import com.galiais.agent.newId
+import com.galiais.agent.ui.claudePermissionModeLabel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -1229,7 +1230,15 @@ class ClaudeEngine(
         require(mode != "auto" || models(key).selectedModel(repo.state(key)?.model)?.supportsAutoMode == true) { "当前模型不支持自动审校" }
         val effectiveMode = if (key.id in connected) {
             val res = call("session/setPermissionMode", jsonOf("sessionId" to key.id, "mode" to mode))
-            res.str("mode")?.takeIf { it in CLAUDE_PERMISSION_MODES } ?: mode
+            val applied = res.str("mode")?.takeIf { it in CLAUDE_PERMISSION_MODES } ?: mode
+            val refused = res.str("refused")
+            val reason = res.str("refusedReason")
+            if (refused != null && refused != applied) {
+                // Claude 拒绝了该档权限并降级：告知用户实际生效的档位，别让界面显示请求值。
+                repo.notify("Claude 拒绝了「${claudePermissionModeLabel(refused)}」，已回退为「${claudePermissionModeLabel(applied)}」" +
+                    (reason?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: ""))
+            }
+            applied
         } else {
             mode
         }
