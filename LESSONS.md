@@ -38,6 +38,14 @@
 
 - JVM `PerfAndFlickerTest.listRefreshKeepsRunningConversationRunning`
 
+## Codex 会话重开后目标锚点丢失
+
+2026-12-20 复查。Codex 的目标状态由服务端 `thread/goal/get` 保存，旧实现只在打开「记忆与目标」面板时才拉取，会话重开或进程重启后输入框上方的目标胶囊不显示，直到用户手动打开面板一次。Claude 侧已能从合成回复回显目标，Codex 反而在加载时丢失。
+
+`CodexEngine.load` 在会话加载后若本地 `activeGoal` 为空，后台静默调用 `getGoal` 恢复服务端目标（失败不提示）。
+
+- JVM `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState`
+
 ## Claude 目标回显只显示状态行不维护目标状态
 
 2026-12-20 对照 orca claude-thread-goal 与 codex-goal-journal-rows 复查。Codex 通过 `thread/goal/updated` 事件直接维护目标锚点；Claude CLI 没有该 RPC，只通过 `model="<synthetic>"` 助手回显 `Goal set/active/paused/cleared/complete`，旧实现只把它转成状态行，不写 `activeGoal`，也不推断完成。于是「目标」胶囊不显示、Stop hook 的目标检查反馈无法区分普通 hook、历史回放后目标状态丢失，用户既看不到当前目标，也看不到目标完成。

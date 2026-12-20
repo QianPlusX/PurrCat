@@ -616,6 +616,12 @@ class CodexEngine(
             attach(key, thread)
         }
         if (key.id !in newEmptyThreads) repo.launchOperation("读取消息队列失败") { listQueue(key) }
+        // 重开/重启后恢复服务端保留的目标锚点（目标状态随会话存在）；已获知时不重复拉取。
+        if (repo.state(key)?.activeGoal.isNullOrBlank()) {
+            repo.launchOperation("读取会话目标失败") {
+                runCatching { getGoal(key) }
+            }
+        }
     }
 
     override suspend fun loadEarlier(key: ConversationKey, cursor: String) = readHistoryPage(key, cursor)
