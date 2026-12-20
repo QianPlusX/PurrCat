@@ -22,6 +22,7 @@ import com.galiais.agent.engine.setCodexThreadNameWithRolloutRetry
 import com.galiais.agent.engine.parseClaudeCompactionBoundary
 import com.galiais.agent.engine.parseClaudeLocalCommandOutput
 import com.galiais.agent.engine.parseClaudeStopHookFeedback
+import com.galiais.agent.engine.sanitizeClaudePermissionText
 import com.galiais.agent.engine.parseClaudeCommandMessageText
 import com.galiais.agent.engine.hasUncheckedClaudeActions
 import com.galiais.agent.engine.claudeUserMessage
@@ -479,6 +480,12 @@ class AgentProtocolAdaptationTest {
         val longGoal = "g".repeat(600)
         assertEquals("reason", parseClaudeGoalCheck(
             "Stop hook feedback:\n[" + "g".repeat(500) + "… [+100 chars]]: reason", longGoal))
+
+        // 权限请求展示文本去掉 ANSI 转义与终端控制字符（对齐 orca claude-permission-presentation）。
+        assertEquals("危险 命令", sanitizeClaudePermissionText("\u001B[31m危险\u001B[0m 命令\u0007"))
+        assertEquals("标题正文", sanitizeClaudePermissionText("\u001B]0;窗口标题\u0007标题正文"))
+        assertEquals(null, sanitizeClaudePermissionText("  \u001B[0m  "))
+        assertEquals("plain", sanitizeClaudePermissionText("plain"))
     }
 
     @Test

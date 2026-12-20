@@ -46,6 +46,14 @@
 
 - JVM `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState`
 
+## 权限卡片展示文本夹带 ANSI 乱码
+
+2026-12-20 对照 orca `claude-permission-presentation` 复查。Claude 通过 can_use_tool 传来的 `title`/`displayName`/`description`/`decisionReason`/`blockedPath`/`matchedAskRule` 可能夹带 ANSI 转义和终端控制字符（来自 hook 或 CLI 提示），旧实现原样塞进审批卡片，卡片里出现 `[]` 等乱码。
+
+新增 `sanitizeClaudePermissionText` 去掉 CSI/OSC 转义序列与 C0 控制字符（保留换行、Tab）并 trim，空串归一为 null；Claude `galiais/userRequest` 的权限请求字段统一经它清洗后再构造 `PendingRequest.ToolApproval`。
+
+- JVM `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows`
+
 ## Claude 命令被拒后界面一直显示运行中
 
 2026-12-20 对照 orca `claude-command-lifecycle` 复查。Claude CLI 会发出 `command_lifecycle`（queued/started/cancelled/discarded/refused）说明命令接受情况；旧实现完全忽略这类帧。消息在未开始阶段被取消/丢弃/拒绝时 CLI 不会再发 result，界面停在「运行中」且用户消息显示为已发送。orca 对未开始即终止的命令拒绝发送方，对 started 后的终止按不确定处理。

@@ -148,6 +148,13 @@ internal fun parseClaudeCommandMessageText(text: String): String? {
     return (cleanName + if (args.isEmpty()) "" else " $args").take(4096)
 }
 
+private val CLAUDE_ANSI_ESCAPE_RE = Regex("\\x1B(?:\\[[0-?]*[ -/]*[@-~]|\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|[@-_])")
+private val CLAUDE_TERMINAL_CONTROL_RE = Regex("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]")
+
+/** 权限请求展示文本去掉 ANSI 转义与终端控制字符（对齐 orca claude-permission-presentation），避免卡片里出现乱码。 */
+internal fun sanitizeClaudePermissionText(value: String?): String? =
+    value?.replace(CLAUDE_ANSI_ESCAPE_RE, "")?.replace(CLAUDE_TERMINAL_CONTROL_RE, "")?.trim()?.takeIf { it.isNotEmpty() }
+
 /**
  * 阻断式 Stop hook 的反馈以 meta user 轮注入（`Stop hook feedback:\n<原因>`，exit-2 钩子再带
  * `[命令]: ` 前缀）。对齐 orca 转成状态行，不能静默丢弃让用户看不到为何继续。

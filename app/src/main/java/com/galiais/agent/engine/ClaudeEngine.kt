@@ -3872,12 +3872,12 @@ class ClaudeEngine(
                             conversation = sessionKey,
                             toolName = tool,
                             input = input,
-                            reason = if (params.optBoolean("autoModeUnchecked")) "自动检查不可用，请核对本次工具调用" else params.str("decisionReason"),
+                            reason = if (params.optBoolean("autoModeUnchecked")) "自动检查不可用，请核对本次工具调用" else sanitizeClaudePermissionText(params.str("decisionReason")),
                             changes = fileDiffs(tool, input),
-                            displayTitle = params.str("title"),
-                            displayName = params.str("displayName"),
-                            description = params.str("description"),
-                            blockedPath = params.str("blockedPath"),
+                            displayTitle = sanitizeClaudePermissionText(params.str("title")),
+                            displayName = sanitizeClaudePermissionText(params.str("displayName")),
+                            description = sanitizeClaudePermissionText(params.str("description")),
+                            blockedPath = sanitizeClaudePermissionText(params.str("blockedPath")),
                             claudeSuggestionsJson = suggestions,
                             defaultToNo = params.optBoolean("defaultToNo", false),
                             suppressAlwaysAllowRule = params.optBoolean("suppressAlwaysAllowRule", false),
@@ -3887,7 +3887,7 @@ class ClaudeEngine(
                             allowedPrompts = allowedPrompts,
                             mcpServerName = mcpSrv?.str("name"),
                             mcpServerSource = mcpSrv?.str("source"),
-                            matchedAskRule = params.str("matchedAskRule"),
+                            matchedAskRule = sanitizeClaudePermissionText(params.str("matchedAskRule")),
                         )
                     }
                 }
