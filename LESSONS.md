@@ -46,6 +46,14 @@
 
 - Node `tools/self-test.mjs`
 
+## 进程冻结恢复后 ACP 静止窗口被虚增误判卡死
+
+2026-12-20 对照 orca `socket-deadline-clock` 复查。ACP stall 判定用 `Date.now()` 墙钟差：宿主进程被 SIGSTOP/冻结（低内存守护、后台挂起）恢复后，`setTimeout` 补跳而墙钟差包含整个冻结期，正在执行的轮次立刻被判「模型响应超过 N 秒无输出」并中断；用户手动改系统时间同样虚增/虚减静止时长。此前 Doze 恢复已有 `refreshPromptWatchersAfterResume` 重置墙钟，但单调钟测量仍是盲区。
+
+静止时长改用单调钟（`performance.now()`，不受系统时间调整影响），墙钟只留给文案与心跳。每次进展打点必须同时更新 `lastProgressAt`（墙钟）与 `clockAnchor`（单调锚点），两者失同步会让 hold 分支把整轮判成 stall——`refreshPromptWatchersAfterResume`、`touchPromptWatchers`、工具/审批 hold 与退出边界统一走 `markWatcherProgress` 或同步打点。
+
+- Node `tools/self-test.mjs`
+
 ## 关闭前台保活后 Agent Hub 闪断不自愈
 
 2026-12-20 复查。运行环境的目标状态为 `running`（普通启动即可）时，`START_STICKY` 与系统杀进程后的自动恢复已经不再依赖 `keepRuntimeOnExit`；但 `VmRuntimeService.hubDisconnected` 的自动重连和 `autoReconnectEngine` 仍以 `keepRuntimeOnExit` 为前提。用户关闭前台保活后，Agent Hub 或引擎闪断会直接把界面置成「请重启运行环境」，没有任何自愈，只能手动重开。

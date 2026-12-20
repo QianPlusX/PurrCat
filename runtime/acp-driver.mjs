@@ -17,6 +17,17 @@ import {
   defaultCheckpointRoot,
 } from "./safe-file-io.mjs";
 
+/**
+ * 静止窗口测量用单调钟：`performance.now()` 不受系统时间调整影响；
+ * 宿主进程被 SIGSTOP/冻结时它同样停走，恢复时由 refreshPromptWatchersAfterResume 重新锚定。
+ */
+function acpStallClock() {
+  const monotonicMs = typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+  return {monotonicMs};
+}
+
 export {
   computeUnifiedDiff,
   safeReadTextFile,
@@ -924,8 +935,18 @@ export class AcpDriver {
   /** 设备从 Doze/熄屏恢复时给每个在途轮次一次新的静止窗口，避免后台静止被误判为模型 stall。 */
   refreshPromptWatchersAfterResume() {
     const now = Date.now();
-    for (const watcher of this.promptWatchers.values()) watcher.lastProgressAt = now;
+    for (const watcher of this.promptWatchers.values()) {
+      // 进程被 SIGSTOP/冻结恢复后单调钟也会停走，旧测量窗口已无意义：墙钟与单调锚点一起重置。
+      watcher.lastProgressAt = now;
+      watcher.clockAnchor = acpStallClock();
+    }
     return this.promptWatchers.size;
+  }
+
+  /** 打点进展：墙钟给文案/心跳用，单调锚点给静止窗口用，两者必须同时更新。 */
+  markWatcherProgress(watcher) {
+    watcher.lastProgressAt = Date.now();
+    watcher.clockAnchor = acpStallClock();
   }
 
   touchPromptWatchers(sessionId = "", update = null) {
@@ -933,6 +954,7 @@ export class AcpDriver {
     for (const watcher of this.promptWatchers.values()) {
       if (sessionId && watcher.sessionId && watcher.sessionId !== sessionId) continue;
       watcher.lastProgressAt = now;
+      watcher.clockAnchor = acpStallClock();
       if (update && typeof update === "object") {
         const su = update.sessionUpdate;
         if (su === "tool_call" && update.toolCallId && !isAcpMetaToolName(update.title)) {
@@ -1382,6 +1404,7 @@ export class AcpDriver {
       const watcher = {
         sessionId: String(sessionId || ""),
         lastProgressAt: Date.now(),
+        clockAnchor: acpStallClock(),
         activeTools: new Set(),
         stallTimer: null,
         terminalHeld: false,
@@ -1398,18 +1421,19 @@ export class AcpDriver {
             // 等待用户审批/提问或正在执行工具（如编译/命令）时不判定为模型流卡死
             if (this.activeClientRequests > 0 || watcher.activeTools.size > 0 || this.hasRunningTerminal()) {
               watcher.terminalHeld = true;
-              watcher.lastProgressAt = Date.now();
+              this.markWatcherProgress(watcher);
               scheduleStallCheck(Math.min(stallTimeoutMs, 30_000));
               return;
             }
             // 工具刚退出视为一次进展：给足完整的一轮安静窗口，避免在退出边界立刻判卡死。
             if (watcher.terminalHeld) {
               watcher.terminalHeld = false;
-              watcher.lastProgressAt = Date.now();
+              this.markWatcherProgress(watcher);
               scheduleStallCheck(stallTimeoutMs);
               return;
             }
-            const elapsed = Date.now() - watcher.lastProgressAt;
+            // 静止时长用单调钟：改系统时间或设备休眠不会虚增/虚减已静默秒数（Orca socket-deadline-clock 同类处理）。
+            const elapsed = acpStallClock().monotonicMs - watcher.clockAnchor.monotonicMs;
             if (elapsed >= stallTimeoutMs) {
               this.clearPromptWatcher(id);
               const entry = this.pending.get(id);

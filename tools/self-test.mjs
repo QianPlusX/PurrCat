@@ -593,9 +593,12 @@ async function testAcpDriver() {
 
   // Doze/熄屏恢复：给在途轮次新的静止窗口（直接校验纯逻辑，不依赖 mock 的 end_turn 时序）。
   const stale = Date.now() - 30_000;
-  drv.promptWatchers.set("resume-probe", {sessionId: s.sessionId, lastProgressAt: stale, activeTools: new Set(), stallTimer: null});
+  drv.promptWatchers.set("resume-probe", {sessionId: s.sessionId, lastProgressAt: stale, clockAnchor: {monotonicMs: 1}, activeTools: new Set(), stallTimer: null});
   assert.equal(drv.refreshPromptWatchersAfterResume(), 1);
-  assert.ok(drv.promptWatchers.get("resume-probe").lastProgressAt > stale);
+  const resumedProbe = drv.promptWatchers.get("resume-probe");
+  assert.ok(resumedProbe.lastProgressAt > stale);
+  // 恢复后单调钟重新锚定：进程被冻结期间停走的单调钟不能立刻判卡死
+  assert.ok(Number.isFinite(resumedProbe.clockAnchor?.monotonicMs) && resumedProbe.clockAnchor.monotonicMs > 1, "resume must re-anchor the stall monotonic clock");
   drv.clearPromptWatcher("resume-probe");
 
   // Antigravity 子会话上报：status 转 acp-child-status，tool_call 更新带 childSessionId，内部消息不转发
