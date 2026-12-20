@@ -26,7 +26,7 @@
 
 2026-12-20 对照 orca `claude-permission-mode-ladder` 复查。`session/setPermissionMode` 直接调 SDK 的 `setPermissionMode`：Claude 拒绝某档权限时（auto 被设置禁用、bypass 在受限模式或未以 `--dangerously-skip` 启动）整个 RPC 抛错，用户切不了权限模式；即使降级成功，界面也会显示请求值而不是 Claude 实际接受的档位。orca 按阶梯降级（bypass → default，auto → default）并记录被拒档位与原因。
 
-`claude-host` 侧新增降级阶梯与拒绝分类：只把明确的权限拒绝（`bypass_disabled`/`bypass_restricted`/`bypass_not_launched`、`auto_mode_settings`、"Cannot set permission mode to auto"、"auto mode disabled by settings"）当作可降级，其余错误照常上抛；生效档位与被拒档位一并返回。App 侧按实际生效档位写回状态并提示「已回退为 …」，不静默显示请求值。
+`claude-host` 侧新增降级阶梯与拒绝分类：只把明确的权限拒绝（`bypass_disabled`/`bypass_restricted`/`bypass_not_launched`、`auto_mode_settings`、"Cannot set permission mode to auto"、"auto mode disabled by settings"）当作可降级，其余错误照常上抛；生效档位与被拒档位一并返回。App 侧按实际生效档位写回状态并提示「已回退为 …」，不静默显示请求值；同一会话另留一行固定 id 的状态行（对齐 orca full-access refusal notice），重复回退只更新不叠加。
 
 - Node `tools/self-test.mjs`
 

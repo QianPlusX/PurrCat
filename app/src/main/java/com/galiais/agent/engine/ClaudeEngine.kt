@@ -1239,9 +1239,12 @@ class ClaudeEngine(
             val refused = res.str("refused")
             val reason = res.str("refusedReason")
             if (refused != null && refused != applied) {
-                // Claude 拒绝了该档权限并降级：告知用户实际生效的档位，别让界面显示请求值。
-                repo.notify("Claude 拒绝了「${claudePermissionModeLabel(refused)}」，已回退为「${claudePermissionModeLabel(applied)}」" +
-                    (reason?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: ""))
+                // Claude 拒绝了该档权限并降级：告知用户实际生效的档位，别让界面显示请求值；
+                // 同一会话留一行状态行（对齐 orca full-access refusal notice），重复回退只更新不叠加。
+                val text = "Claude 拒绝了「${claudePermissionModeLabel(refused)}」，已回退为「${claudePermissionModeLabel(applied)}」" +
+                    (reason?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "")
+                repo.notify(text)
+                repo.upsertItem(key, TimelineItem.Notice("perm-fallback-${key.id}", text))
             }
             applied
         } else {
