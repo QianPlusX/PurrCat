@@ -70,6 +70,22 @@ export async function interruptClaudeTurn(session, {closeSession, onClosed, ackn
       acknowledged = await bounded(Promise.resolve().then(() => session.remoteTransport.interrupt()).then(Boolean), acknowledgementMs);
     }
   } catch { /* Closing the query below also handles a failed control channel. */ }
+  // CLI 未实现批量取消（interrupt_cancel_queued_v1）时仍会留下排队提示词：逐个撤回，
+  // 否则中断后这些提示词会继续执行（对齐 orca cancelClaudeTurn 的 still_queued 撤回）。
+  let withdrawn = [];
+  if (stillQueued.length && typeof session.query?.cancelAsyncMessage === "function") {
+    const pending = stillQueued;
+    stillQueued = [];
+    for (const queuedUuid of pending) {
+      // 轮次已结束（自然完成）时排队提示词仍会开新回合，撤回条件只看会话是否还在。
+      if (session.closed) break;
+      const cancelled = await bounded(
+        Promise.resolve().then(() => session.query.cancelAsyncMessage(queuedUuid)).then(() => true).catch(() => false),
+        acknowledgementMs,
+      );
+      if (cancelled) withdrawn.push(queuedUuid); else stillQueued.push(queuedUuid);
+    }
+  }
   if (acknowledged && stillRunning()) await bounded(finished, graceMs);
   if (session.remoteTransport && (stillRunning() || session.closed)) {
     throw new Error("远端 Claude 回合中断未确认，请核对远端状态后重试");
@@ -77,7 +93,7 @@ export async function interruptClaudeTurn(session, {closeSession, onClosed, ackn
   if (stillRunning()) {
     closeSession(session);
     onClosed(session);
-    return {interrupted: true, closed: true, ...(stillQueued.length ? {stillQueued} : {})};
+    return {interrupted: true, closed: true, ...(stillQueued.length ? {stillQueued} : {}), ...(withdrawn.length ? {withdrawn} : {})};
   }
-  return {interrupted: true, ...(stillQueued.length ? {stillQueued} : {})};
+  return {interrupted: true, ...(stillQueued.length ? {stillQueued} : {}), ...(withdrawn.length ? {withdrawn} : {})};
 }

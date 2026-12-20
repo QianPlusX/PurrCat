@@ -10,6 +10,7 @@ import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.mergeHistoryCursor
 import com.galiais.agent.engine.mergeHistoryItems
+import com.galiais.agent.engine.mergeListedSummary
 import com.galiais.agent.engine.mergeListedTitle
 import java.nio.file.Files
 import com.galiais.agent.ui.SyntaxHighlight
@@ -192,6 +193,30 @@ class PerfAndFlickerTest {
         assertEquals("我改的名字", mergeListedTitle("我改的名字", "引擎旧标题"))
         assertEquals("引擎标题", mergeListedTitle("新会话", "引擎标题"))
         assertEquals("未命名会话", mergeListedTitle("未命名会话", ""))
+    }
+
+    @Test
+    fun listRefreshKeepsRunningConversationRunning() {
+        val k = ConversationKey(EngineKind.CLAUDE, "sess-run")
+        val listed = ConversationSummary(k, "引擎标题", "预览", "/home/agent/workspace", 1L)
+        val running = ConversationState(
+            summary = ConversationSummary(k, "我改的名字", "预览", "/home/agent/workspace", 2L, running = true),
+            items = listOf(TimelineItem.UserMessage("u1", "问题")),
+            loaded = true,
+            running = true,
+        )
+        // 列表权威摘要没有 running 证据：刷新后仍必须是进行中，标题与字段合并照常。
+        val merged = mergeListedSummary(listed, null, running)
+        assertTrue(merged.running)
+        assertEquals("我改的名字", merged.summary.title)
+        assertEquals(true, merged.summary.running)
+
+        val idle = running.copy(running = false)
+        assertEquals(false, mergeListedSummary(listed, null, idle).running)
+
+        val fresh = ConversationSummary(k, "新会话", "", "/home/agent/workspace", 3L)
+        val created = mergeListedSummary(fresh, null, null)
+        assertEquals(false, created.running)
     }
 
     @Test

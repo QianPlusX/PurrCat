@@ -752,23 +752,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         hub.configureAndProbe()
     }
 
-    private fun mergeListedSummary(listed: ConversationSummary, previous: ConversationState?, current: ConversationState?): ConversationState {
-        if (current == null) return initialState(listed).copy(running = listed.running)
-        // 本地刚写入的标题（首条消息预览、用户重命名）优先于列表摘要；只有占位标题才采用引擎返回的标题。
-        val title = mergeListedTitle(current.summary.title, listed.title)
-        val resolvedParent = listed.parent ?: current.summary.parent
-        val resolvedParentKind = if (resolvedParent == null) null else current.summary.parentKind ?: listed.parentKind
-        // 列表摘要缺失 cwd/gitBranch/tag 时保留本地已识别的值，避免刷新一次就丢工作目录。
-        val merged = listed.copy(
-            title = title,
-            parent = resolvedParent,
-            parentKind = resolvedParentKind,
-            cwd = listed.cwd ?: current.summary.cwd,
-            gitBranch = listed.gitBranch ?: current.summary.gitBranch,
-            tag = listed.tag ?: current.summary.tag,
-        )
-        return current.copy(summary = merged.asIndependentCopy())
-    }
+    private fun mergeListedSummary(listed: ConversationSummary, previous: ConversationState?, current: ConversationState?): ConversationState =
+        mergeListedSummary(listed, previous, current) { st -> settings.conversationOptions(listed.key)?.applyTo(st) ?: st }
 
     /** 重新拉取内置与已安装外部 Agent 的会话列表；已打开会话的时间线保留。 */
     fun refresh(): Job {

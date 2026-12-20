@@ -246,8 +246,9 @@ class AgentProfileManager(
         val targetEngine = EngineKind.of(dstEngineId)
         val newKey = if (res.optString("actualMode", mode) == "context_bridge" && dstBase != "antigravity") {
             val adapter = conversations.adapter(targetEngine)
+            val bridgePrompt = res.optString("bridgePrompt").trim()
             materializeSessionBridge(
-                prompt = res.optString("bridgePrompt").trim(),
+                prompt = bridgePrompt,
                 create = {
                     conversations.create(targetEngine, request.targetCwd, CreateOptions(
                         providerId = request.targetProviderId,
@@ -256,7 +257,20 @@ class AgentProfileManager(
                 },
                 deliver = { key, prompt -> adapter.send(key, prompt) },
                 verify = { key -> adapter.load(key) },
-            )
+            ).also { key ->
+                // 桥接会话先落一条交接提示，避免打开页面时看不到来源与上下文；
+                // 列表刷新不得把进行中刷成未进行。
+                conversations.update(key) { st ->
+                    st.copy(
+                        summary = st.summary.copy(
+                            title = request.targetTitle.ifBlank { st.summary.title },
+                            preview = st.summary.preview.ifBlank { bridgePrompt.lineSequence().firstOrNull { it.isNotBlank() } ?: "" },
+                        ),
+                        items = st.items.filterNot { it.id == "bridge-handoff-${key.id}" } +
+                            TimelineItem.Notice("bridge-handoff-${key.id}", "已从 ${sourceKey.engine.label} 会话复制上下文，正在继续处理"),
+                    )
+                }
+            }
         } else {
             check(res.optBoolean("ok")) { "目标会话未创建" }
             val id = res.optString("newSessionId").ifBlank { error("会话复制未返回新会话 ID") }

@@ -1335,6 +1335,33 @@ internal fun mergeListedTitle(currentTitle: String, listedTitle: String): String
     if (currentTitle in setOf("", "新会话", "未命名会话")) listedTitle.ifBlank { currentTitle } else currentTitle
 
 /**
+ * 列表刷新的摘要合并：本地标题优先、缺失字段保留本地值，且
+ * **列表刷新不得把仍在执行的会话刷成未进行** —— 权威列表没有 running 证据，
+ * 必须保留本地运行态，否则复制到其他环境后点进进行中的会话看不到「进行中」。
+ */
+internal fun mergeListedSummary(
+    listed: ConversationSummary,
+    previous: ConversationState?,
+    current: ConversationState?,
+    applyOptions: (ConversationState) -> ConversationState = { it },
+): ConversationState {
+    if (current == null) return applyOptions(ConversationState(listed.asIndependentCopy())).copy(running = listed.running)
+    val title = mergeListedTitle(current.summary.title, listed.title)
+    val resolvedParent = listed.parent ?: current.summary.parent
+    val resolvedParentKind = if (resolvedParent == null) null else current.summary.parentKind ?: listed.parentKind
+    val merged = listed.copy(
+        title = title,
+        parent = resolvedParent,
+        parentKind = resolvedParentKind,
+        cwd = listed.cwd ?: current.summary.cwd,
+        gitBranch = listed.gitBranch ?: current.summary.gitBranch,
+        tag = listed.tag ?: current.summary.tag,
+    )
+    val mergedSummary = if (current.running) merged.copy(running = true) else merged
+    return current.copy(summary = mergedSummary.asIndependentCopy())
+}
+
+/**
  * 历史游标合并：本地已翻完全部更早历史（cursor 为空）且权威页内容都在本地时，
  * 不能把权威尾窗的新游标写回，否则下拉会重复加载并重置已读位置。
  */

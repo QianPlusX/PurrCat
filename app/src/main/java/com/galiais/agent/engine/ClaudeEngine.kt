@@ -178,7 +178,7 @@ class ClaudeEngine(
                     val params = jsonOf("limit" to 100, "offset" to offset)
                     cwd?.let { params.put("cwd", it) }
                     val resp = call("session/list", params)
-                    if (cwd == null && offset == 0 && resp.has("activeSessions")) {
+                    if (offset == 0 && resp.has("activeSessions")) {
                         val activeIds = mutableSetOf<String>()
                         val busyIds = mutableSetOf<String>()
                         for (a in resp.arr("activeSessions").objects()) {
@@ -208,13 +208,15 @@ class ClaudeEngine(
                     offset += page.size
                 }
             }
-            addPage(null)
             val roots = buildSet {
+                add(normalizeDir(DEFAULT_WORKSPACE))
                 add(normalizeDir(settings.state.value.defaultCwd))
                 settings.state.value.projects.mapTo(this, ::normalizeDir)
                 repo.conversations.value.values.mapNotNull { it.summary.cwd }.mapTo(this, ::normalizeDir)
             }.filter { it.isNotBlank() && it != normalizeDir(repo.runtime.app.filesDir.absolutePath) }
-            for (root in roots) runCatching { addPage(root) }
+            // 只列已知项目根目录：无 cwd 列举会带出设备上所有项目的 Claude 会话（含其他工具/环境的会话），
+            // 复制到其他环境后列表会突然冒出大量无关会话。
+            if (roots.isEmpty()) addPage(null) else for (root in roots) runCatching { addPage(root) }
         }
         for (info in mergeClaudeSessionList(listed)) {
             val archived = info.optBoolean("archived", false)
@@ -1181,7 +1183,10 @@ class ClaudeEngine(
         failureRetryCounts.remove(key.id)
         try {
             if (key.id in connected || repo.state(key)?.running == true || repo.delegation.owns(key)) {
-                call("turn/interrupt", jsonOf("sessionId" to key.id))
+                val res = call("turn/interrupt", jsonOf("sessionId" to key.id))
+                // CLI 不支持批量撤回排队提示词且有未能取消的：告知用户，避免中断后消息悄悄继续执行。
+                val stillQueued = res.arr("stillQueued").strings()
+                if (stillQueued.isNotEmpty()) repo.notify("已中断，但仍有 ${stillQueued.size} 条排队消息未能撤回")
             }
         } catch (_: Exception) {
             // 会话已关闭 / RPC 断开时 call 会抛，此时必须由兜底路径把 running 清掉，否则 UI 永久转圈。

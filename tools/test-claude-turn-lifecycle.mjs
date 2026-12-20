@@ -42,6 +42,22 @@ export async function testClaudeTurnLifecycle() {
   assert.equal(normal.session.closed, false); assert.equal(normal.notices(), 0);
   assert.equal(normal.session.interruptedTurn, true);
 
+  // 中断后 CLI 仍排队的提示词必须逐个撤回，避免这些消息继续开新回合。
+  const queued = setup();
+  const cancelledIds = [];
+  queued.session.query.interrupt = async () => ({still_queued: ["q1", "q2"]});
+  queued.session.query.cancelAsyncMessage = async (id) => { cancelledIds.push(id); if (id === "q2") throw new Error("gone"); };
+  const queuedRes = await interruptClaudeTurn(queued.session, {...queued.options, graceMs: 0});
+  assert.deepEqual(cancelledIds, ["q1", "q2"]);
+  assert.deepEqual(queuedRes.withdrawn, ["q1"]);
+  assert.deepEqual(queuedRes.stillQueued, ["q2"]);
+  // 会话不支持 cancelAsyncMessage 时保留 stillQueued，交给上层提示用户。
+  const unsupported = setup();
+  unsupported.session.query.interrupt = async () => ({still_queued: ["q3"]});
+  const unsupportedRes = await interruptClaudeTurn(unsupported.session, {...unsupported.options, graceMs: 0});
+  assert.deepEqual(unsupportedRes.stillQueued, ["q3"]);
+  assert.equal(unsupportedRes.withdrawn, undefined);
+
   const idle = setup(); idle.complete();
   idle.session.query.interrupt = () => { throw new Error("Idle sessions must not be interrupted"); };
   assert.deepEqual(await interruptClaudeTurn(idle.session, idle.options), {});

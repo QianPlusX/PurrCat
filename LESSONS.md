@@ -30,6 +30,14 @@
 
 - Node `tools/self-test.mjs`
 
+## 复制到其他环境后列表冒出大量无关会话
+
+2026-12-20 复现。`session/list` 不传 `cwd` 时 SDK 会枚举设备上所有 Claude 项目目录（含本机开发工具、其他工作区产生的会话）；复制会话到其他环境后列表刷新一次，就冒出一批用户从未创建的会话。同一轮还发现：列表刷新把仍在执行的会话刷成未进行（权威摘要没有 `running` 证据，`mergeListedSummary` 直接覆盖），桥接复制后的新会话缺少交接提示，打开页面看不到来源与上下文。
+
+列表只按已知项目根目录（默认工作区、设置中的项目、已打开会话的 cwd）逐页列举，不使用无 `cwd` 的全项目列举；`activeSessions` 状态在每页首条统一处理。列表合并为可测的顶层纯函数 `mergeListedSummary`，本地运行态优先于列表 `running` 缺省值。桥接复制后写入来源提示条与目标标题。
+
+- JVM `PerfAndFlickerTest.listRefreshKeepsRunningConversationRunning`
+
 ## Claude 目标回显只显示状态行不维护目标状态
 
 2026-12-20 对照 orca claude-thread-goal 与 codex-goal-journal-rows 复查。Codex 通过 `thread/goal/updated` 事件直接维护目标锚点；Claude CLI 没有该 RPC，只通过 `model="<synthetic>"` 助手回显 `Goal set/active/paused/cleared/complete`，旧实现只把它转成状态行，不写 `activeGoal`，也不推断完成。于是「目标」胶囊不显示、Stop hook 的目标检查反馈无法区分普通 hook、历史回放后目标状态丢失，用户既看不到当前目标，也看不到目标完成。
