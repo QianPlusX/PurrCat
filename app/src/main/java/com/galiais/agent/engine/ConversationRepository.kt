@@ -1365,6 +1365,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                                 historyCursor = st.historyCursor ?: snap.historyCursor,
                                 backgroundTasks = if (st.backgroundTasks.isEmpty()) snap.backgroundTasks else st.backgroundTasks,
                                 claudeBackgroundedToolIds = if (st.claudeBackgroundedToolIds.isEmpty()) snap.claudeBackgroundedToolIds else st.claudeBackgroundedToolIds,
+                                queuedSubmissions = if (st.queuedSubmissions.isEmpty()) snap.queuedSubmissions else st.queuedSubmissions,
                             )).let { if (interrupted) it.interruptRunningOnRuntimeRestart(snap.updatedAtMs) else it }
                         }
                     }

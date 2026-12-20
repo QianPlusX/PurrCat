@@ -28,6 +28,8 @@ internal data class ConversationSnapshot(
     val running: Boolean = false,
     /** 异常中断后处于可续跑暂停态，冷启动水合时一并恢复「继续」入口。 */
     val paused: Boolean = false,
+    /** 本地待发队列；进程被杀或重启后必须恢复，否则用户排队的消息静默丢失。 */
+    val queuedSubmissions: List<QueuedSubmission> = emptyList(),
     /** 跨重开保留的后台任务状态与已转后台工具 ID，避免重开会话后丢失后台任务列表。 */
     val backgroundTasks: List<BackgroundTaskEntry> = emptyList(),
     val claudeBackgroundedToolIds: Set<String> = emptySet(),
@@ -149,6 +151,7 @@ internal class ConversationSnapshotCache(
             .put("durations", JSONObject().apply { filteredDurations.forEach { (k, v) -> put(k, v) } })
             .put("backgroundTasks", bgTasksJson)
             .put("backgroundedToolIds", bgToolIdsJson)
+            .put("queuedSubmissions", queuedSubmissionsToJson(state.queuedSubmissions))
             .toString()
         val fp = fnv1a64(payloadBytes, fnv1a64(metaJson.toByteArray(Charsets.UTF_8)))
         val headerFile = File(dir, HEADER_FILE)
@@ -183,6 +186,7 @@ internal class ConversationSnapshotCache(
             .put("turnDurations", durationsObj)
             .put("backgroundTasks", bgTasksJson)
             .put("backgroundedToolIds", bgToolIdsJson)
+            .put("queuedSubmissions", queuedSubmissionsToJson(state.queuedSubmissions))
             .toString()
         val tmpHeader = File(dir, "$HEADER_FILE.tmp")
         tmpHeader.writeText(headerJson, Charsets.UTF_8)
@@ -243,6 +247,7 @@ internal class ConversationSnapshotCache(
                 historyCursor = header.optString("historyCursor").takeIf { it.isNotBlank() && it != "null" },
                 running = header.optBoolean("running", false),
                 paused = header.optBoolean("paused", false),
+                queuedSubmissions = queuedSubmissionsFromJson(header.optJSONArray("queuedSubmissions")),
                 backgroundTasks = backgroundTasksFromJson(header.optJSONArray("backgroundTasks")),
                 claudeBackgroundedToolIds = header.optJSONArray("backgroundedToolIds")?.let { arr ->
                     (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
@@ -283,6 +288,27 @@ internal class ConversationSnapshotCache(
         dirs.sortedWith(compareBy<File> { File(it, HEADER_FILE).lastModified() }.thenBy { it == committed })
             .take(dirs.size - maxCachedConversations)
             .forEach { runCatching { it.deleteRecursively() } }
+    }
+
+    private fun queuedSubmissionsToJson(submissions: List<QueuedSubmission>): JSONArray {
+        val arr = JSONArray()
+        for (q in submissions.takeLast(50)) {
+            arr.put(JSONObject().put("id", q.id).put("text", q.text).put("editable", q.editable))
+        }
+        return arr
+    }
+
+    private fun queuedSubmissionsFromJson(arr: JSONArray?): List<QueuedSubmission> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<QueuedSubmission>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id").trim()
+            val text = o.optString("text")
+            if (id.isEmpty() || text.isBlank()) continue
+            out += QueuedSubmission(id = id, text = text, editable = o.optBoolean("editable", true))
+        }
+        return out.takeLast(50)
     }
 
     private fun backgroundTasksToJson(tasks: List<BackgroundTaskEntry>): JSONArray {

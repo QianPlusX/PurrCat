@@ -12,6 +12,7 @@ import com.galiais.agent.engine.MAX_AGENT_FAILURE_RETRIES
 import com.galiais.agent.engine.NETWORK_CONTINUATION_PROMPT
 import com.galiais.agent.engine.INTERRUPTED_TURN_NOTICE_ID
 import com.galiais.agent.engine.interruptRunningOnRuntimeRestart
+import com.galiais.agent.engine.QueuedSubmission
 import com.galiais.agent.engine.NetworkObservation
 import com.galiais.agent.engine.NetworkRecoveryGate
 import com.galiais.agent.engine.NetworkRevival
@@ -142,12 +143,20 @@ class NetworkResilienceTest {
         val tmpDir = Files.createTempDirectory("solbraid-paused-snap").toFile()
         try {
             val cache = ConversationSnapshotCache(tmpDir)
-            assertTrue(cache.save(key, interrupted))
+            val queued = interrupted.copy(queuedSubmissions = listOf(
+                QueuedSubmission("q-1", "排队消息一", true),
+                QueuedSubmission("q-2", "排队消息二", false),
+            ))
+            assertTrue(cache.save(key, queued))
             val loaded = cache.load(key)
             assertNotNull(loaded)
             assertEquals(true, loaded!!.paused)
             assertEquals(false, loaded.running)
             assertTrue(loaded.items.any { it.id == INTERRUPTED_TURN_NOTICE_ID })
+            // 用户排队的消息不能被进程重启吞掉
+            assertEquals(listOf("q-1", "q-2"), loaded.queuedSubmissions.map { it.id })
+            assertEquals(listOf("排队消息一", "排队消息二"), loaded.queuedSubmissions.map { it.text })
+            assertEquals(listOf(true, false), loaded.queuedSubmissions.map { it.editable })
         } finally {
             tmpDir.deleteRecursively()
         }

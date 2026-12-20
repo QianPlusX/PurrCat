@@ -46,6 +46,14 @@
 
 - Node `tools/self-test.mjs`
 
+## 本地待发队列重启后丢失
+
+2026-12-20 对照 orca `deriveQueuePauses` 复查。PurrCat 的排队消息存在 `ConversationState.queuedSubmissions`，但快照只保存消息、running 与后台任务，不保存队列；`loaded=false` 的冷启动会话不会触发常规防抖落盘，进程被杀或重启后用户排队的消息静默消失。orca 把队列、暂停标记和重开边界都写进 journal，重启后按游标恢复。
+
+快照头新增 `queuedSubmissions`（最多 50 条，坏项跳过、旧快照缺省空），保存与加载都参与指纹；冷启动水合时本地队列为空才恢复快照队列。恢复后自动排空逻辑照常按完成轮次触发，不需要额外唤醒。
+
+- JVM `NetworkResilienceTest.runtimeRestartMarksInterruptedTurnPausedAndSurvivesSnapshot`
+
 ## 进程冻结恢复后 ACP 静止窗口被虚增误判卡死
 
 2026-12-20 对照 orca `socket-deadline-clock` 复查。ACP stall 判定用 `Date.now()` 墙钟差：宿主进程被 SIGSTOP/冻结（低内存守护、后台挂起）恢复后，`setTimeout` 补跳而墙钟差包含整个冻结期，正在执行的轮次立刻被判「模型响应超过 N 秒无输出」并中断；用户手动改系统时间同样虚增/虚减静止时长。此前 Doze 恢复已有 `refreshPromptWatchersAfterResume` 重置墙钟，但单调钟测量仍是盲区。
