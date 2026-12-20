@@ -194,7 +194,9 @@ data class CustomProvider(
     ): List<String> {
         val explicit = modelEfforts[model] ?: modelMap[model]?.let { modelEfforts[it] }
         if (explicit != null) return explicit
-        val base = reported ?: when (protocol) {
+        // 模型上报空列表表示「未知」而非「不支持」；orca 的 effortsKnown=false 由配置补齐，
+        // 全局自定义档位也要能补上。显式配置的空列表仍由上面的 explicit 保留为禁用。
+        val base = reported?.takeIf { it.isNotEmpty() } ?: when (protocol) {
             ProviderProtocol.OPENAI_RESPONSES -> listOf("low", "medium", "high", "xhigh", "max", "ultra")
             ProviderProtocol.OPENAI_CHAT -> listOf("low", "medium", "high", "xhigh")
             ProviderProtocol.ANTHROPIC_MESSAGES -> listOf("low", "medium", "high", "xhigh", "max")

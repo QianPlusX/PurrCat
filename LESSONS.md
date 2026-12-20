@@ -46,6 +46,14 @@
 
 - Node `tools/self-test.mjs`
 
+## 模型上报空推理档位被当成不支持
+
+2026-12-20 对照 orca `effortsKnown=false` 复查。自定义服务商的模型上报 `efforts=[]` 时，旧实现把空列表当成「该模型不支持推理档位」，用户配置的全局自定义档位与服务商档位菜单都补不上来；orca 区分「未知」与「明确不支持」，只有明确不支持才保留空。
+
+`reasoningEffortsFor` 现在把空 `reported` 视为未知，按协议默认档位并合并自定义档位；`modelEfforts` 中显式配置的空列表仍表达「禁用」并保持最高优先级。空能力上报不再吞掉用户可选项。
+
+- JVM `ProviderModelEffortsTest.modelCapabilitiesAreNotExpandedBeyondTheReportedLevels`
+
 ## 本地待发队列重启后丢失
 
 2026-12-20 对照 orca `deriveQueuePauses` 复查。PurrCat 的排队消息存在 `ConversationState.queuedSubmissions`，但快照只保存消息、running 与后台任务，不保存队列；`loaded=false` 的冷启动会话不会触发常规防抖落盘，进程被杀或重启后用户排队的消息静默消失。orca 把队列、暂停标记和重开边界都写进 journal，重启后按游标恢复。

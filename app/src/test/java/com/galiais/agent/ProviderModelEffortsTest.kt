@@ -62,7 +62,11 @@ class ProviderModelEffortsTest {
     @Test fun modelCapabilitiesAreNotExpandedBeyondTheReportedLevels() {
         val limited = reported.copy(efforts = listOf("low", "medium", "high", "xhigh"))
         assertEquals(limited.efforts, provider().modelOption(limited.id, listOf(limited)).efforts)
-        assertTrue(provider().modelOption(reported.id, listOf(reported.copy(efforts = emptyList()))).efforts.isEmpty())
+        // 空列表表示能力未知：全局自定义档位应能补齐，显式禁用仍优先
+        val withCustom = provider().modelOption(reported.id, listOf(reported.copy(efforts = emptyList())), extraCustomEfforts = listOf("deep_think"))
+        assertTrue(withCustom.efforts.contains("deep_think"))
+        val disabled = provider().copy(modelEfforts = mapOf(reported.id to emptyList()))
+        assertTrue(disabled.modelOption(reported.id, listOf(reported.copy(efforts = emptyList()))).efforts.isEmpty())
     }
 
     @Test fun highestOverrideSurvivesProviderReload() {
