@@ -50,6 +50,9 @@ class ClaudeEngine(
     private val turnTtftCount = mutableMapOf<String, Int>()
     private val turnGenMsSum = mutableMapOf<String, Long>()
     private val claudeTasks = mutableMapOf<String, ClaudePlanTracker>()
+    /** Claude 目标回显（对齐 Orca claude-thread-goal）：本轮是否已有非合成模型输出、目标是否已推断完成。 */
+    private val claudeGoalModelWorked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val claudeGoalCompleted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val latestPlanFile = mutableMapOf<String, Pair<String, String>>()
     private val committedAssistantMsgIds = mutableMapOf<String, MutableSet<String>>()
     /** 追踪每个流式 API 消息里通过 content_block_start(tool_use) 提前插入的未确认工具卡（apiMsgId -> blockIdx -> toolUseId）。 */
@@ -239,6 +242,8 @@ class ClaudeEngine(
         val permissionMode: String?,
         val usage: TokenUsage?,
         val taskTracker: ClaudePlanTracker,
+        val goalSeen: Boolean = false,
+        val goal: String? = null,
     )
 
     override suspend fun load(key: ConversationKey) {
@@ -268,6 +273,7 @@ class ClaudeEngine(
                 model = if (base.model != before?.model) base.model else history.model ?: base.model,
                 permissionMode = if (base.permissionMode != before?.permissionMode) base.permissionMode else history.permissionMode ?: base.permissionMode,
                 tokenUsage = if (base.tokenUsage !== before?.tokenUsage) base.tokenUsage else history.usage ?: base.tokenUsage,
+                activeGoal = if (base.activeGoal != before?.activeGoal) base.activeGoal else if (history.goalSeen) history.goal else base.activeGoal,
             )
             selectedOptions?.applyTo(updated) ?: updated
         }
@@ -316,6 +322,8 @@ class ClaudeEngine(
             var curModel = initModel
             var curPermMode = initPermMode
             var curTokenUsage: TokenUsage? = null
+            var curGoal: String? = null
+            var goalSeen = false
 
             for ((index, message) in (prior + messages).withIndex()) {
                 showItem = index >= prior.size
@@ -405,6 +413,13 @@ class ClaudeEngine(
                                     if (isSyntheticInterruptMarkerText(txt)) {
                                         // 跳过纯合成中断/空响应占位文本（如 No response requested. / Request was aborted.）
                                     } else if (goalNotice != null) {
+                                        parseClaudeGoalChange(message, txt)?.let { change ->
+                                            goalSeen = true
+                                            curGoal = when (change.kind) {
+                                                ClaudeGoalChangeKind.ACTIVE, ClaudeGoalChangeKind.COMPLETE -> change.objective ?: curGoal
+                                                ClaudeGoalChangeKind.PAUSED, ClaudeGoalChangeKind.CLEARED -> null
+                                            }
+                                        }
                                         upsertLocal(TimelineItem.Notice(id, goalNotice))
                                     } else if (isApiErr) {
                                         if (txt.isNotBlank()) upsertLocal(TimelineItem.Notice(id, stripSoftErrorPrefix(txt).ifBlank { txt.trim() }, error = true))
@@ -514,8 +529,14 @@ class ClaudeEngine(
                         val body = message.optJSONObject("message") ?: continue
                         val content = body.opt("content")
                         val resultAgentId = extractClaudeToolUseResultAgentId(message)
-                        parseClaudeStopHookFeedback(extractClaudeUserRawText(message))?.let { reason ->
-                            upsertLocal(TimelineItem.Notice(message.str("uuid") ?: "stop-hook-hist-$index", "Stop hook 要求继续：$reason"))
+                        val rawStopText = extractClaudeUserRawText(message)
+                        val goalCheck = parseClaudeGoalCheck(rawStopText, curGoal)
+                        parseClaudeStopHookFeedback(rawStopText)?.let { reason ->
+                            if (goalCheck != null && curGoal != null) goalSeen = true
+                            upsertLocal(TimelineItem.Notice(
+                                message.str("uuid") ?: "stop-hook-hist-$index",
+                                if (goalCheck != null) "目标检查：$reason" else "Stop hook 要求继续：$reason",
+                            ))
                         }
                         claudeUserMessage(message)?.takeUnless { isSyntheticNonUserTimelineMessage(it.text) }
                             ?.let { upsertLocal(repo.restoreHistoryMessage(key, it)) }
@@ -571,6 +592,7 @@ class ClaudeEngine(
                 ),
                 tasks.steps,
                 planExplanation, localLatestPlan, curModel, curPermMode, curTokenUsage, tasks,
+                goalSeen = goalSeen, goal = curGoal,
             )
         }
     }
@@ -2316,6 +2338,29 @@ class ClaudeEngine(
         return listOf(FileDiff(filePath, existing.changes.firstOrNull()?.kind ?: "update", rendered))
     }
 
+    /** 应用 Claude `/goal` 合成回显：与 Codex `thread/goal/updated` 同口径（暂停/清除不计活跃目标）。 */
+    private fun applyClaudeGoalChange(key: ConversationKey, change: ClaudeGoalChange) {
+        when (change.kind) {
+            ClaudeGoalChangeKind.ACTIVE -> {
+                claudeGoalCompleted -= key.id
+                claudeGoalModelWorked -= key.id
+                repo.update(key) { st ->
+                    val cleaned = st.items.filterNot { it.id == "goal-complete-${key.id}" }
+                    st.copy(activeGoal = change.objective, items = cleaned)
+                }
+            }
+            ClaudeGoalChangeKind.COMPLETE -> {
+                claudeGoalCompleted += key.id
+                repo.update(key) { it.copy(activeGoal = change.objective ?: it.activeGoal) }
+            }
+            ClaudeGoalChangeKind.PAUSED, ClaudeGoalChangeKind.CLEARED -> {
+                claudeGoalCompleted -= key.id
+                claudeGoalModelWorked -= key.id
+                repo.update(key) { it.copy(activeGoal = null) }
+            }
+        }
+    }
+
     private fun handleMessage(key: ConversationKey, message: JSONObject, live: Boolean) {
         // 子代理内部的消息不进入主时间线，但直连模式仍需将其模型请求的真实 Token 逐条记入用量账本。
         val isSubagentMsg = !message.isNull("parent_tool_use_id") && message.has("parent_tool_use_id")
@@ -2844,6 +2889,9 @@ class ClaudeEngine(
                     repo.finishStreamingItems(key)
                 }
                 val body = message.optJSONObject("message") ?: return
+                if (live && body.str("model") != "<synthetic>" && !repo.state(key)?.activeGoal.isNullOrBlank()) {
+                    claudeGoalModelWorked += key.id
+                }
                 body.optJSONObject("usage")?.let { u ->
                     updateClaudeUsage(key, u)
                     if (live) recordClaudeAssistantUsage(key, body, u, isSubagent = false)
@@ -2885,6 +2933,7 @@ class ClaudeEngine(
                     return
                 }
                 claudeSyntheticGoalNotice(message)?.let { notice ->
+                    if (live) parseClaudeGoalChange(message)?.let { change -> applyClaudeGoalChange(key, change) }
                     repo.upsertItem(key, TimelineItem.Notice("goal-" + (msgUuid ?: messageId), notice))
                     return
                 }
@@ -3026,8 +3075,20 @@ class ClaudeEngine(
                             focusText = "后台任务完成，Claude 正在继续处理…")
                     }
                 }
-                if (live) parseClaudeStopHookFeedback(extractClaudeUserRawText(message))?.let { reason ->
-                    repo.upsertItem(key, TimelineItem.Notice("stop-hook-${message.str("uuid") ?: newId()}", "Stop hook 要求继续：$reason"))
+                if (live) {
+                    val rawStopText = extractClaudeUserRawText(message)
+                    val goalCheck = parseClaudeGoalCheck(rawStopText, repo.state(key)?.activeGoal)
+                    parseClaudeStopHookFeedback(rawStopText)?.let { reason ->
+                        repo.upsertItem(key, TimelineItem.Notice(
+                            "stop-hook-${message.str("uuid") ?: newId()}",
+                            if (goalCheck != null) "目标检查：$reason" else "Stop hook 要求继续：$reason",
+                        ))
+                        if (goalCheck != null && !repo.state(key)?.activeGoal.isNullOrBlank()) {
+                            // 目标检查说明目标仍在推进：撤销推断完成，等待下一次检查或完成。
+                            claudeGoalCompleted -= key.id
+                            claudeGoalModelWorked += key.id
+                        }
+                    }
                 }
                 claudeUserMessage(message)?.takeUnless { isSyntheticNonUserTimelineMessage(it.text) }
                     ?.let { u ->
@@ -3272,6 +3333,18 @@ class ClaudeEngine(
                     }
                 }
                 if (live) {
+                    val goalWorked = claudeGoalModelWorked.remove(key.id) == true
+                    val activeGoal = repo.state(key)?.activeGoal?.takeIf { it.isNotBlank() }
+                    val goalCompletedBefore = key.id in claudeGoalCompleted
+                    val terminalOk = message.optString("subtype") == "success" && !message.optBoolean("is_error") &&
+                        message.str("terminal_reason").let { it.isNullOrBlank() || it == "completed" }
+                    val backgroundLive = repo.state(key)?.backgroundTasks.orEmpty().any { it.status == "running" || it.status == "in_progress" }
+                    if (goalWorked && activeGoal != null && !failed && !isInterrupted && terminalOk && !backgroundLive &&
+                        !goalCompletedBefore && repo.state(key)?.paused != true) {
+                        // Claude 不直接回显「目标完成」：干净结束的模型轮次且无后台任务在跑时推断完成（对齐 Orca）。
+                        claudeGoalCompleted += key.id
+                        repo.upsertItem(key, TimelineItem.Notice("goal-complete-${key.id}", "目标已完成：$activeGoal"))
+                    }
                     networkRetryCounts.remove(key.id)
                     failureRetryCounts.remove(key.id)
                     authStoppedSessions.remove(key.id)
@@ -4014,6 +4087,7 @@ class ClaudeEngine(
         msgStartedAt.clear(); msgFirstTokenAt.clear(); msgLastTokenAt.clear(); msgTimingById.clear(); turnBilledMsgIds.clear()
         turnTtftSum.clear(); turnTtftCount.clear(); turnGenMsSum.clear()
         claudeTasks.clear(); latestPlanFile.clear(); committedAssistantMsgIds.clear()
+        claudeGoalModelWorked.clear(); claudeGoalCompleted.clear()
         lastRunIdByTask.clear(); taskBackgroundedById.clear(); taskToolUseIdByTask.clear()
         streamToolIdsByBlock.clear(); blockIdTrackers.clear(); streamToolPreviews.clear()
         uncommittedStreamMsgIds.clear(); claudeUuidToItemIds.clear()

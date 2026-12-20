@@ -22,6 +22,14 @@
 - JVM `NetworkResilienceTest.htmlProxyPagesAreRetriedUnlessTheyAreSignInFailures` `NetworkResilienceTest.deterministicFailuresSkipFailureRetries` `AgentProtocolAdaptationTest.claudeAuthRetryStopsBlindAuthLoops` `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows` `AgentProtocolAdaptationTest.claudeHookOutcomeNoticesExplainBlockedPrompts` `AgentProtocolAdaptationTest.claudeAbortedTerminalReasonsAreUserStopsNotFailures` `AgentProtocolAdaptationTest.compactionBoundaryReadsLiveAndSavedShapes` `AgentProtocolAdaptationTest.claudeModelFallbackBlockIsVisible` `AgentProtocolAdaptationTest.uncheckedClaudeActionsAreWarningsNotFailures` `AgentProtocolAdaptationTest.taskNotificationFramesAreNotUserMessagesAndCanStartTurns` `AgentProtocolAdaptationTest.localCommandOutputAndCommandMessagesBecomeReadableRows` `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState` `AgentProtocolAdaptationTest.claudeSessionListMergesCrossWorkspaceRecords` `AgentProtocolAdaptationTest.codexRenameRetriesOnEmptyRollout` `AgentProtocolAdaptationTest.codexAuthFailureDetectedOnlyForUnauthorizedOr401` `AgentProtocolAdaptationTest.stopHookFeedbackBecomesStatusRow` `AgentProtocolAdaptationTest.claudeExternalAuthDetectedFromApiKeySource`
 - Node `tools/self-test.mjs`
 
+## Claude 目标回显只显示状态行不维护目标状态
+
+2026-12-20 对照 orca claude-thread-goal 与 codex-goal-journal-rows 复查。Codex 通过 `thread/goal/updated` 事件直接维护目标锚点；Claude CLI 没有该 RPC，只通过 `model="<synthetic>"` 助手回显 `Goal set/active/paused/cleared/complete`，旧实现只把它转成状态行，不写 `activeGoal`，也不推断完成。于是「目标」胶囊不显示、Stop hook 的目标检查反馈无法区分普通 hook、历史回放后目标状态丢失，用户既看不到当前目标，也看不到目标完成。
+
+新增 `parseClaudeGoalChange` 按 Orca 语义解析 set/active/paused/cleared/complete（active 尾部 `(n turns)` / `(not yet evaluated)` 剥掉），实时与历史回放都更新 `ConversationState.activeGoal`；目标检查的 Stop hook 反馈按当前目标标签匹配并转成「目标检查」状态行，超长目标按 500 字符截断带 `… [+N chars]`，避免复合反馈误判。目标完成在干净成功的模型轮次、无后台任务且非暂停时推断一次，写一行「目标已完成」并保留目标，防止重复推断；暂停/中断/清除同步撤销推断完成状态。
+
+- JVM `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows`
+
 ## 会话链接 id 污染与目录大小索引
 
 2026-12-19 复查。消息里的会话链接后紧跟中文正文时，解析把正文吞进会话 id，打开报 `invalid thread id`；失败页入栈后返回也回不到原会话。Codex 线程 id 夹带反引号或 `urn:uuid:` 前缀时整次 RPC 被拒。文件列表不显示目录大小，只能进入后用 du 类工具，proot 内全盘扫描 79 万文件需 278 秒。

@@ -2583,7 +2583,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             }
             update(key) { st ->
                 val trimmed = st.items.filterNot { item ->
-                    item.id == "paused-${key.id}" || (item is TimelineItem.Notice && !item.error && item.text.trim() == "已中断")
+                    item.id == "paused-${key.id}" || item.id == "goal-complete-${key.id}" ||
+                        (item is TimelineItem.Notice && !item.error && item.text.trim() == "已中断")
                 }
                 st.copy(
                     running = false,

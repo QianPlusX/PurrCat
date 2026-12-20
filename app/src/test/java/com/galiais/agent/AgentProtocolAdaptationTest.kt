@@ -10,6 +10,9 @@ import com.galiais.agent.engine.isClaudeMissingConversation
 import com.galiais.agent.engine.claudeAuthRetryStatus
 import com.galiais.agent.engine.isClaudeExternalAuth
 import com.galiais.agent.engine.claudeSyntheticGoalNotice
+import com.galiais.agent.engine.ClaudeGoalChangeKind
+import com.galiais.agent.engine.parseClaudeGoalChange
+import com.galiais.agent.engine.parseClaudeGoalCheck
 import com.galiais.agent.engine.formatClaudeHookOutcomeNotice
 import com.galiais.agent.engine.isClaudeAbortedTerminalReason
 import com.galiais.agent.engine.mergeClaudeSessionList
@@ -449,9 +452,33 @@ class AgentProtocolAdaptationTest {
         assertEquals("目标进行中：修复登录问题 (3 turns)", claudeSyntheticGoalNotice(synthetic("Goal active: 修复登录问题 (3 turns)")))
         assertEquals("目标已暂停", claudeSyntheticGoalNotice(synthetic("Goal paused: 修复登录问题")))
         assertNull(claudeSyntheticGoalNotice(synthetic("普通助手回答")))
+        assertEquals("目标已完成：修复登录问题", claudeSyntheticGoalNotice(synthetic("Goal complete: 修复登录问题")))
         // 非合成模型即使文本相同也按正常回答处理。
         assertNull(claudeSyntheticGoalNotice(org.json.JSONObject().put("message", org.json.JSONObject()
             .put("model", "claude-sonnet-5-5").put("content", org.json.JSONArray().put(org.json.JSONObject().put("type", "text").put("text", "Goal set: x"))))))
+
+        // 目标回显状态（对齐 Orca claude-thread-goal）：set/active 为活跃，cleared/paused 清空，complete 保留目标。
+        val set = parseClaudeGoalChange(synthetic("Goal set: 修复登录问题"))!!
+        assertEquals(ClaudeGoalChangeKind.ACTIVE, set.kind)
+        assertEquals("修复登录问题", set.objective)
+        val active = parseClaudeGoalChange(synthetic("Goal active: 修复登录问题 (3 turns)"))!!
+        assertEquals(ClaudeGoalChangeKind.ACTIVE, active.kind)
+        assertEquals("修复登录问题", active.objective)
+        assertEquals("修复登录问题", parseClaudeGoalChange(synthetic("Goal active: 修复登录问题 (not yet evaluated)"))!!.objective)
+        assertEquals(ClaudeGoalChangeKind.CLEARED, parseClaudeGoalChange(synthetic("No goal set"))!!.kind)
+        assertEquals(ClaudeGoalChangeKind.CLEARED, parseClaudeGoalChange(synthetic("Goal cleared after an unrecoverable error (boom)"))!!.kind)
+        assertEquals(ClaudeGoalChangeKind.PAUSED, parseClaudeGoalChange(synthetic("Goal paused: 修复登录问题"))!!.kind)
+        assertEquals(ClaudeGoalChangeKind.COMPLETE, parseClaudeGoalChange(synthetic("Goal complete: 修复登录问题"))!!.kind)
+        assertNull(parseClaudeGoalChange(synthetic("普通助手回答")))
+
+        // Stop hook 目标检查：标签必须与当前目标一致，复合反馈不算。
+        assertEquals("Still no banana.",
+            parseClaudeGoalCheck("Stop hook feedback:\n[watch for banana]: Still no banana.", "watch for banana"))
+        assertNull(parseClaudeGoalCheck("Stop hook feedback:\n[other]: x", "watch for banana"))
+        assertNull(parseClaudeGoalCheck("Stop hook feedback:\n[watch for banana]: one\n[other]: two", "watch for banana"))
+        val longGoal = "g".repeat(600)
+        assertEquals("reason", parseClaudeGoalCheck(
+            "Stop hook feedback:\n[" + "g".repeat(500) + "… [+100 chars]]: reason", longGoal))
     }
 
     @Test

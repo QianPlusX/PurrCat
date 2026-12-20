@@ -211,26 +211,90 @@ internal fun parseClaudeCompactionBoundary(message: JSONObject): ClaudeCompactio
 internal fun isClaudeAbortedTerminalReason(reason: String?): Boolean =
     reason?.trim()?.lowercase() in setOf("aborted_streaming", "aborted_tools")
 
-/**
- * Claude `/goal` 的合成回复（`model="<synthetic>"`）转成状态行，避免显示成助手气泡。
- * [text] 为空时从消息 content 拼接。
- */
-internal fun claudeSyntheticGoalNotice(message: JSONObject, text: String? = null): String? {
+private fun claudeSyntheticGoalText(message: JSONObject, text: String? = null): String? {
     val body = message.optJSONObject("message") ?: return null
     if (body.str("model") != "<synthetic>") return null
     val bodyText = text ?: body.arr("content").objects()
         .filter { it.optString("type") == "text" }
         .joinToString("") { it.optString("text") }
-    val clean = bodyText.trim()
-    if (clean.isEmpty()) return null
+    return bodyText.trim().takeIf { it.isNotEmpty() }
+}
+
+/**
+ * Claude `/goal` 的合成回复（`model="<synthetic>"`）转成状态行，避免显示成助手气泡。
+ * [text] 为空时从消息 content 拼接。
+ */
+internal fun claudeSyntheticGoalNotice(message: JSONObject, text: String? = null): String? {
+    val clean = claudeSyntheticGoalText(message, text) ?: return null
     return when {
         clean.startsWith("Goal set: ") -> "已设置目标：" + clean.removePrefix("Goal set: ").trim()
         clean.startsWith("Goal cleared") -> "目标已清除"
         clean.startsWith("No goal set") -> "当前没有目标"
         clean.startsWith("Goal active: ") -> "目标进行中：" + clean.removePrefix("Goal active: ").trim()
         clean.startsWith("Goal paused") -> "目标已暂停"
+        clean.startsWith("Goal complete: ") -> "目标已完成：" + clean.removePrefix("Goal complete: ").trim()
         else -> null
     }
+}
+
+internal enum class ClaudeGoalChangeKind { ACTIVE, PAUSED, CLEARED, COMPLETE }
+
+internal data class ClaudeGoalChange(val kind: ClaudeGoalChangeKind, val objective: String? = null)
+
+private val CLAUDE_GOAL_ACTIVE_TURNS_SUFFIX = Regex("""\s+\((?:not yet evaluated|\d+ turns?)\)$""")
+
+/**
+ * Claude CLI 的 `/goal` 只通过合成回复回显目标状态（对齐 Orca claude-thread-goal）：
+ * `Goal set: X`、`Goal active: X (n turns)`、`Goal cleared…`/`No goal set`、`Goal paused`、`Goal complete: X`。
+ * 返回 null 表示不是目标回显。
+ */
+internal fun parseClaudeGoalChange(message: JSONObject, text: String? = null): ClaudeGoalChange? {
+    val clean = claudeSyntheticGoalText(message, text) ?: return null
+    return when {
+        clean.startsWith("Goal set: ") -> {
+            val objective = clean.removePrefix("Goal set: ").trim()
+            objective.takeIf { it.isNotEmpty() }?.let { ClaudeGoalChange(ClaudeGoalChangeKind.ACTIVE, it) }
+        }
+        clean.startsWith("Goal active: ") -> {
+            val objective = clean.removePrefix("Goal active: ")
+                .replace(CLAUDE_GOAL_ACTIVE_TURNS_SUFFIX, "").trim()
+            objective.takeIf { it.isNotEmpty() }?.let { ClaudeGoalChange(ClaudeGoalChangeKind.ACTIVE, it) }
+        }
+        clean.startsWith("Goal complete: ") -> {
+            val objective = clean.removePrefix("Goal complete: ").trim()
+            ClaudeGoalChange(ClaudeGoalChangeKind.COMPLETE, objective.takeIf { it.isNotEmpty() })
+        }
+        clean.startsWith("Goal cleared") || clean.startsWith("No goal set") ->
+            ClaudeGoalChange(ClaudeGoalChangeKind.CLEARED)
+        clean.startsWith("Goal paused") -> {
+            val objective = clean.removePrefix("Goal paused").trimStart(':', '：', ' ').trim()
+            ClaudeGoalChange(ClaudeGoalChangeKind.PAUSED, objective.takeIf { it.isNotEmpty() })
+        }
+        else -> null
+    }
+}
+
+/**
+ * 目标检查的 Stop hook 反馈：`Stop hook feedback:\n[<目标>]: <原因>`（超长目标按 Orca 截断为 500 字符并带 `… [+N chars]`）。
+ * 只有标签与当前目标一致、且不是多命令复合反馈时才算目标检查。
+ */
+internal fun parseClaudeGoalCheck(text: String?, activeGoal: String?): String? {
+    val goal = activeGoal?.trim().orEmpty()
+    val raw = text?.replace("\r\n", "\n")?.trim().orEmpty()
+    if (goal.isEmpty() || !raw.startsWith("Stop hook feedback:")) return null
+    val shortened = goal.take(500)
+    val labels = buildList {
+        add(goal)
+        if (shortened.length < goal.length) add("$shortened… [+${goal.length - shortened.length} chars]")
+    }
+    for (label in labels) {
+        val prefix = "Stop hook feedback:\n[$label]: "
+        if (!raw.startsWith(prefix)) continue
+        val reason = raw.removePrefix(prefix).trim()
+        if (reason.isEmpty() || Regex("""\n\[[^\n]+\]: """).containsMatchIn(reason)) return null
+        return reason.take(2000)
+    }
+    return null
 }
 
 /**
