@@ -2799,6 +2799,8 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   assert.ok(claudeHostSrc.includes("const historySnapshots = new Map()"), "claude-host must cache history per session, not in a single global slot");
   assert.ok(claudeHostSrc.includes("historyTranscriptSignature"), "claude-host must invalidate the history snapshot by transcript signature");
   assert.ok(claudeHostSrc.includes("entry.signature !== historyTranscriptSignature(id, dir)"), "claude-host must re-read history when the transcript changed");
+  // 输入队列在已有等待者时必须交付消息本体；传出整项包装会让 CLI 收到 {"value":{...}} 并静默忽略首轮。
+  assert.ok(claudeHostSrc.includes("resolveNext({value: entry.value, done: false})"), "claude-host must deliver the bare message to SDK stream input");
   // 权限模式被 Claude 拒绝时按阶梯降级（对齐 orca claude-permission-mode-ladder），不得整次失败。
   assert.ok(claudeHostSrc.includes("function claudePermissionModeLadder(mode)"), "claude-host must fall back to an allowed permission mode");
   assert.ok(claudeHostSrc.includes("function claudePermissionModeRefusal(error, step)"), "claude-host must classify a permission refusal");

@@ -249,7 +249,10 @@ function inputQueue() {
       // 返回 Promise：在 SDK 迭代器真正取走消息后 resolve，关闭时 reject（用于发送确认）。
       return new Promise((resolve, reject) => {
         const entry = {value, resolve, reject};
-        if (wake) { const resolveNext = wake; wake = undefined; resolveNext({value: entry, done: false}); take(entry); }
+        if (wake) { const resolveNext = wake; wake = undefined;
+          // 必须交付消息本体：SDK streamInput 把解析值直接 JSON 写给 CLI。
+          // 早先这里传出 {value: entry} 整项包装，CLI 收到 {"value":{type:"user",...}} 后忽略，首轮永不响应。
+          resolveNext({value: entry.value, done: false}); take(entry); }
         else values.push(entry);
       });
     },

@@ -46,6 +46,14 @@
 
 - JVM `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState`
 
+## Claude 首轮提示词被输入队列包装导致 CLI 静默不响应
+
+2026-12-21 复现（`073e60b` 于 12-17 引入）。`claude-host` 的 `inputQueue.push()` 在「已有等待者」分支把整项 `{value: entry, resolve, reject}` 交出去；SDK 的 `streamPrompt` 会把解析值直接 JSON 写给 CLI，于是 stdin 收到 `{"value":{type:"user",...}}`。CLI 不认识这个形状，静默忽略：`turn/start` 正常返回 messageId、会话 `busy=true`，但永远没有 `assistant`/`result` 帧，界面卡在「运行中」。裸 CLI 直接喂同样消息一切正常，所以故障只在 host 到 SDK 这一段——必须分层隔离复现才能定位。
+
+`resolveNext` 一律交付 `entry.value`（与「无等待者入队 + `next()` 取出」分支同形）。队列验证靠 `tools/self-test.mjs` 的源码契约断言与 `tools/test-super-agent-clis.mjs` 的真 CLI 端到端。
+
+- Node `tools/self-test.mjs`
+
 ## 权限卡片展示文本夹带 ANSI 乱码
 
 2026-12-20 对照 orca `claude-permission-presentation` 复查。Claude 通过 can_use_tool 传来的 `title`/`displayName`/`description`/`decisionReason`/`blockedPath`/`matchedAskRule` 可能夹带 ANSI 转义和终端控制字符（来自 hook 或 CLI 提示），旧实现原样塞进审批卡片，卡片里出现 `[]` 等乱码。
