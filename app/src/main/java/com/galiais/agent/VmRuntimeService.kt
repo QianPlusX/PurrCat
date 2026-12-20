@@ -27,6 +27,7 @@ import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.island.DynamicIslandNotificationAdapter
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.RUNTIME_MODE_ROOT
+import com.galiais.agent.engine.runtimeSelfHealWanted
 import com.galiais.agent.engine.WorkspaceArchive
 import org.json.JSONObject
 import java.io.File
@@ -1343,65 +1344,78 @@ class VmRuntimeService : Service() {
                     }
                 }
             }
-            // 保活模式下若 Agent Hub 意外闪断，自动执行一次有界静默重连（对接 guest-mux 自愈），无需用户手动重启环境
-            if (settings.keepRuntimeOnExit && state == "ready" && !maintaining && hubAutoHealing.compareAndSet(false, true)) {
+            // 运行环境目标仍在运行时（前台保活、常驻待命或目标状态仍为 running），Agent Hub 意外闪断
+            // 自动执行有界静默重连（对接 guest-mux 自愈），无需用户手动重启环境
+            if (shouldSelfHeal() && state == "ready" && !maintaining && hubAutoHealing.compareAndSet(false, true)) {
                 val mode = activeMode
                 val proot = mode == RUNTIME_MODE_PROOT
                 update(state, "Agent 服务正在自动重连…", progress = progress)
                 worker.execute {
-                    try {
-                        Thread.sleep(1500L)
-                        if (stopping.get() || destroyed.get() || state != "ready") {
-                            hubAutoHealing.set(false)
-                            return@execute
-                        }
-                        val hubConnection = synchronized(processLock) {
-                            if (stopping.get() || destroyed.get()) {
+                    var lastError = reason
+                    for (attempt in 1..5) {
+                        try {
+                            if (attempt == 1) Thread.sleep(1500L) else Thread.sleep(3000L)
+                            if (stopping.get() || destroyed.get() || state != "ready" || !shouldSelfHeal()) {
                                 hubAutoHealing.set(false)
                                 return@execute
                             }
-                            CliRpcConnection(
-                                this@VmRuntimeService,
-                                { engineEvent("agent-hub", it) },
-                                ::hubDisconnected,
-                                if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh",
-                                mode,
-                            ).also { agentHub = it }
-                        }
-                        val info = hubConnection.start()
-                        if (stopping.get() || destroyed.get() || state != "ready") {
-                            synchronized(processLock) {
-                                if (agentHub === hubConnection) agentHub = null
+                            val hubConnection = synchronized(processLock) {
+                                if (stopping.get() || destroyed.get()) {
+                                    hubAutoHealing.set(false)
+                                    return@execute
+                                }
+                                CliRpcConnection(
+                                    this@VmRuntimeService,
+                                    { engineEvent("agent-hub", it) },
+                                    ::hubDisconnected,
+                                    if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh",
+                                    mode,
+                                ).also { agentHub = it }
                             }
-                            runCatching { hubConnection.close() }
-                            hubAutoHealing.set(false)
-                            return@execute
-                        }
-                        main.post {
-                            if (!stopping.get() && !destroyed.get() && state == "ready" && agentHub === hubConnection) {
-                                engineInfo = engineInfo?.let { JSONObject(it).put("agentHub", info).toString() }
-                                broadcastPowerStateToMux()
-                                scheduleAsyncRootHardening(mode)
-                                update("ready", if (proot) "PRoot 前台保活已恢复" else "Root 系统保活已恢复", progress = 1f)
-                                // 通知客户端重新连接成功：清掉断线标记并刷新会话与列表，避免恢复后仍显示已断开。
-                                engineEvent("agent-hub", JSONObject().put("method", "hub/reconnected")
-                                    .put("params", JSONObject().put("message", "外部 Agent 服务已重新连接")))
-                            } else {
+                            val info = hubConnection.start()
+                            if (stopping.get() || destroyed.get() || state != "ready") {
                                 synchronized(processLock) {
                                     if (agentHub === hubConnection) agentHub = null
                                 }
-                                worker.execute { runCatching { hubConnection.close() } }
+                                runCatching { hubConnection.close() }
+                                hubAutoHealing.set(false)
+                                return@execute
                             }
-                            hubAutoHealing.set(false)
-                        }
-                    } catch (_: Exception) {
-                        main.post {
+                            main.post {
+                                if (!stopping.get() && !destroyed.get() && state == "ready" && agentHub === hubConnection) {
+                                    engineInfo = engineInfo?.let { JSONObject(it).put("agentHub", info).toString() }
+                                    broadcastPowerStateToMux()
+                                    scheduleAsyncRootHardening(mode)
+                                    update("ready", if (proot) "PRoot 前台保活已恢复" else "Root 系统保活已恢复", progress = 1f)
+                                    // 通知客户端重新连接成功：清掉断线标记并刷新会话与列表，避免恢复后仍显示已断开。
+                                    engineEvent("agent-hub", JSONObject().put("method", "hub/reconnected")
+                                        .put("params", JSONObject().put("message", "外部 Agent 服务已重新连接")))
+                                } else {
+                                    synchronized(processLock) {
+                                        if (agentHub === hubConnection) agentHub = null
+                                    }
+                                    worker.execute { runCatching { hubConnection.close() } }
+                                }
+                                hubAutoHealing.set(false)
+                            }
+                            return@execute
+                        } catch (error: Exception) {
+                            lastError = error.message ?: reason
+                            android.util.Log.w("VmRuntimeService", "Agent 服务自动重连第 $attempt 次失败：$lastError")
                             agentHub = null
-                            hubAutoHealing.set(false)
-                            engineInfo = engineInfo?.let { JSONObject(it).put("agentHub", JSONObject().put("error", reason)).toString() }
-                            engineEvent("agent-hub", JSONObject().put("method", "hub/disconnected").put("params", JSONObject().put("message", reason)))
-                            update(state, "外部 Agent 服务已断开 · $reason。请重启运行环境", progress = progress)
+                            if (attempt < 5 && (stopping.get() || destroyed.get() || state != "ready" || !shouldSelfHeal())) {
+                                hubAutoHealing.set(false)
+                                return@execute
+                            }
                         }
+                    }
+                    main.post {
+                        agentHub = null
+                        hubAutoHealing.set(false)
+                        if (stopping.get() || destroyed.get() || state != "ready") return@post
+                        engineInfo = engineInfo?.let { JSONObject(it).put("agentHub", JSONObject().put("error", lastError)).toString() }
+                        engineEvent("agent-hub", JSONObject().put("method", "hub/disconnected").put("params", JSONObject().put("message", lastError)))
+                        update(state, "外部 Agent 服务已断开 · $lastError。请重启运行环境", progress = progress)
                     }
                 }
                 return@post
@@ -1418,8 +1432,15 @@ class VmRuntimeService : Service() {
      * ConversationRepository 重开受影响会话并续跑。失败自动重试，最多 5 次、间隔 5 秒；
      * 全部耗尽才提示用户手动重新加载。
      */
+    /**
+     * 运行环境是否仍应保持自愈：前台/系统保活、常驻待命，或用户目标状态仍为 running
+     * （与 START_STICKY 及系统杀进程后的自动恢复口径一致；手动停止会写 stopped/standby）。
+     */
+    private fun shouldSelfHeal(): Boolean =
+        runtimeSelfHealWanted(settings.keepRuntimeOnExit, settings.residentStandby, readTargetState())
+
     private fun autoReconnectEngine(id: String, reason: String) {
-        if (!settings.keepRuntimeOnExit || state != "ready" || stopping.get() || destroyed.get() || maintaining) return
+        if (!shouldSelfHeal() || state != "ready" || stopping.get() || destroyed.get() || maintaining) return
         if (!engineAutoReconnecting.add(id)) return
         update(state, "$id 引擎已断开，正在自动重连…", progress = progress)
         worker.execute {

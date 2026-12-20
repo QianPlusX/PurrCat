@@ -851,6 +851,14 @@ internal fun computeAgentRetryDelayMs(attemptIndex: Int): Long =
 internal fun runtimeRecoveryBackoffMs(attempt: Int): Long =
     (2_000L shl (attempt.coerceIn(1, 6) - 1)).coerceAtMost(60_000L)
 
+/**
+ * 运行环境是否仍应自愈（Agent Hub / 引擎闪断后自动重连）：
+ * 前台/系统保活、常驻待命，或用户目标状态仍为 running。
+ * 手动停止会写 stopped/standby，因此无需单独的手动标记。
+ */
+internal fun runtimeSelfHealWanted(keepRuntimeOnExit: Boolean, residentStandby: Boolean, targetState: String?): Boolean =
+    keepRuntimeOnExit || residentStandby || targetState == "running"
+
 internal fun formatAgentNetworkReason(raw: String?): String {
     val s = raw?.trim().orEmpty()
     val lower = s.lowercase()

@@ -22,6 +22,7 @@ import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.collectClaudeRetractedMessageUuids
 import com.galiais.agent.engine.computeAgentRetryDelayMs
 import com.galiais.agent.engine.runtimeRecoveryBackoffMs
+import com.galiais.agent.engine.runtimeSelfHealWanted
 import com.galiais.agent.engine.deduplicateTurnReasoningAndReplies
 import com.galiais.agent.engine.discardUncommittedTurnStepItems
 import com.galiais.agent.engine.evictClaudeAbandonedStreamBlocks
@@ -302,6 +303,14 @@ class NetworkResilienceTest {
         assertEquals(60_000L, runtimeRecoveryBackoffMs(6))
         assertEquals(60_000L, runtimeRecoveryBackoffMs(99))
         assertEquals(2_000L, runtimeRecoveryBackoffMs(0))
+
+        // Agent Hub/引擎闪断后的自愈口径与运行环境保活一致：目标仍为 running 时即使关闭前台保活也要自愈；手动停止后不再自愈
+        assertTrue(runtimeSelfHealWanted(true, false, "stopped"))
+        assertTrue(runtimeSelfHealWanted(false, true, "standby"))
+        assertTrue(runtimeSelfHealWanted(false, false, "running"))
+        assertFalse(runtimeSelfHealWanted(false, false, "stopped"))
+        assertFalse(runtimeSelfHealWanted(false, false, "standby"))
+        assertFalse(runtimeSelfHealWanted(false, false, null))
     }
 
     @Test

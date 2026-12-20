@@ -46,6 +46,14 @@
 
 - Node `tools/self-test.mjs`
 
+## 关闭前台保活后 Agent Hub 闪断不自愈
+
+2026-12-20 复查。运行环境的目标状态为 `running`（普通启动即可）时，`START_STICKY` 与系统杀进程后的自动恢复已经不再依赖 `keepRuntimeOnExit`；但 `VmRuntimeService.hubDisconnected` 的自动重连和 `autoReconnectEngine` 仍以 `keepRuntimeOnExit` 为前提。用户关闭前台保活后，Agent Hub 或引擎闪断会直接把界面置成「请重启运行环境」，没有任何自愈，只能手动重开。
+
+把自愈口径与保活口径统一为 `runtimeSelfHealWanted`：前台保活、常驻待命，或目标状态仍为 `running` 都要自愈；手动停止会写 `stopped`/`standby`，因此无需额外标记。Agent Hub 重连改为最多 5 次有界重试（首次 1.5 秒、后续 3 秒），耗尽才广播 `hub/disconnected`；运行环境已停止时不再在迟到回调里改状态文案。
+
+- JVM `NetworkResilienceTest.runtimeRecoveryBackoffDoublesAndCapsAtOneMinute`
+
 ## 运行环境被杀后执行中的会话静默显示已结束
 
 2026-12-20 对照 orca `agent-session-resume-marker` / `resumeRecordFromStatus` 复查。会话快照会持久化 `running=true`，但运行环境意外停止、重启或进程被杀后没有任何一方把它改成可续跑状态：界面停在「执行中」，随后被离线重置静默改成已结束，用户既看不到原因，也没有一键「继续」；冷启动若快照仍标记执行中，同样没有续跑入口（Orca 在退出、更新和崩溃后都会给 resume 提示）。
