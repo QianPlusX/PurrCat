@@ -909,6 +909,74 @@ internal fun shouldParkNetworkRetry(
     errorDetail: String,
 ): Boolean = !userInterrupted && runtimeReady && isRetryableAgentNetworkError(errorDetail)
 
+/** 系统网络回调观测值；`reachable` 已按 connected 归一。 */
+internal data class NetworkObservation(
+    val connected: Boolean,
+    val reachable: Boolean,
+    val type: String?,
+    val ipv4: String? = null,
+)
+
+internal enum class NetworkRevival { Baseline, Changed, Duplicate }
+
+internal const val UNKNOWN_IPV4 = "0.0.0.0"
+internal const val UNKNOWN_IP_NUDGE_INTERVAL_MS = 60_000L
+
+/**
+ * 对齐 Orca connectivity-revival-triggers：Android 默认网络回调会用相同元组重复上报
+ * （onCapabilitiesChanged 每约 5 秒一次），原地重复不得触发半开探活与配置重同步。
+ * 仅在连通性恢复、类型/可达性变化或活跃 IPv4 变化时返回 [NetworkRevival.Changed]；
+ * 无 IPv4（如 IPv6-only 蜂窝）时按 60 秒节流。
+ */
+internal class NetworkRevivalDetector(
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private var previous: NetworkObservation? = null
+    private var lastIp: String? = null
+    private var lastUnknownIpNudgeAt: Long? = null
+
+    fun note(state: NetworkObservation): NetworkRevival {
+        val next = state.copy(reachable = state.connected && state.reachable)
+        val prev = previous
+        previous = next
+        if (!next.connected) {
+            lastIp = null
+            lastUnknownIpNudgeAt = null
+            return NetworkRevival.Duplicate
+        }
+        if (prev == null) {
+            lastUnknownIpNudgeAt = nowMs()
+            syncIp(next.ipv4, nudgeOnChange = false)
+            return NetworkRevival.Baseline
+        }
+        if (!prev.connected || (next.reachable && !prev.reachable) || next.type != prev.type) {
+            lastIp = null
+            lastUnknownIpNudgeAt = nowMs()
+            syncIp(next.ipv4, nudgeOnChange = false)
+            return NetworkRevival.Changed
+        }
+        return if (syncIp(next.ipv4, nudgeOnChange = true)) NetworkRevival.Changed else NetworkRevival.Duplicate
+    }
+
+    private fun syncIp(ip: String?, nudgeOnChange: Boolean): Boolean {
+        if (ip.isNullOrEmpty()) return false
+        if (ip == UNKNOWN_IPV4) {
+            lastIp = UNKNOWN_IPV4
+            val now = nowMs()
+            val last = lastUnknownIpNudgeAt
+            if (nudgeOnChange && (last == null || now < last || now - last >= UNKNOWN_IP_NUDGE_INTERVAL_MS)) {
+                lastUnknownIpNudgeAt = now
+                return true
+            }
+            return false
+        }
+        lastUnknownIpNudgeAt = null
+        val changed = lastIp != null && ip != lastIp
+        lastIp = ip
+        return nudgeOnChange && changed
+    }
+}
+
 /**
  * 统一跨引擎网络恢复门控：系统网络回调、代理变化或前台恢复时调用 [notifyRecovered]，
  * 立即唤醒正在等待断网恢复的 Codex / Claude Code 等原生引擎重试协程。

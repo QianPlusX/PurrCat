@@ -10,7 +10,10 @@ import com.galiais.agent.engine.FAILURE_CONTINUATION_PROMPT
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.MAX_AGENT_FAILURE_RETRIES
 import com.galiais.agent.engine.NETWORK_CONTINUATION_PROMPT
+import com.galiais.agent.engine.NetworkObservation
 import com.galiais.agent.engine.NetworkRecoveryGate
+import com.galiais.agent.engine.NetworkRevival
+import com.galiais.agent.engine.NetworkRevivalDetector
 import com.galiais.agent.engine.shouldParkNetworkRetry
 import com.galiais.agent.engine.isDeterministicAgentFailure
 import com.galiais.agent.engine.TimelineItem
@@ -66,6 +69,44 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicBoolean
 
 class NetworkResilienceTest {
+
+    @Test
+    fun networkRevivalDetectorIgnoresRepeatedTuplesAndNudgesRealChanges() {
+        var clock = 1_000_000L
+        val detector = NetworkRevivalDetector { clock }
+        fun note(connected: Boolean, reachable: Boolean, type: String?, ip: String?) =
+            detector.note(NetworkObservation(connected, reachable, type, ip))
+
+        // Android 对同一网络元组每约 5 秒重复上报，首次为基线，其余不得触发恢复探测
+        assertEquals(NetworkRevival.Baseline, note(true, true, "wifi", "192.168.1.42"))
+        for (i in 0 until 16) assertEquals(NetworkRevival.Duplicate, note(true, true, "wifi", "192.168.1.42"))
+        clock += 5_000
+        assertEquals(NetworkRevival.Duplicate, note(true, true, "wifi", "192.168.1.42"))
+        // 活跃 IPv4 变化说明路径变了
+        assertEquals(NetworkRevival.Changed, note(true, true, "wifi", "100.64.1.2"))
+        assertEquals(NetworkRevival.Duplicate, note(true, true, "wifi", "100.64.1.2"))
+        // 断开后再联网、网络类型切换都算恢复
+        assertEquals(NetworkRevival.Duplicate, note(false, false, null, null))
+        assertEquals(NetworkRevival.Changed, note(true, true, "cellular", "10.0.5.19"))
+        // 无 IPv4 的蜂窝首次提醒，之后同元组只在 60 秒节流窗口结束后再提醒
+        assertEquals(NetworkRevival.Changed, note(true, true, "cellular", "0.0.0.0"))
+        clock += 5_000
+        assertEquals(NetworkRevival.Duplicate, note(true, true, "cellular", "0.0.0.0"))
+        clock += 60_000
+        assertEquals(NetworkRevival.Changed, note(true, true, "cellular", "0.0.0.0"))
+        clock += 5_000
+        assertEquals(NetworkRevival.Duplicate, note(true, true, "cellular", "0.0.0.0"))
+        // 系统时钟回拨时不压制提醒
+        clock -= 30_000
+        assertEquals(NetworkRevival.Changed, note(true, true, "cellular", "0.0.0.0"))
+
+        // 强制门户解除（可达性恢复）要提醒；可达性丢失本身不提醒
+        val portal = NetworkRevivalDetector { clock }
+        assertEquals(NetworkRevival.Baseline, portal.note(NetworkObservation(true, false, "wifi", "192.168.1.5")))
+        assertEquals(NetworkRevival.Duplicate, portal.note(NetworkObservation(true, false, "wifi", "192.168.1.5")))
+        assertEquals(NetworkRevival.Changed, portal.note(NetworkObservation(true, true, "wifi", "192.168.1.5")))
+        assertEquals(NetworkRevival.Duplicate, portal.note(NetworkObservation(true, true, "wifi", "192.168.1.5")))
+    }
 
     @Test
     fun classifiesRetryableNetworkAndStreamErrors() {

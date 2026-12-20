@@ -8,7 +8,9 @@ import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Proxy
+import java.net.Inet4Address
 import androidx.core.content.ContextCompat
 import com.galiais.agent.newId
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -236,6 +238,7 @@ class AgentHubController(val repo: ConversationRepository) {
     val systemProxy: StateFlow<String?> = systemProxyFlow.asStateFlow()
     private var syncedNetwork: String? = null
     private var projectedNetwork: String? = null
+    private val networkRevival = NetworkRevivalDetector()
     private data class InstallAttempt(
         val operationId: String,
         var cancelled: Boolean = false,
@@ -247,15 +250,14 @@ class AgentHubController(val repo: ConversationRepository) {
     init {
         // 网络监听与应用仓库同寿命，网络切换后更新系统代理、MCP 配置并立即唤醒等待网络恢复的会话。
         runtime.app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
+            override fun onAvailable(network: Network) = observeNetwork(network)
+            override fun onLost(network: Network) {
+                // 记录断开事实，下一次连通观测按「恢复」处理；代理同步保持原有行为。
+                networkRevival.note(NetworkObservation(connected = false, reachable = false, type = null))
                 refreshSystemNetwork()
-                notifyNetworkRecovered()
             }
-            override fun onLost(network: Network) = refreshSystemNetwork()
-            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-                refreshSystemNetwork()
-                notifyNetworkRecovered()
-            }
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) =
+                observeNetwork(network, properties)
         })
         ContextCompat.registerReceiver(runtime.app, object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
@@ -298,6 +300,37 @@ class AgentHubController(val repo: ConversationRepository) {
     }
 
     /** 应用回到前台或系统网络恢复时立即通知 Agent Hub、协议网关与原生引擎唤醒重连任务并清理过期连接池。 */
+    /**
+     * Android 默认网络回调会以相同元组重复上报；只有真正变化才做半开探活与会话复活，
+     * 首个观测仅同步代理基线（Orca connectivity-revival-triggers 语义）。
+     */
+    private fun observeNetwork(network: Network?, linkProperties: LinkProperties? = null) {
+        val cm = runtime.app.getSystemService(ConnectivityManager::class.java)
+        val target = network ?: cm?.activeNetwork
+        val caps = target?.let { cm?.getNetworkCapabilities(it) }
+        val lp = linkProperties ?: target?.let { cm?.getLinkProperties(it) }
+        val connected = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: true
+        val reachable = connected && (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: true)
+        val type = when {
+            caps == null -> null
+            // VPN 优先：开启/关闭 VPN 只增加 VPN 传输，若按底层传输归类会被判为原地重复。
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+        val ipv4 = lp?.linkAddresses?.firstOrNull { it.address is Inet4Address }?.address?.hostAddress
+        when (networkRevival.note(NetworkObservation(connected, reachable, type, ipv4))) {
+            NetworkRevival.Changed -> {
+                refreshSystemNetwork()
+                notifyNetworkRecovered()
+            }
+            NetworkRevival.Baseline -> refreshSystemNetwork()
+            NetworkRevival.Duplicate -> Unit
+        }
+    }
+
     fun notifyNetworkRecovered() {
         NetworkRecoveryGate.notifyRecovered()
         // 重试预算已耗尽的会话在前台/网络恢复时重新调度，否则会一直停在错误提示上（Orca #5049 同类问题）。

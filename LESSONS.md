@@ -46,6 +46,14 @@
 
 - Node `tools/self-test.mjs`
 
+## 重复网络回调反复触发探活与配置重同步
+
+2026-12-20 对照 orca `connectivity-revival-triggers` / `connectivity-handoff` 复查。Android 默认网络回调会以完全相同的元组重复上报（`onCapabilitiesChanged` 每约 5 秒一次），旧实现每次 `onAvailable`/`onLinkPropertiesChanged` 都做半开探活、网关 `network/reset` 与 `syncNetworkConfig(refreshExtensions = true)`。长时间在线时后台持续重建 MCP 配置与扩展清单，蜂窝漫游、通勤或 VPN 开启时反复误判，恢复探活频繁失败并触发保活重连风暴。
+
+按「同一网络不算切换」记账：记录连通性、可达性与网络类型，只有断开后恢复、可达性恢复或类型变化才算一次网络切换，其余同元组静默跳过。活跃 IPv4 变化说明路径变了要提醒；没有 IPv4 的纯 IPv6 蜂窝按 60 秒节流。VPN 单独作为传输类型，否则开/关 VPN 被当成原地重复而漏报。系统时钟回拨时不压制提醒。
+
+- JVM `NetworkResilienceTest.networkRevivalDetectorIgnoresRepeatedTuplesAndNudgesRealChanges`
+
 ## 运行环境非手动停止后未恢复
 
 2026-12-19 复查。启动失败、引擎/网关错误或服务意外结束时 `finishStop` 只把状态置为 error 并 `stopSelf`，不重启；系统低内存回收服务时 `START_STICKY` 与 `intent==null` 恢复都以 `keepRuntimeOnExit` 为前提，该设置关闭后同样不恢复。进程被杀后重开应用回到会话列表，上次打开的会话丢失。
