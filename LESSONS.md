@@ -46,6 +46,14 @@
 
 - JVM `AgentProtocolAdaptationTest.codexGoalStatusFiltersPausedGoalFromActiveState`
 
+## Claude 命令被拒后界面一直显示运行中
+
+2026-12-20 对照 orca `claude-command-lifecycle` 复查。Claude CLI 会发出 `command_lifecycle`（queued/started/cancelled/discarded/refused）说明命令接受情况；旧实现完全忽略这类帧。消息在未开始阶段被取消/丢弃/拒绝时 CLI 不会再发 result，界面停在「运行中」且用户消息显示为已发送。orca 对未开始即终止的命令拒绝发送方，对 started 后的终止按不确定处理。
+
+`handleMessage` 收到 `command_lifecycle` 时记录 started；对从未 started 的 `cancelled`/`discarded`/`refused` 且对应当前最后一条用户消息的，清空运行态、把该消息标为 `submissionUnknown` 并写一行「Claude Code 未接受该消息」状态行。`reset()` 清理集合。
+
+- JVM `AgentProtocolAdaptationTest.claudeSyntheticGoalRepliesBecomeStatusRows`
+
 ## Claude 目标回显只显示状态行不维护目标状态
 
 2026-12-20 对照 orca claude-thread-goal 与 codex-goal-journal-rows 复查。Codex 通过 `thread/goal/updated` 事件直接维护目标锚点；Claude CLI 没有该 RPC，只通过 `model="<synthetic>"` 助手回显 `Goal set/active/paused/cleared/complete`，旧实现只把它转成状态行，不写 `activeGoal`，也不推断完成。于是「目标」胶囊不显示、Stop hook 的目标检查反馈无法区分普通 hook、历史回放后目标状态丢失，用户既看不到当前目标，也看不到目标完成。

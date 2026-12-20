@@ -54,6 +54,8 @@ class ClaudeEngine(
     /** Claude 目标回显（对齐 Orca claude-thread-goal）：本轮是否已有非合成模型输出、目标是否已推断完成。 */
     private val claudeGoalModelWorked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val claudeGoalCompleted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** 已收到命令生命周期 started 的消息 id：终态 cancelled/discarded/refused 只在从未 started 时才算未接受（对齐 orca command-lifecycle）。 */
+    private val claudeStartedCommands = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val latestPlanFile = mutableMapOf<String, Pair<String, String>>()
     private val committedAssistantMsgIds = mutableMapOf<String, MutableSet<String>>()
     /** 追踪每个流式 API 消息里通过 content_block_start(tool_use) 提前插入的未确认工具卡（apiMsgId -> blockIdx -> toolUseId）。 */
@@ -3142,6 +3144,28 @@ class ClaudeEngine(
                     })
                 }
             }
+            // CLI 命令生命周期：未开始就被取消/丢弃/拒绝的消息不会再有 result，必须结束运行态并告知原因。
+            "command_lifecycle" -> if (live) {
+                val commandUuid = message.str("command_uuid") ?: message.str("commandUuid") ?: return
+                when (message.str("state")?.lowercase()) {
+                    "started" -> claudeStartedCommands += commandUuid
+                    "cancelled", "discarded", "refused" -> {
+                        if (claudeStartedCommands.remove(commandUuid)) return
+                        val st = repo.state(key) ?: return
+                        if (st.items.lastOrNull { it is TimelineItem.UserMessage }?.id != commandUuid) return
+                        val label = when (message.str("state")?.lowercase()) {
+                            "cancelled" -> "已取消"
+                            "discarded" -> "未送达"
+                            else -> "被拒绝"
+                        }
+                        repo.update(key) { cur -> cur.copy(running = false, turnStartedAt = null, focusText = null) }
+                        repo.mutateItem<TimelineItem.UserMessage>(key, commandUuid, { null }) { item ->
+                            if (item is TimelineItem.UserMessage) item.copy(submissionUnknown = true) else item
+                        }
+                        repo.upsertItem(key, TimelineItem.Notice("cmd-lifecycle-$commandUuid", "Claude Code 未接受该消息：$label", error = true))
+                    }
+                }
+            }
             "prompt_suggestion" -> {
                 val pred = message.str("suggestion") ?: message.str("text")
                 if (!pred.isNullOrBlank()) repo.update(key) { it.copy(nextPromptPrediction = pred) }
@@ -4104,7 +4128,7 @@ class ClaudeEngine(
         msgStartedAt.clear(); msgFirstTokenAt.clear(); msgLastTokenAt.clear(); msgTimingById.clear(); turnBilledMsgIds.clear()
         turnTtftSum.clear(); turnTtftCount.clear(); turnGenMsSum.clear()
         claudeTasks.clear(); latestPlanFile.clear(); committedAssistantMsgIds.clear()
-        claudeGoalModelWorked.clear(); claudeGoalCompleted.clear()
+        claudeGoalModelWorked.clear(); claudeGoalCompleted.clear(); claudeStartedCommands.clear()
         lastRunIdByTask.clear(); taskBackgroundedById.clear(); taskToolUseIdByTask.clear()
         streamToolIdsByBlock.clear(); blockIdTrackers.clear(); streamToolPreviews.clear()
         uncommittedStreamMsgIds.clear(); claudeUuidToItemIds.clear()
