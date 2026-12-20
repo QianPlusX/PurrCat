@@ -213,6 +213,7 @@ async function testAntigravity(binary, fixture, server) {
   await fs.writeFile(settingsPath, JSON.stringify({modelProvider: "gemini", model, customModelsConfig: {customModels: {[model]: {apiProvider: "gemini", modelName: model}}}}));
   const Driver = vm.runInNewContext(source.slice(start, end) + "\nAgyStreamJsonDriver", {
     fs, path, process, spawn, createInterface, setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine,
+        acpStallClock: () => ({monotonicMs: 0}),
     agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps, resolveAgyConcreteModel: value => value, hubDelegateTokenMap: new Map(),
     writeAgyCustomSettings: async () => settingsPath,
   });

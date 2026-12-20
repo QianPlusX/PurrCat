@@ -463,6 +463,7 @@ async function testAgyTimeouts(fixtureHome) {
     // Accelerate a regressed 20-minute wall timer without changing stream or stall timing.
     setTimeout: (fn, ms, ...args) => { timers.push(ms); return setTimeout(fn, ms >= 20 * 60 * 1000 ? 160 : ms, ...args); },
     AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine, agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,
+        acpStallClock: () => ({monotonicMs: 0}),
     resolveAgyConcreteModel: model => model, hubDelegateTokenMap: new Map(),
   });
   const binary = path.join(fixtureHome, "agy-long-turn");

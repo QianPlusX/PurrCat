@@ -59,6 +59,7 @@ import {
   buildAcpEmbeddedContextBlocks,
   computeUnifiedDiff,
   buildPerStepUsageRecords,
+  acpStallClock,
   captureFileCheckpoint,
   listFileCheckpoints,
   revertFileCheckpoint,
@@ -3399,6 +3400,19 @@ class AgyStreamJsonDriver {
     this.lastActivity = Date.now();
     this.persistent = null;
     this.persistentDisabled = this.launchOpts?.persistentStreamJson !== true;
+    // 在途 Antigravity 轮次的静止窗口锚点：Doze/冻结恢复时由 network/poke 重新计时。
+    this.turnWatches = new Map();
+    this.watchSeq = 0;
+  }
+
+  /** 对齐 AcpDriver.refreshPromptWatchersAfterResume：给每个在途轮次一次新的静止窗口。 */
+  refreshPromptWatchersAfterResume() {
+    const now = Date.now();
+    for (const watch of this.turnWatches.values()) {
+      watch.lastProgressAt = now;
+      watch.clockAnchor = acpStallClock();
+    }
+    return this.turnWatches.size;
   }
 
   _killPersistent() {
@@ -3557,6 +3571,9 @@ class AgyStreamJsonDriver {
         fullText = fullText.slice(0, committedFullTextLen);
       });
       let lastProgressAt = Date.now();
+      const watchKey = `persistent-${state.convId || remoteSessionId || this.watchSeq++}`;
+      const turnWatch = {lastProgressAt, clockAnchor: acpStallClock()};
+      this.turnWatches.set(watchKey, turnWatch);
       let timedOutError = null;
       let stalledError = null;
       let errorGraceTimer = null;
@@ -3567,6 +3584,7 @@ class AgyStreamJsonDriver {
         if (timeoutTimer) clearTimeout(timeoutTimer);
         if (errorGraceTimer) clearTimeout(errorGraceTimer);
         clearInterval(stallTimer);
+        this.turnWatches.delete(watchKey);
         state.currentTurn = null;
         state.busy = false;
         if (convId) state.convId = convId;
@@ -3584,10 +3602,16 @@ class AgyStreamJsonDriver {
         this._killPersistent();
       }, Number(timeoutMs)) : null;
 
+      // 静止时长用单调钟测量（对齐 acp-driver）：改系统时间或进程冻结不会虚增已静默秒数。
+      const markProgress = () => {
+        lastProgressAt = Date.now();
+        turnWatch.lastProgressAt = lastProgressAt;
+        turnWatch.clockAnchor = acpStallClock();
+      };
       const stallTimer = setInterval(() => {
         if (settled) return;
-        if (activeTools.size > 0) { lastProgressAt = Date.now(); return; }
-        if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+        if (activeTools.size > 0) { markProgress(); return; }
+        if (acpStallClock().monotonicMs - turnWatch.clockAnchor.monotonicMs >= stallTimeoutMs) {
           stalledError = new AcpStreamStallError(stallTimeoutMs);
           this._killPersistent();
         }
@@ -3595,10 +3619,10 @@ class AgyStreamJsonDriver {
       stallTimer.unref?.();
 
       state.currentTurn = {
-        touch: () => { lastProgressAt = Date.now(); },
+        touch: () => markProgress(),
         onInternalRetry,
         onJsonLine: obj => {
-          lastProgressAt = Date.now();
+          markProgress();
           if (obj.conversation_id) convId = String(obj.conversation_id);
           if (obj.event === "error" || (obj.event !== "result" && (obj.result?.is_error || obj.result?.error))) {
             const detail = obj.error || obj.result?.error || obj.result?.response || obj.message;
@@ -3833,6 +3857,9 @@ class AgyStreamJsonDriver {
       });
       let stderrLineRemainder = "";
       let lastProgressAt = Date.now();
+      const watchKey = `oneshot-${child.pid}`;
+      const turnWatch = {lastProgressAt, clockAnchor: acpStallClock()};
+      this.turnWatches.set(watchKey, turnWatch);
       let stalledError = null;
       let timedOutError = null;
       const stallTimeoutMs = typeof computeStallTimeoutMs === "function" ? computeStallTimeoutMs(effort) : 300_000;
@@ -3846,10 +3873,16 @@ class AgyStreamJsonDriver {
         timedOutError = new Error("Antigravity 执行超时");
         killChild();
       }, Number(timeoutMs)) : null;
+      // 静止时长用单调钟测量（对齐 acp-driver）：改系统时间或进程冻结不会虚增已静默秒数。
+      const markProgress = () => {
+        lastProgressAt = Date.now();
+        turnWatch.lastProgressAt = lastProgressAt;
+        turnWatch.clockAnchor = acpStallClock();
+      };
       const stallTimer = setInterval(() => {
         if (settled) return;
-        if (activeTools.size > 0) { lastProgressAt = Date.now(); return; }
-        if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+        if (activeTools.size > 0) { markProgress(); return; }
+        if (acpStallClock().monotonicMs - turnWatch.clockAnchor.monotonicMs >= stallTimeoutMs) {
           stalledError = new AcpStreamStallError(stallTimeoutMs);
           killChild();
         }
@@ -3857,7 +3890,7 @@ class AgyStreamJsonDriver {
       stallTimer.unref?.();
       const rl = createInterface({input: child.stdout, crlfDelay: Infinity});
       rl.on("line", line => {
-        lastProgressAt = Date.now();
+        markProgress();
         const trimmed = line.trim();
         if (!trimmed.startsWith("{")) return;
         let obj;
@@ -3989,7 +4022,7 @@ class AgyStreamJsonDriver {
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", d => {
         const s = String(d || "");
-        if (/retrying|attempt|http_helpers|streamGenerateContent/i.test(s)) lastProgressAt = Date.now();
+        if (/retrying|attempt|http_helpers|streamGenerateContent/i.test(s)) markProgress();
         stderrTail = (stderrTail + s).slice(-4096);
         const combined = stderrLineRemainder + s;
         const lines = combined.split(/\r?\n/);
@@ -4004,6 +4037,7 @@ class AgyStreamJsonDriver {
         settled = true;
         if (timeoutTimer) clearTimeout(timeoutTimer);
         clearInterval(stallTimer);
+        this.turnWatches.delete(watchKey);
         this.activeProcs.delete(child);
         reject(err);
       });
@@ -4016,6 +4050,7 @@ class AgyStreamJsonDriver {
         settled = true;
         if (timeoutTimer) clearTimeout(timeoutTimer);
         clearInterval(stallTimer);
+        this.turnWatches.delete(watchKey);
         this.activeProcs.delete(child);
         if (timedOutError) {
           timedOutError.promptStarted = receivedStep;

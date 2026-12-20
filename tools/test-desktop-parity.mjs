@@ -392,6 +392,7 @@ export async function testDesktopParity() {
       const Driver = vm.runInNewContext(hubSource.slice(start, end) + "\nAgyStreamJsonDriver", {
         fs: fsp, path, process, HOME: tmp, spawn, createInterface,
         setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs,
+        acpStallClock: () => ({monotonicMs: 0}),
         extractStepUpdateDelta, parseAgyInternalRetryLine,
         isSoftAgentErrorReply, isSoftNetworkReply, stripSoftErrorPrefix, extractHttpStatusFromSoftError, splitTrailingSoftAgentError,
         agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,

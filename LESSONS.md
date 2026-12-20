@@ -90,7 +90,7 @@
 
 2026-12-20 对照 orca `socket-deadline-clock` 复查。ACP stall 判定用 `Date.now()` 墙钟差：宿主进程被 SIGSTOP/冻结（低内存守护、后台挂起）恢复后，`setTimeout` 补跳而墙钟差包含整个冻结期，正在执行的轮次立刻被判「模型响应超过 N 秒无输出」并中断；用户手动改系统时间同样虚增/虚减静止时长。此前 Doze 恢复已有 `refreshPromptWatchersAfterResume` 重置墙钟，但单调钟测量仍是盲区。
 
-静止时长改用单调钟（`performance.now()`，不受系统时间调整影响），墙钟只留给文案与心跳。每次进展打点必须同时更新 `lastProgressAt`（墙钟）与 `clockAnchor`（单调锚点），两者失同步会让 hold 分支把整轮判成 stall——`refreshPromptWatchersAfterResume`、`touchPromptWatchers`、工具/审批 hold 与退出边界统一走 `markWatcherProgress` 或同步打点。
+静止时长改用单调钟（`performance.now()`，不受系统时间调整影响），墙钟只留给文案与心跳。每次进展打点必须同时更新 `lastProgressAt`（墙钟）与 `clockAnchor`（单调锚点），两者失同步会让 hold 分支把整轮判成 stall——`refreshPromptWatchersAfterResume`、`touchPromptWatchers`、工具/审批 hold 与退出边界统一走 `markWatcherProgress` 或同步打点。同一盲区也在 Antigravity 驱动（`AgyStreamJsonDriver` 的 persistent 与 one-shot 两条路径）：静止窗口改用单调钟，进展打点统一走 `markProgress`，并注册进 `turnWatches` 供 `network/poke` 恢复时重新计时；轮次结束时从注册表移除。
 
 - Node `tools/self-test.mjs`
 

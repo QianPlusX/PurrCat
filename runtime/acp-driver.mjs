@@ -21,7 +21,7 @@ import {
  * 静止窗口测量用单调钟：`performance.now()` 不受系统时间调整影响；
  * 宿主进程被 SIGSTOP/冻结时它同样停走，恢复时由 refreshPromptWatchersAfterResume 重新锚定。
  */
-function acpStallClock() {
+export function acpStallClock() {
   const monotonicMs = typeof performance !== "undefined" && typeof performance.now === "function"
     ? performance.now()
     : Date.now();

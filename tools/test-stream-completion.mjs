@@ -27,6 +27,7 @@ export async function testStreamCompletion() {
       "\n({Driver: AgyStreamJsonDriver, createRecovery: createAgyStepRecovery})", {
       fs, path, process, HOME: home, spawn, createInterface,
       setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs,
+        acpStallClock: () => ({monotonicMs: 0}),
       extractStepUpdateDelta, isSoftAgentErrorReply, parseAgyInternalRetryLine,
       agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps, resolveAgyConcreteModel: model => model, hubDelegateTokenMap: new Map(),
       writeAgyCustomSettings: () => settingsGate,
