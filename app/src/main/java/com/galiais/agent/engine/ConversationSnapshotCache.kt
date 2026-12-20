@@ -26,6 +26,8 @@ internal data class ConversationSnapshot(
     val historyCursor: String? = null,
     /** 快照落盘时该会话是否仍在执行；重启后据此恢复“执行中”而非“已结束”。 */
     val running: Boolean = false,
+    /** 异常中断后处于可续跑暂停态，冷启动水合时一并恢复「继续」入口。 */
+    val paused: Boolean = false,
     /** 跨重开保留的后台任务状态与已转后台工具 ID，避免重开会话后丢失后台任务列表。 */
     val backgroundTasks: List<BackgroundTaskEntry> = emptyList(),
     val claudeBackgroundedToolIds: Set<String> = emptySet(),
@@ -143,6 +145,7 @@ internal class ConversationSnapshotCache(
             .put("model", state.model ?: JSONObject.NULL)
             .put("cursor", state.historyCursor ?: JSONObject.NULL)
             .put("running", state.running)
+            .put("paused", state.paused)
             .put("durations", JSONObject().apply { filteredDurations.forEach { (k, v) -> put(k, v) } })
             .put("backgroundTasks", bgTasksJson)
             .put("backgroundedToolIds", bgToolIdsJson)
@@ -176,6 +179,7 @@ internal class ConversationSnapshotCache(
             .put("model", state.model ?: JSONObject.NULL)
             .put("historyCursor", state.historyCursor ?: JSONObject.NULL)
             .put("running", state.running)
+            .put("paused", state.paused)
             .put("turnDurations", durationsObj)
             .put("backgroundTasks", bgTasksJson)
             .put("backgroundedToolIds", bgToolIdsJson)
@@ -238,6 +242,7 @@ internal class ConversationSnapshotCache(
                 turnDurations = restoredDurations,
                 historyCursor = header.optString("historyCursor").takeIf { it.isNotBlank() && it != "null" },
                 running = header.optBoolean("running", false),
+                paused = header.optBoolean("paused", false),
                 backgroundTasks = backgroundTasksFromJson(header.optJSONArray("backgroundTasks")),
                 claudeBackgroundedToolIds = header.optJSONArray("backgroundedToolIds")?.let { arr ->
                     (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()

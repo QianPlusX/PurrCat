@@ -1302,6 +1302,31 @@ data class ConversationState(
     val pausedAtMs: Long? = null,
 )
 
+/**
+ * 运行环境意外停止/重启或冷启动时快照仍标记执行中：把本轮标成「异常中断」，
+ * 复用「继续」断点恢复入口（对齐 Orca 重启续跑提示），避免界面静默显示已结束、用户不知能否续跑。
+ */
+internal const val INTERRUPTED_TURN_NOTICE_ID = "interrupted-by-runtime-restart"
+
+internal fun ConversationState.interruptRunningOnRuntimeRestart(
+    atMs: Long = System.currentTimeMillis(),
+): ConversationState {
+    if (!running) return this
+    val notice = TimelineItem.Notice(
+        INTERRUPTED_TURN_NOTICE_ID,
+        "运行环境已重启，本轮执行被中断，点击「继续」可从断点恢复",
+    )
+    return copy(
+        running = false,
+        activeTurnId = null,
+        turnStartedAt = null,
+        focusText = null,
+        paused = true,
+        pausedAtMs = atMs,
+        items = items.filterNot { it.id == INTERRUPTED_TURN_NOTICE_ID } + notice,
+    )
+}
+
 /** Hub 重连后只重载断线前打开过、尚未重新加载的会话，避免全量拉取未打开的会话。 */
 internal fun hubSessionNeedsReloadOnReconnect(loaded: Boolean, itemCount: Int): Boolean = !loaded && itemCount > 0
 

@@ -46,6 +46,14 @@
 
 - Node `tools/self-test.mjs`
 
+## 运行环境被杀后执行中的会话静默显示已结束
+
+2026-12-20 对照 orca `agent-session-resume-marker` / `resumeRecordFromStatus` 复查。会话快照会持久化 `running=true`，但运行环境意外停止、重启或进程被杀后没有任何一方把它改成可续跑状态：界面停在「执行中」，随后被离线重置静默改成已结束，用户既看不到原因，也没有一键「继续」；冷启动若快照仍标记执行中，同样没有续跑入口（Orca 在退出、更新和崩溃后都会给 resume 提示）。
+
+运行环境转非 ready 时，把当时仍在执行的会话转为「异常中断」暂停态：结束 running、清活跃轮次、追加固定提示并置 `paused`，复用既有「继续」入口；中断态立即写快照，因为 `loaded=false` 不会触发常规防抖落盘。冷启动水合时，若运行环境已处于 `stopped`/`error`/`standby` 而快照仍标记执行中，按同一规则转换。快照头新增 `paused` 字段，旧快照缺省 false。暂停、继续、发送、中断路径都要清掉中断提示，避免重复叠加。
+
+- JVM `NetworkResilienceTest.runtimeRestartMarksInterruptedTurnPausedAndSurvivesSnapshot`
+
 ## 重复网络回调反复触发探活与配置重同步
 
 2026-12-20 对照 orca `connectivity-revival-triggers` / `connectivity-handoff` 复查。Android 默认网络回调会以完全相同的元组重复上报（`onCapabilitiesChanged` 每约 5 秒一次），旧实现每次 `onAvailable`/`onLinkPropertiesChanged` 都做半开探活、网关 `network/reset` 与 `syncNetworkConfig(refreshExtensions = true)`。长时间在线时后台持续重建 MCP 配置与扩展清单，蜂窝漫游、通勤或 VPN 开启时反复误判，恢复探活频繁失败并触发保活重连风暴。

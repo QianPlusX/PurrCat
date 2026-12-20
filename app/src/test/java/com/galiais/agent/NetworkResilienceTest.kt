@@ -10,6 +10,8 @@ import com.galiais.agent.engine.FAILURE_CONTINUATION_PROMPT
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.MAX_AGENT_FAILURE_RETRIES
 import com.galiais.agent.engine.NETWORK_CONTINUATION_PROMPT
+import com.galiais.agent.engine.INTERRUPTED_TURN_NOTICE_ID
+import com.galiais.agent.engine.interruptRunningOnRuntimeRestart
 import com.galiais.agent.engine.NetworkObservation
 import com.galiais.agent.engine.NetworkRecoveryGate
 import com.galiais.agent.engine.NetworkRevival
@@ -64,6 +66,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicBoolean
@@ -106,6 +110,46 @@ class NetworkResilienceTest {
         assertEquals(NetworkRevival.Duplicate, portal.note(NetworkObservation(true, false, "wifi", "192.168.1.5")))
         assertEquals(NetworkRevival.Changed, portal.note(NetworkObservation(true, true, "wifi", "192.168.1.5")))
         assertEquals(NetworkRevival.Duplicate, portal.note(NetworkObservation(true, true, "wifi", "192.168.1.5")))
+    }
+
+    @Test
+    fun runtimeRestartMarksInterruptedTurnPausedAndSurvivesSnapshot() {
+        val key = ConversationKey(EngineKind.CLAUDE, "sess-restart")
+        val summary = ConversationSummary(key, "测试", "", "/home/agent/workspace", 1L)
+        val running = ConversationState(
+            summary = summary,
+            items = listOf(TimelineItem.UserMessage("u1", "跑个任务")),
+            loaded = true,
+            running = true,
+            activeTurnId = "turn-1",
+        )
+        val interrupted = running.interruptRunningOnRuntimeRestart(atMs = 4242L)
+        assertFalse(interrupted.running)
+        assertNull(interrupted.activeTurnId)
+        assertTrue(interrupted.paused)
+        assertEquals(4242L, interrupted.pausedAtMs)
+        // 重复中断不叠加提示
+        assertEquals(
+            interrupted.items.filter { it.id == INTERRUPTED_TURN_NOTICE_ID }.size,
+            interrupted.interruptRunningOnRuntimeRestart(atMs = 5000L).items.filter { it.id == INTERRUPTED_TURN_NOTICE_ID }.size,
+        )
+        // 已停止的会话不受影响
+        val idle = running.copy(running = false)
+        assertEquals(idle, idle.interruptRunningOnRuntimeRestart())
+
+        // 「继续」入口依赖 paused 跨进程保留：快照头部要带上 paused
+        val tmpDir = Files.createTempDirectory("solbraid-paused-snap").toFile()
+        try {
+            val cache = ConversationSnapshotCache(tmpDir)
+            assertTrue(cache.save(key, interrupted))
+            val loaded = cache.load(key)
+            assertNotNull(loaded)
+            assertEquals(true, loaded!!.paused)
+            assertEquals(false, loaded.running)
+            assertTrue(loaded.items.any { it.id == INTERRUPTED_TURN_NOTICE_ID })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test

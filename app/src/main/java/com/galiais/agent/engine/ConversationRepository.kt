@@ -625,11 +625,21 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                         arenaGroupsFlow.value = emptyMap()
                     } else {
                         loadingJobs.values.forEach { it.cancel() }; loadingJobs.clear(); loadedOrder.clear()
-                        publishConversations(conversationsFlow.value.mapValues {
-                            it.value.copy(running = false, activeTurnId = null, loaded = false,
-                                items = it.value.items.map { item -> item.finishStreaming(System.currentTimeMillis()) },
+                        val interruptedSnapshots = LinkedHashMap<ConversationKey, ConversationState>()
+                        val reset = conversationsFlow.value.mapValues {
+                            // 刚在执行的一轮随运行环境一起消失：标成异常中断并给「继续」入口，其余会话只结束流式态。
+                            val base = if (it.value.running) it.value.interruptRunningOnRuntimeRestart().also { st ->
+                                if (st.items.isNotEmpty()) interruptedSnapshots[it.key] = st
+                            } else it.value
+                            base.copy(running = false, activeTurnId = null, loaded = false,
+                                items = base.items.map { item -> item.finishStreaming(System.currentTimeMillis()) },
                                 historyCursor = null, loadingEarlier = false, historyError = null)
-                        })
+                        }
+                        publishConversations(reset)
+                        // 冷启动时 loaded=false 不会触发常规防抖落盘，这里直接写中断快照，保证「继续」入口跨进程保留。
+                        if (interruptedSnapshots.isNotEmpty()) scope.launch(Dispatchers.IO) {
+                            interruptedSnapshots.forEach { (k, st) -> runCatching { snapshotCache.save(k, st) } }
+                        }
                     }
                 }
             }
@@ -1339,18 +1349,23 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                         val hydrated = withContext(Dispatchers.IO) {
                             snap.items.map { restoreMessageMetadata(key, it) }
                         }
-                        prewarmTimelinePreview(key, hydrated, snap.turnDurations, running = snap.running)
+                        // 运行环境已停止/错误而快照仍标记执行中：进程曾被杀，本轮不再可能有结果，按异常中断给续跑入口。
+                        val interrupted = snap.running && !snap.paused &&
+                            runtime.snapshot.value.state in setOf("stopped", "error", "standby")
+                        prewarmTimelinePreview(key, hydrated, snap.turnDurations, running = snap.running && !snap.paused && !interrupted)
                         update(key, restoringHistory = true) { st ->
                             if (st.items.isNotEmpty() || st.loaded) st
-                            else st.copy(
+                            else (st.copy(
                                 items = hydrated,
-                                running = snap.running,
+                                running = snap.running && !snap.paused && !interrupted,
+                                paused = snap.paused,
+                                pausedAtMs = if (snap.paused) snap.updatedAtMs else st.pausedAtMs,
                                 model = st.model ?: snap.model,
                                 turnDurations = if (st.turnDurations.isEmpty()) snap.turnDurations else st.turnDurations,
                                 historyCursor = st.historyCursor ?: snap.historyCursor,
                                 backgroundTasks = if (st.backgroundTasks.isEmpty()) snap.backgroundTasks else st.backgroundTasks,
                                 claudeBackgroundedToolIds = if (st.claudeBackgroundedToolIds.isEmpty()) snap.claudeBackgroundedToolIds else st.claudeBackgroundedToolIds,
-                            )
+                            )).let { if (interrupted) it.interruptRunningOnRuntimeRestart(snap.updatedAtMs) else it }
                         }
                     }
                 }
@@ -1505,7 +1520,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             check(state(key)?.reverting != true) { "会话正在回退，请稍候" }
             ensureConversationProviderAvailable(key)
             update(key) { st ->
-                val cleaned = st.items.filterNot { it.id == "paused-${key.id}" }
+                val cleaned = st.items.filterNot { it.id == "paused-${key.id}" || it.id == INTERRUPTED_TURN_NOTICE_ID }
                 if (!st.paused && cleaned.size == st.items.size) st
                 else st.copy(paused = false, pausedAtMs = null, items = cleaned)
             }
@@ -2534,7 +2549,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         autoDrainJobs.remove(key)?.cancel()
         try {
             update(key) { st ->
-                val cleaned = st.items.filterNot { it.id == "paused-${key.id}" }
+                val cleaned = st.items.filterNot { it.id == "paused-${key.id}" || it.id == INTERRUPTED_TURN_NOTICE_ID }
                 if (!st.paused && cleaned.size == st.items.size) st
                 else st.copy(paused = false, pausedAtMs = null, items = cleaned)
             }
@@ -2595,7 +2610,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             st.copy(
                 paused = false,
                 pausedAtMs = null,
-                items = st.items.filterNot { it.id == "paused-${key.id}" },
+                items = st.items.filterNot { it.id == "paused-${key.id}" || it.id == INTERRUPTED_TURN_NOTICE_ID },
             )
         }
         sendRecoverably(key, prompt, emptyList())
@@ -2604,7 +2619,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     /** 清除暂停状态横幅而不继续续跑。 */
     fun clearPaused(key: ConversationKey) {
         update(key) { st ->
-            val cleaned = st.items.filterNot { it.id == "paused-${key.id}" }
+            val cleaned = st.items.filterNot { it.id == "paused-${key.id}" || it.id == INTERRUPTED_TURN_NOTICE_ID }
             if (!st.paused && cleaned.size == st.items.size) st
             else st.copy(paused = false, pausedAtMs = null, items = cleaned)
         }
