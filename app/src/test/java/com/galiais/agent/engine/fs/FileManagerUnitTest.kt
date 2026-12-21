@@ -43,10 +43,10 @@ class FileManagerUnitTest {
         assertEquals(sample, decodedBom.text)
 
         // UTF-16 LE BOM
-        val u16 = TextCodec.encodeText("你好 Solbraid\nLine2", TextEncoding.UTF_16_LE, LineEnding.LF)
+        val u16 = TextCodec.encodeText("你好 Galiais\nLine2", TextEncoding.UTF_16_LE, LineEnding.LF)
         val decodedU16 = TextCodec.decodeBytes(u16)
         assertEquals(TextEncoding.UTF_16_LE, decodedU16.encoding)
-        assertEquals("你好 Solbraid\nLine2", decodedU16.text)
+        assertEquals("你好 Galiais\nLine2", decodedU16.text)
 
         // GB18030 / GBK auto-detect (non-UTF-8 CJK bytes)
         val gbBytes = "中文配置文件测试=成功\r\n第二行".toByteArray(Charset.forName("GB18030"))
@@ -70,9 +70,9 @@ class FileManagerUnitTest {
         assertEquals(ViewerCategory.TEXT_CODE, TextCodec.classifyFile("Main.kt", "fun main() {}".toByteArray()))
         assertTrue(TextCodec.detectMagicDescription(elfHeader).contains("ELF"))
 
-        val tmp = File.createTempFile("solbraid-codec-", ".bin")
+        val tmp = File.createTempFile("galiais-codec-", ".bin")
         try {
-            tmp.writeBytes("Hello Solbraid!".toByteArray())
+            tmp.writeBytes("Hello Galiais!".toByteArray())
             val hashes = TextCodec.computeHashes(tmp)
             assertEquals(32, hashes.md5.length)
             assertEquals(40, hashes.sha1.length)
@@ -80,8 +80,8 @@ class FileManagerUnitTest {
             assertEquals(128, hashes.sha512.length)
 
             val (hexBytes, total) = TextCodec.readHexPage(tmp, offset = 0L, pageBytes = 32)
-            assertEquals(15L, total)
-            assertEquals("Hello Solbraid!", String(hexBytes, Charsets.UTF_8))
+            assertEquals(14L, total)
+            assertEquals("Hello Galiais!", String(hexBytes, Charsets.UTF_8))
         } finally {
             tmp.delete()
         }
@@ -89,11 +89,11 @@ class FileManagerUnitTest {
 
     @Test
     fun archiveEngineRoundtripAndZipSlipGuard() {
-        val srcDir = java.nio.file.Files.createTempDirectory("solbraid-zip-src-").toFile()
-        val outDir = java.nio.file.Files.createTempDirectory("solbraid-zip-out-").toFile()
-        val zipFile = File.createTempFile("solbraid-archive-", ".zip")
+        val srcDir = java.nio.file.Files.createTempDirectory("galiais-zip-src-").toFile()
+        val outDir = java.nio.file.Files.createTempDirectory("galiais-zip-out-").toFile()
+        val zipFile = File.createTempFile("galiais-archive-", ".zip")
         try {
-            File(srcDir, "hello.txt").writeText("Solbraid File Manager")
+            File(srcDir, "hello.txt").writeText("Galiais File Manager")
             File(srcDir, "sub").mkdirs()
             File(srcDir, "sub/data.json").writeText("""{"ok":true}""")
 
@@ -115,7 +115,7 @@ class FileManagerUnitTest {
 
             val extracted = zipFile.inputStream().use { ArchiveEngine.extractZipStream(it, outDir) }
             assertEquals(2, extracted)
-            assertEquals("Solbraid File Manager", File(outDir, "hello.txt").readText())
+            assertEquals("Galiais File Manager", File(outDir, "hello.txt").readText())
             assertEquals("""{"ok":true}""", File(outDir, "sub/data.json").readText())
 
             // Zip-Slip path traversal must be rejected strictly
@@ -126,7 +126,7 @@ class FileManagerUnitTest {
                     zos.closeEntry()
                 }
             }.toByteArray()
-            val evilOut = java.nio.file.Files.createTempDirectory("solbraid-evil-out-").toFile()
+            val evilOut = java.nio.file.Files.createTempDirectory("galiais-evil-out-").toFile()
             try {
                 val blocked = runCatching { ArchiveEngine.extractZipStream(ByteArrayInputStream(evilZip), evilOut) }.isFailure
                 assertTrue(blocked)
@@ -311,10 +311,10 @@ class FileManagerUnitTest {
 
         // Workspace scope remembers last visited subdirectory
         assertEquals(
-            "/home/agent/workspace/Solbraid",
+            "/home/agent/workspace/Galiais",
             resolveScopeSwitchTarget(
                 targetScope = FileScope.LINUX_WORKSPACE,
-                rememberedPath = "/home/agent/workspace/Solbraid",
+                rememberedPath = "/home/agent/workspace/Galiais",
                 defaultPath = "/home/agent/workspace",
                 mountedSafTrees = trees,
                 hasDirectAndroidStorageAccess = false,

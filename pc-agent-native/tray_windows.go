@@ -16,27 +16,27 @@ import (
 var (
 	modShell32 = syscall.NewLazyDLL("shell32.dll")
 
-	pShellNotifyIconW        = modShell32.NewProc("Shell_NotifyIconW")
-	pGetModuleHandleW        = modKernel32.NewProc("GetModuleHandleW")
-	pRegisterClassExW        = modUser32.NewProc("RegisterClassExW")
-	pCreateWindowExW         = modUser32.NewProc("CreateWindowExW")
-	pDefWindowProcW          = modUser32.NewProc("DefWindowProcW")
-	pDestroyWindow           = modUser32.NewProc("DestroyWindow")
-	pGetMessageW             = modUser32.NewProc("GetMessageW")
-	pTranslateMessage        = modUser32.NewProc("TranslateMessage")
-	pDispatchMessageW        = modUser32.NewProc("DispatchMessageW")
-	pPostQuitMessage         = modUser32.NewProc("PostQuitMessage")
-	pRegisterWindowMessageW  = modUser32.NewProc("RegisterWindowMessageW")
-	pCreatePopupMenu         = modUser32.NewProc("CreatePopupMenu")
-	pDestroyMenu             = modUser32.NewProc("DestroyMenu")
-	pAppendMenuW             = modUser32.NewProc("AppendMenuW")
-	pTrackPopupMenuEx        = modUser32.NewProc("TrackPopupMenuEx")
-	pGetCursorPos            = modUser32.NewProc("GetCursorPos")
-	pLoadIconW               = modUser32.NewProc("LoadIconW")
-	pCreateIconIndirect      = modUser32.NewProc("CreateIconIndirect")
-	pDestroyIcon             = modUser32.NewProc("DestroyIcon")
-	pCreateDIBSection        = modGdi32.NewProc("CreateDIBSection")
-	pCreateBitmap            = modGdi32.NewProc("CreateBitmap")
+	pShellNotifyIconW       = modShell32.NewProc("Shell_NotifyIconW")
+	pGetModuleHandleW       = modKernel32.NewProc("GetModuleHandleW")
+	pRegisterClassExW       = modUser32.NewProc("RegisterClassExW")
+	pCreateWindowExW        = modUser32.NewProc("CreateWindowExW")
+	pDefWindowProcW         = modUser32.NewProc("DefWindowProcW")
+	pDestroyWindow          = modUser32.NewProc("DestroyWindow")
+	pGetMessageW            = modUser32.NewProc("GetMessageW")
+	pTranslateMessage       = modUser32.NewProc("TranslateMessage")
+	pDispatchMessageW       = modUser32.NewProc("DispatchMessageW")
+	pPostQuitMessage        = modUser32.NewProc("PostQuitMessage")
+	pRegisterWindowMessageW = modUser32.NewProc("RegisterWindowMessageW")
+	pCreatePopupMenu        = modUser32.NewProc("CreatePopupMenu")
+	pDestroyMenu            = modUser32.NewProc("DestroyMenu")
+	pAppendMenuW            = modUser32.NewProc("AppendMenuW")
+	pTrackPopupMenuEx       = modUser32.NewProc("TrackPopupMenuEx")
+	pGetCursorPos           = modUser32.NewProc("GetCursorPos")
+	pLoadIconW              = modUser32.NewProc("LoadIconW")
+	pCreateIconIndirect     = modUser32.NewProc("CreateIconIndirect")
+	pDestroyIcon            = modUser32.NewProc("DestroyIcon")
+	pCreateDIBSection       = modGdi32.NewProc("CreateDIBSection")
+	pCreateBitmap           = modGdi32.NewProc("CreateBitmap")
 )
 
 const (
@@ -262,7 +262,7 @@ func (t *TrayController) runMessageLoop(ready chan<- bool) {
 	defer close(t.doneCh)
 
 	hInst, _, _ := pGetModuleHandleW.Call(0)
-	className, _ := syscall.UTF16PtrFromString("SolbraidDesktopTrayWindowClass")
+	className, _ := syscall.UTF16PtrFromString("GaliaisDesktopTrayWindowClass")
 	tbName, _ := syscall.UTF16PtrFromString("TaskbarCreated")
 	tbMsg, _, _ := pRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbName)))
 	t.wmTaskbarCreate = uint32(tbMsg)
@@ -300,8 +300,8 @@ func (t *TrayController) runMessageLoop(ready chan<- bool) {
 		return
 	}
 
-	t.iconIdle = createSolbraidTrayIcon(false)
-	t.iconConnected = createSolbraidTrayIcon(true)
+	t.iconIdle = createGaliaisTrayIcon(false)
+	t.iconConnected = createGaliaisTrayIcon(true)
 	if t.iconIdle == 0 {
 		t.iconIdle, _, _ = pLoadIconW.Call(0, idiApplication)
 	}
@@ -311,14 +311,19 @@ func (t *TrayController) runMessageLoop(ready chan<- bool) {
 
 	t.mu.Lock()
 	t.hwnd = hwnd
-	t.active = true
 	t.mu.Unlock()
 
-	t.addOrUpdateIcon(nimAdd, "", "")
-	ready <- true
+	added := t.addOrUpdateIcon(nimAdd, "", "")
+	t.mu.Lock()
+	t.active = added
+	t.mu.Unlock()
+	ready <- added
+	if !added {
+		pDestroyWindow.Call(hwnd)
+	}
 
 	var msg trayMsg
-	for {
+	for added {
 		ret, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(ret) <= 0 {
 			break
@@ -327,7 +332,9 @@ func (t *TrayController) runMessageLoop(ready chan<- bool) {
 		pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 
-	t.removeIcon()
+	if added {
+		t.removeIcon()
+	}
 	if t.iconConnected != 0 && t.iconConnected != t.iconIdle {
 		pDestroyIcon.Call(t.iconConnected)
 	}
@@ -350,7 +357,9 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	}
 
 	if t.wmTaskbarCreate != 0 && msg == t.wmTaskbarCreate {
-		t.addOrUpdateIcon(nimAdd, "", "")
+		if !t.addOrUpdateIcon(nimAdd, "", "") {
+			pPostMessageW.Call(hwnd, wmTrayQuit, 0, 0)
+		}
 		return 0
 	}
 
@@ -391,10 +400,7 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 func (t *TrayController) buildTooltip() string {
 	a := t.agent
-	status := "在线"
-	if a.stopFileExists() {
-		status = "已急停"
-	}
+	status := a.surfaceStatus()
 	usbCount := a.usbReadyCount()
 	if usbCount > 0 {
 		return fmt.Sprintf("PurrCat 电脑代理 · %s · :%d · USB 已连接 %d 台手机", status, a.cfg.Port, usbCount)
@@ -402,7 +408,7 @@ func (t *TrayController) buildTooltip() string {
 	return fmt.Sprintf("PurrCat 电脑代理 · %s · :%d · 等待 USB/局域网连接", status, a.cfg.Port)
 }
 
-func (t *TrayController) addOrUpdateIcon(action uint32, balloonTitle, balloonBody string) {
+func (t *TrayController) addOrUpdateIcon(action uint32, balloonTitle, balloonBody string) bool {
 	icon := t.iconIdle
 	if t.agent.usbReadyCount() > 0 {
 		icon = t.iconConnected
@@ -421,7 +427,8 @@ func (t *TrayController) addOrUpdateIcon(action uint32, balloonTitle, balloonBod
 		copyUTF16Fixed(nid.SzInfoTitle[:], balloonTitle)
 		copyUTF16Fixed(nid.SzInfo[:], balloonBody)
 	}
-	pShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
+	ok, _, _ := pShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
+	return ok != 0
 }
 
 func (t *TrayController) removeIcon() {
@@ -456,9 +463,9 @@ func (t *TrayController) showContextMenu() {
 			if name == "" {
 				name = d.Serial
 			}
-			if d.SolbraidRunning && d.Reversed {
+			if d.GaliaisRunning && d.Reversed {
 				labels = append(labels, name+" · PurrCat 运行中")
-			} else if d.SolbraidInstalled && d.Reversed {
+			} else if d.GaliaisInstalled && d.Reversed {
 				labels = append(labels, name+" · 已就绪")
 			} else if d.Reversed {
 				labels = append(labels, name+" · USB 通道已通")
@@ -471,11 +478,7 @@ func (t *TrayController) showContextMenu() {
 	appendTrayMenuItem(hMenu, mfString|mfGrayed, 0, usbSummary)
 	appendTrayMenuItem(hMenu, mfSeparator, 0, "")
 
-	tokPreview := a.cfg.Token
-	if len(tokPreview) > 16 {
-		tokPreview = tokPreview[:8] + "..." + tokPreview[len(tokPreview)-6:]
-	}
-	appendTrayMenuItem(hMenu, mfString, menuIDCopyToken, fmt.Sprintf("复制配对令牌 · %s", tokPreview))
+	appendTrayMenuItem(hMenu, mfString, menuIDCopyToken, "复制配对令牌")
 	appendTrayMenuItem(hMenu, mfString, menuIDCopyPair, "复制配对 JSON")
 	appendTrayMenuItem(hMenu, mfString, menuIDOpenPairUI, "打开配对与状态页，查看完整令牌")
 	appendTrayMenuItem(hMenu, mfString, menuIDRescanUSB, "立即重新识别 USB 手机")
@@ -521,17 +524,17 @@ func (t *TrayController) handleMenuCommand(id uint32) {
 	a := t.agent
 	switch id {
 	case menuIDCopyToken:
-		if err := trayWriteClipboardText(a.cfg.Token); err == nil {
+		if err := writeWindowsClipboard(a.cfg.Token); err == nil {
 			t.Notify("配对令牌已复制", "已复制 64 位配对令牌，可直接粘贴到手机「配对令牌」输入框。")
 		} else {
-			t.Notify("复制失败", err.Error())
+			t.Notify("复制失败", "请从托盘打开配对页手动复制")
 		}
 	case menuIDCopyPair:
 		pairJSON := buildPairingJSON(a.cfg, a.tlsFingerprint)
-		if err := trayWriteClipboardText(pairJSON); err == nil {
+		if err := writeWindowsClipboard(pairJSON); err == nil {
 			t.Notify("配对 JSON 已复制", "请在手机 PurrCat「电脑操控 → 粘贴配对 JSON」中导入。")
 		} else {
-			t.Notify("复制失败", err.Error())
+			t.Notify("复制失败", "请从托盘打开配对页手动复制")
 		}
 	case menuIDOpenPairUI:
 		openURLInBrowser(a.localPairUIURL())
@@ -542,10 +545,16 @@ func (t *TrayController) handleMenuCommand(id uint32) {
 		}
 	case menuIDToggleStop:
 		if a.stopFileExists() {
-			_ = os.Remove(a.stopFile)
+			if err := os.Remove(a.stopFile); err != nil {
+				t.Notify("未恢复电脑控制", "请检查急停文件权限")
+				return
+			}
 			t.Notify("已恢复电脑控制", "急停保护已解除，已配对手机可继续操控。")
 		} else {
-			_ = os.WriteFile(a.stopFile, []byte("stopped from tray\n"), 0o600)
+			if err := os.WriteFile(a.stopFile, []byte("stopped from tray\n"), 0o600); err != nil {
+				t.Notify("未开启急停", "请立即退出电脑代理并检查目录权限")
+				return
+			}
 			t.Notify("已开启急停保护", "所有远程操控请求已被拦截，可随时从托盘恢复。")
 		}
 		t.addOrUpdateIcon(nimModify, "", "")
@@ -595,42 +604,9 @@ func copyUTF16Fixed(dst []uint16, s string) {
 	dst[len(u)] = 0
 }
 
-func trayWriteClipboardText(text string) error {
-	u := utf16.Encode([]rune(text))
-	u = append(u, 0)
-	byteLen := uintptr(len(u) * 2)
-
-	r, _, err := pOpenClipboard.Call(0)
-	if r == 0 {
-		return fmt.Errorf("OpenClipboard failed: %v", err)
-	}
-	defer pCloseClipboard.Call()
-	pEmptyClipboard.Call()
-
-	hMem, _, err := pGlobalAlloc.Call(gmemMoveable, byteLen)
-	if hMem == 0 {
-		return fmt.Errorf("GlobalAlloc failed: %v", err)
-	}
-	ptr, _, err := pGlobalLock.Call(hMem)
-	if ptr == 0 {
-		pGlobalFree.Call(hMem)
-		return fmt.Errorf("GlobalLock failed: %v", err)
-	}
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u))
-	copy(dst, u)
-	pGlobalUnlock.Call(hMem)
-
-	setRes, _, err := pSetClipboardData.Call(cfUnicodeText, hMem)
-	if setRes == 0 {
-		pGlobalFree.Call(hMem)
-		return fmt.Errorf("SetClipboardData failed: %v", err)
-	}
-	return nil
-}
-
-// createSolbraidTrayIcon synthesizes a crisp 32x32 terracotta rounded-square tray icon
+// createGaliaisTrayIcon synthesizes a crisp 32x32 terracotta rounded-square tray icon
 // with a "P" monogram and optional live green connection dot, requiring zero external .ico files.
-func createSolbraidTrayIcon(usbConnected bool) uintptr {
+func createGaliaisTrayIcon(usbConnected bool) uintptr {
 	const size = 32
 	var bi trayBitmapInfo
 	bi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bi.BmiHeader))
@@ -722,4 +698,15 @@ func createSolbraidTrayIcon(usbConnected bool) uintptr {
 	}
 	hIcon, _, _ := pCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
 	return hIcon
+}
+
+func sendDesktopNotification(title, body string) error {
+	activeTrayMu.RLock()
+	tray := activeTray
+	activeTrayMu.RUnlock()
+	if tray == nil || !tray.Active() {
+		return fmt.Errorf("system tray is not active")
+	}
+	tray.Notify(title, body)
+	return nil
 }

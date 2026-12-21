@@ -3,7 +3,6 @@ package com.galiais.agent.acceptance
 import com.galiais.agent.ui.SnackbarHostState
 import android.graphics.Bitmap
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
@@ -23,7 +22,7 @@ import java.io.ByteArrayOutputStream
 
 @RunWith(AndroidJUnit4::class)
 class ToolDetailsAcceptanceTest {
-    @get:Rule(order = 0) val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule(order = 0) val compose = mainScreenComposeRule()
     @get:Rule(order = 1) val evidence = object : TestWatcher() {
         override fun failed(error: Throwable, description: Description) {
             runCatching { screenshot("${description.methodName}-failure") }

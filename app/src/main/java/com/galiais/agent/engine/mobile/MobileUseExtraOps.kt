@@ -2,11 +2,18 @@ package com.galiais.agent.engine.mobile
 
 import com.galiais.agent.BuildConfig.APP_NAME
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.media.MediaScannerConnection
+import android.os.Build
 import android.os.Environment
+import androidx.core.app.NotificationCompat
+import com.galiais.agent.statusIcon
 import com.galiais.agent.engine.fs.RootFsDaemon
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -23,32 +30,120 @@ internal object MobileUseExtraOps {
         params: JSONObject,
         privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
     ): JSONObject {
-        if (!cfg.allowNotifications) {
-            throw IllegalStateException("请在「设置 → 手机操控」中开启「允许读取与回复通知」")
-        }
         val op = params.optString("operation", "list").trim().lowercase()
+        if (op != "status" && op != "post" && !cfg.allowNotifications) {
+            throw IllegalStateException("请在「设置 → 手机操控」中开启「读取与回复通知」")
+        }
         val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
-        val listenerComp = ComponentName(app, SolbraidNotificationListenerService::class.java).flattenToString()
+        val listenerComp = ComponentName(app, GaliaisNotificationListenerService::class.java).flattenToString()
 
         if (op == "status") {
             return JSONObject()
                 .put("ok", true)
-                .put("connected", SolbraidNotificationListenerService.instance != null)
-                .put("settingEnabled", SolbraidNotificationListenerService.isEnabledInSystemSettings(app))
+                .put("connected", GaliaisNotificationListenerService.instance != null)
+                .put("settingEnabled", GaliaisNotificationListenerService.isEnabledInSystemSettings(app))
+        }
+        if (op == "post") {
+            val title = params.optString("title").trim().ifEmpty { APP_NAME }
+            val text = params.optString("text").trim()
+            require(text.isNotEmpty()) { "post 通知需要提供 text 正文" }
+            val nm = app.getSystemService(NotificationManager::class.java)
+                ?: throw IllegalStateException("NotificationManager 不可用")
+            val chId = "galiais_agent_reminders"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(chId, "$APP_NAME 智能提醒", NotificationManager.IMPORTANCE_DEFAULT),
+                )
+            }
+            val id = params.optInt("id", (System.currentTimeMillis() and 0x7fffffff).toInt())
+            val n = NotificationCompat.Builder(app, chId)
+                .setSmallIcon(app.statusIcon())
+                .setContentTitle(title.take(120))
+                .setContentText(text.take(400))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(1200)))
+                .setAutoCancel(true)
+                .build()
+            nm.notify(id, n)
+            return JSONObject().put("ok", true).put("operation", "post").put("notificationId", id).put("title", title)
         }
         if (op == "auto_grant") {
-            if (!hasPriv) throw IllegalStateException("免 Root 无障碍模式无法自动授权通知监听，请通过设置页手动开启「$APP_NAME 通知读取与回复」")
-            val res = privilegedExec("cmd notification allow_listener ${shQuote(listenerComp)}", 10)
+            if (!hasPriv) {
+                if (GaliaisNotificationListenerService.isEnabledInSystemSettings(app)) {
+                    GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                    val deadline = System.currentTimeMillis() + 1_500L
+                    while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                        delay(100)
+                    }
+                    return JSONObject()
+                        .put("ok", true)
+                        .put("granted", true)
+                        .put("rebindRequested", true)
+                        .put("connected", GaliaisNotificationListenerService.instance != null)
+                }
+                throw IllegalStateException("免 Root 无障碍模式无法自动授权通知监听，请通过设置页手动开启「$APP_NAME 通知读取与回复」")
+            }
+            val pkg = shQuote(app.packageName)
+            val comp = shQuote(listenerComp)
+            val cmd = "cmd appops set $pkg ACCESS_RESTRICTED_SETTINGS allow 2>/dev/null || true; " +
+                "cmd notification allow_listener $comp"
+            val res = privilegedExec(cmd, 10)
             if (res == null || res.exitCode != 0) throw IllegalStateException("自动授权通知监听失败：${res?.stdout}")
-            delay(800)
+            GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+            val deadline = System.currentTimeMillis() + 1_800L
+            while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                delay(120)
+            }
+            // 若首次仍未绑定，通过禁用再启用一次强制 NotificationManagerService 重拉进程绑定
+            if (GaliaisNotificationListenerService.instance == null) {
+                privilegedExec(
+                    "cmd notification disallow_listener $comp 2>/dev/null || true; " +
+                        "sleep 0.2; cmd notification allow_listener $comp",
+                    10,
+                )
+                GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                val retryDeadline = System.currentTimeMillis() + 1_500L
+                while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < retryDeadline) {
+                    delay(120)
+                }
+            }
             return JSONObject()
                 .put("ok", true)
                 .put("granted", true)
-                .put("connected", SolbraidNotificationListenerService.instance != null)
+                .put("connected", GaliaisNotificationListenerService.instance != null)
         }
 
-        val activeSvc = SolbraidNotificationListenerService.instance
-            ?: throw IllegalStateException("请在「设置 → 手机操控」中启用「$APP_NAME 通知读取与回复」")
+        var activeSvc = GaliaisNotificationListenerService.instance
+        if (activeSvc == null) {
+            if (GaliaisNotificationListenerService.isEnabledInSystemSettings(app)) {
+                GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                val deadline = System.currentTimeMillis() + 1_500L
+                while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                    delay(100)
+                }
+                activeSvc = GaliaisNotificationListenerService.instance
+            } else if (hasPriv && cfg.allowAutoGrantPermissions) {
+                val pkg = shQuote(app.packageName)
+                val comp = shQuote(listenerComp)
+                privilegedExec(
+                    "cmd appops set $pkg ACCESS_RESTRICTED_SETTINGS allow 2>/dev/null || true; " +
+                        "cmd notification allow_listener $comp",
+                    10,
+                )
+                GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                val deadline = System.currentTimeMillis() + 1_500L
+                while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                    delay(100)
+                }
+                activeSvc = GaliaisNotificationListenerService.instance
+            }
+        }
+        if (activeSvc == null) {
+            val enabledInSettings = GaliaisNotificationListenerService.isEnabledInSystemSettings(app)
+            throw IllegalStateException(
+                if (enabledInSettings) "通知使用权已开启但系统尚未重新绑定服务，请在「设置 → 手机操控」点击重连或重新开关通知使用权"
+                else "请在「设置 → 手机操控」中启用「$APP_NAME 通知读取与回复」",
+            )
+        }
 
         return when (op) {
             "list" -> {
@@ -66,6 +161,29 @@ internal object MobileUseExtraOps {
                     if (hit != null) put("otp", hit)
                 }
             }
+            "wait" -> {
+                val timeoutSec = params.optInt("timeoutSec", 30).coerceIn(3, 120)
+                val query = params.optString("query").trim()
+                val pkg = params.optString("packageName").trim()
+                val startedAt = System.currentTimeMillis() - params.optLong("lookbackSec", 2L).coerceIn(0L, 30L) * 1000L
+                val deadline = System.currentTimeMillis() + timeoutSec * 1000L
+                while (System.currentTimeMillis() <= deadline) {
+                    currentCoroutineContext().ensureActive()
+                    val arr = activeSvc.listActiveNotifications(query = query, packageFilter = pkg, limit = 20)
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        if (item.optLong("postTime", 0L) >= startedAt) {
+                            return JSONObject()
+                                .put("ok", true)
+                                .put("found", true)
+                                .put("elapsedMs", System.currentTimeMillis() - startedAt)
+                                .put("notification", item)
+                        }
+                    }
+                    delay(900L)
+                }
+                JSONObject().put("ok", true).put("found", false).put("timedOut", true).put("timeoutSec", timeoutSec)
+            }
             "reply" -> {
                 val key = params.optString("key").trim()
                 val text = params.optString("text")
@@ -82,7 +200,7 @@ internal object MobileUseExtraOps {
                 key = params.optString("key"),
                 clearAll = params.optBoolean("clearAll", false),
             )
-            else -> throw IllegalArgumentException("不支持的通知操作：$op。可选 status / list / otp / reply / action / dismiss / auto_grant")
+            else -> throw IllegalArgumentException("不支持的通知操作：$op。可选 status / list / otp / wait / reply / action / dismiss / post / auto_grant")
         }
     }
 
@@ -173,8 +291,8 @@ internal object MobileUseExtraOps {
         sdcardRoot: String = defaultSdcardRoot(),
     ): ResolvedHostFileOp {
         val op = operation.trim().lowercase()
-        require(op in setOf("list", "pull", "push", "delete", "media_scan")) {
-            "不支持的 files 操作：$op。可选 list / pull / push / delete / media_scan"
+        require(op in setOf("list", "pull", "push", "delete", "media_scan", "stat", "mkdir", "search")) {
+            "不支持的 files 操作：$op。可选 list / stat / search / mkdir / pull / push / delete / media_scan"
         }
         val normSdcard = normalizeLexicalPath(sdcardRoot)
         val canonSdcard = runCatching { File(normSdcard).canonicalPath }
@@ -184,7 +302,7 @@ internal object MobileUseExtraOps {
 
         val trimmed = rawHostPath.trim()
         val effectiveRaw = if (trimmed.isEmpty()) {
-            if (op == "list") normSdcard
+            if (op == "list" || op == "search") normSdcard
             else throw IllegalArgumentException("files.$op 必须提供非空 hostPath")
         } else {
             trimmed
@@ -228,6 +346,32 @@ internal object MobileUseExtraOps {
         )
     }
 
+    private val sensitiveGuestPathRe = Regex(
+        """(^|/)(\.galiais|\.ssh|\.codex|\.claude|\.gemini|\.npmrc|\.gitconfig|etc|opt/galiais-profiles|opt/solbraid-profiles)(/|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun resolveSafeGuestPath(activeLinuxRootDir: File, raw: String): File {
+        val clean = raw.trim()
+        require(clean.startsWith("/") && !clean.contains("..") && !clean.contains('\u0000')) {
+            "容器路径必须为绝对路径 · $raw"
+        }
+        val rootCanon = activeLinuxRootDir.canonicalFile
+        val rawTarget = File(rootCanon, clean.removePrefix("/"))
+        require(!java.nio.file.Files.isSymbolicLink(rawTarget.toPath())) {
+            "安全拦截：容器目标路径不得为符号链接 · $raw"
+        }
+        val candidate = rawTarget.canonicalFile
+        require(candidate.path == rootCanon.path || candidate.path.startsWith(rootCanon.path + File.separator)) {
+            "拒绝访问容器目录之外的路径：$raw"
+        }
+        val rel = candidate.path.removePrefix(rootCanon.path).trimStart(File.separatorChar).replace(File.separatorChar, '/')
+        require(!sensitiveGuestPathRe.containsMatchIn(rel)) {
+            "安全拦截：禁止通过手机操控通道读写受保护的容器敏感路径（$raw）"
+        }
+        return candidate
+    }
+
     suspend fun executeFiles(
         app: Application,
         backend: MobileBackendKind,
@@ -248,18 +392,7 @@ internal object MobileUseExtraOps {
             sdcardRoot = sdcardRoot,
         )
 
-        fun resolveGuestPath(raw: String): File {
-            val clean = raw.trim()
-            require(clean.startsWith("/") && !clean.contains("..") && !clean.contains('\u0000')) {
-                "容器路径必须为绝对路径 · $raw"
-            }
-            val rootCanon = activeLinuxRootDir.canonicalFile
-            val candidate = File(rootCanon, clean.removePrefix("/")).canonicalFile
-            require(candidate.path == rootCanon.path || candidate.path.startsWith(rootCanon.path + File.separator)) {
-                "拒绝访问容器目录之外的路径：$raw"
-            }
-            return candidate
-        }
+        fun resolveGuestPath(raw: String): File = resolveSafeGuestPath(activeLinuxRootDir, raw)
 
         return when (op) {
             "list" -> {
@@ -371,45 +504,74 @@ internal object MobileUseExtraOps {
                 MediaScannerConnection.scanFile(app, arrayOf(target.absolutePath), null, null)
                 JSONObject().put("ok", true).put("operation", "media_scan").put("hostPath", target.absolutePath)
             }
-            else -> throw IllegalArgumentException("不支持的 files 操作：$op。可选 list / pull / push / delete / media_scan")
+            "stat" -> {
+                val t = resolved.target
+                JSONObject()
+                    .put("ok", true)
+                    .put("operation", "stat")
+                    .put("hostPath", t.absolutePath)
+                    .put("exists", t.exists())
+                    .put("isDir", t.isDirectory)
+                    .put("isFile", t.isFile)
+                    .put("size", if (t.isFile) t.length() else 0L)
+                    .put("mtimeMs", t.lastModified())
+                    .put("canRead", t.canRead())
+                    .put("canWrite", t.canWrite())
+            }
+            "mkdir" -> {
+                val t = resolved.target
+                val ok = t.isDirectory || t.mkdirs() || (isRoot && privilegedExec("mkdir -p ${shQuote(t.absolutePath)}", 10)?.exitCode == 0)
+                if (!ok) throw IllegalStateException("创建目录失败：${t.absolutePath}")
+                JSONObject().put("ok", true).put("operation", "mkdir").put("hostPath", t.absolutePath)
+            }
+            "search" -> {
+                val q = params.optString("query").trim()
+                require(q.isNotEmpty()) { "search 操作需要提供 query 关键词" }
+                val limit = params.optInt("limit", 50).coerceIn(1, 200)
+                val maxDepth = params.optInt("maxDepth", 4).coerceIn(1, 8)
+                val rootDir = resolved.target
+                val hits = JSONArray()
+                fun walk(dir: File, depth: Int) {
+                    if (depth > maxDepth || hits.length() >= limit) return
+                    val list = dir.listFiles() ?: return
+                    for (f in list) {
+                        if (hits.length() >= limit) break
+                        if (f.name.contains(q, ignoreCase = true)) {
+                            hits.put(JSONObject().put("name", f.name).put("path", f.absolutePath).put("isDir", f.isDirectory).put("size", if (f.isFile) f.length() else 0L))
+                        }
+                        if (f.isDirectory && !java.nio.file.Files.isSymbolicLink(f.toPath())) walk(f, depth + 1)
+                    }
+                }
+                walk(rootDir, 0)
+                JSONObject().put("ok", true).put("operation", "search").put("hostPath", rootDir.absolutePath).put("count", hits.length()).put("entries", hits)
+            }
+            else -> throw IllegalArgumentException("不支持的 files 操作：$op。可选 list / stat / search / mkdir / pull / push / delete / media_scan")
         }
     }
 
-    suspend fun executeHost(
-        cfg: MobileUseConfig,
-        backend: MobileBackendKind,
+    internal suspend fun executeHost(
+        access: HostShellAccess,
         params: JSONObject,
+        bypassBuiltinGuards: Boolean = false,
         privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
     ): JSONObject {
-        if (!cfg.allowHostShell) {
-            throw IllegalStateException(
-                "系统命令默认关闭。如需执行，请在「设置 → 手机操控」中开启「允许执行系统命令」。",
-            )
-        }
-        val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
-        if (!hasPriv) {
-            throw IllegalStateException("手机系统命令需要 Root 或 Shizuku，当前仅连接无障碍服务")
-        }
+        access.requireReady()
         val op = params.optString("operation", "shell").trim().lowercase()
         val timeoutSec = params.optInt("timeoutSec", 20).coerceIn(1, 90)
         val maxOutputChars = 48_000
 
         val cmd = when (op) {
-            "shell" -> {
-                val raw = params.optString("command").trim()
-                val blocked = MobileUseLogic.checkDangerousHostCommand(raw)
-                if (blocked != null) throw IllegalStateException(blocked)
-                raw
-            }
+            "shell" -> MobileUseLogic.hostCommand(params, bypassBuiltinGuards = bypassBuiltinGuards)
             "logcat" -> {
                 val lines = params.optInt("lines", 120).coerceIn(10, 600)
                 val tag = params.optString("tag").trim()
-                val level = params.optString("level", "D").trim().uppercase().take(1)
+                val levelRaw = params.optString("level", "D").trim().uppercase().take(1)
+                val level = if (levelRaw in setOf("V", "D", "I", "W", "E", "F", "S")) levelRaw else throw IllegalArgumentException("非法 logcat 级别：$levelRaw")
                 val pkg = params.optString("packageName").trim()
                 if (params.optBoolean("clear", false)) {
                     "logcat -c && echo CLEARED"
                 } else {
-                    val filter = if (tag.isNotEmpty()) "${shQuote("$tag:$level")} '*:S'" else "*:$level"
+                    val filter = if (tag.isNotEmpty()) "${shQuote("$tag:$level")} '*:S'" else shQuote("*:$level")
                     val base = "logcat -d -t $lines -v time $filter"
                     if (pkg.isNotEmpty()) "$base | grep -F ${shQuote(pkg)} | tail -n $lines" else base
                 }
@@ -455,20 +617,38 @@ internal object MobileUseExtraOps {
                 val q = params.optString("query").trim()
                 if (q.isEmpty()) "ps -A | head -n 120" else "ps -A | grep -iF ${shQuote(q)} | head -n 80"
             }
+            "service_list" -> {
+                val q = params.optString("query").trim()
+                if (q.isEmpty()) "service list | head -n 160" else "service list | grep -iF ${shQuote(q)} | head -n 100"
+            }
             else -> throw IllegalArgumentException(
-                "不支持的 host 操作：$op。可选 shell / logcat / settings_get / settings_put / getprop / setprop / dumpsys / ps",
+                "不支持的 host 操作：$op。可选 shell / logcat / settings_get / settings_put / getprop / setprop / dumpsys / ps / service_list",
             )
         }
 
         val res = privilegedExec(cmd, timeoutSec)
             ?: throw IllegalStateException("特权宿主执行器未就绪")
         val truncated = res.stdout.length > maxOutputChars
+        val outText = if (truncated) res.stdout.take(maxOutputChars) else res.stdout
+        val ok = res.exitCode == 0
         return JSONObject()
-            .put("ok", res.exitCode == 0)
-            .put("backend", backend.id)
+            .put("ok", ok)
+            .put("scope", "android")
+            .put("backend", access.backend.id)
+            .put("uid", access.uid ?: JSONObject.NULL)
             .put("operation", op)
             .put("exitCode", res.exitCode)
             .put("truncated", truncated)
-            .put("output", if (truncated) res.stdout.take(maxOutputChars) else res.stdout)
+            .put("output", outText)
+            .apply {
+                if (!ok) {
+                    val errSummary = when {
+                        outText.isNotBlank() -> outText.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(200)
+                        res.exitCode == 124 -> "命令执行超时（退出码 124）"
+                        else -> "命令执行失败（退出码 ${res.exitCode}）"
+                    }
+                    put("error", errSummary ?: "命令执行失败（退出码 ${res.exitCode}）")
+                }
+            }
     }
 }

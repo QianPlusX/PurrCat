@@ -318,7 +318,7 @@ object UnicodeCellWidth {
 
 /**
  * 完整终端双屏缓冲（主屏 + 备用屏 + 10,000 行环形回滚 + Reflow + 命令块追踪 + 全文搜索）：
- * - 全部状态变更由 `SolbraidTerminalEngine` 的单一锁串行保护；
+ * - 全部状态变更由 `GaliaisTerminalEngine` 的单一锁串行保护；
  * - 渲染器读取轻量快照（`ViewportSnapshot`）实现无锁 120fps 绘制。
  */
 class TerminalBuffer(

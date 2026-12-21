@@ -108,8 +108,6 @@ internal fun ToolchainAptTab(
     var querying by remember { mutableStateOf(false) }
     var pendingConfirm by remember { mutableStateOf<Pair<String, String>?>(null) } // action to pkgName
 
-    val curatedLibs = listOf("build-essential", "cmake", "clang", "ninja-build", "pkg-config", "xz-utils", "libssl-dev", "sqlite3", "ffmpeg", "jq")
-
     CrispCard(padding = PaddingValues(12.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -147,7 +145,7 @@ internal fun ToolchainAptTab(
                 })
             }
             if (aptWritable) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     CompactActionButton(text = "更新索引", tonal = true, onClick = {
                         if (!busy && runtimeReady) {
                             onBusyChange(true)
@@ -158,9 +156,6 @@ internal fun ToolchainAptTab(
                             }
                         }
                     })
-                    curatedLibs.forEach { pkg ->
-                        CompactActionButton(text = pkg, onClick = { if (!busy && runtimeReady) pendingConfirm = "install" to pkg })
-                    }
                 }
             }
         }
@@ -172,7 +167,8 @@ internal fun ToolchainAptTab(
         if (packages.isEmpty()) {
             Text("输入关键词点击「已装」或「搜源」查看系统软件包。", style = SolTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.padding(14.dp))
         } else {
-            packages.take(60).forEachIndexed { idx, p ->
+            val visible = remember(packages) { packages.take(60) }
+            visible.forEachIndexed { idx, p ->
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -189,13 +185,13 @@ internal fun ToolchainAptTab(
                     }
                     if (aptWritable) {
                         if (p.installed) {
-                            CompactActionButton(text = "卸载", danger = true, onClick = { if (!busy && runtimeReady) pendingConfirm = "remove" to p.name })
+                            CompactActionButton(text = "卸载", danger = true, enabled = runtimeReady && !busy, onClick = { pendingConfirm = "remove" to p.name })
                         } else {
-                            CompactActionButton(text = "安装", primary = true, onClick = { if (!busy && runtimeReady) pendingConfirm = "install" to p.name })
+                            CompactActionButton(text = "安装", primary = true, enabled = runtimeReady && !busy, onClick = { pendingConfirm = "install" to p.name })
                         }
                     }
                 }
-                if (idx < packages.take(60).lastIndex) Hairline()
+                if (idx < visible.lastIndex) Hairline()
             }
         }
     }
@@ -264,19 +260,17 @@ internal fun ToolchainBuildAndMirrorTab(
             if (targets.isNotEmpty()) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     targets.forEach { t ->
-                        CompactActionButton(text = t.label, primary = true, onClick = {
-                            if (!busy && runtimeReady) {
-                                onBusyChange(true)
-                                scope.launch {
-                                    try {
-                                        onOutput(app.toolchains.runCompile(
-                                            cwd = t.cwd, ecosystem = t.ecosystem, command = t.command, args = t.args,
-                                            targetOs = if (t.crossCompile) crossOs else "",
-                                            targetArch = if (t.crossCompile && crossOs.isNotBlank()) crossArch else "",
-                                        ))
-                                    } catch (e: Exception) { app.conversations.notify("编译失败：${e.message}") }
-                                    finally { onBusyChange(false) }
-                                }
+                        CompactActionButton(text = t.label, primary = true, enabled = runtimeReady && !busy, onClick = {
+                            onBusyChange(true)
+                            scope.launch {
+                                try {
+                                    onOutput(app.toolchains.runCompile(
+                                        cwd = t.cwd, ecosystem = t.ecosystem, command = t.command, args = t.args,
+                                        targetOs = if (t.crossCompile) crossOs else "",
+                                        targetArch = if (t.crossCompile && crossOs.isNotBlank()) crossArch else "",
+                                    ))
+                                } catch (e: Exception) { app.conversations.notify("编译失败：${e.message}") }
+                                finally { onBusyChange(false) }
                             }
                         })
                     }
@@ -360,14 +354,12 @@ internal fun ToolchainBuildAndMirrorTab(
                 Text(c.label, style = SolTheme.typography.bodySmall, color = G.ink, modifier = Modifier.weight(1f))
                 Text(String.format("%.1f MB", c.bytes / 1048576.0), style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
                 if (c.bytes > 0L) {
-                    CompactActionButton(text = "清理", danger = true, onClick = {
-                        if (!busy && runtimeReady) {
-                            onBusyChange(true)
-                            scope.launch {
-                                try { app.toolchains.cleanCaches(listOf(c.id)) }
-                                catch (e: Exception) { app.conversations.notify("清理失败：${e.message}") }
-                                finally { onBusyChange(false) }
-                            }
+                    CompactActionButton(text = "清理", danger = true, enabled = runtimeReady && !busy, onClick = {
+                        onBusyChange(true)
+                        scope.launch {
+                            try { app.toolchains.cleanCaches(listOf(c.id)) }
+                            catch (e: Exception) { app.conversations.notify("清理失败：${e.message}") }
+                            finally { onBusyChange(false) }
                         }
                     })
                 }

@@ -1,5 +1,7 @@
 const fs = require('node:fs');
+const {spawnSync} = require('node:child_process');
 const path = require('node:path');
+const os = require('node:os');
 const zlib = require('node:zlib');
 const {readManifest, digestFile, planFiles, terminalFiles} = require('./component-manifest.cjs');
 
@@ -31,9 +33,76 @@ function buildDeterministicTarGz(dir) {
   return zlib.gzipSync(Buffer.concat(chunks), {level: 9});
 }
 
+// These are Linux guest libraries, not Android JNI libraries. N-API and libc
+// symbols are resolved by the guest Node executable, so no sysroot is needed.
+const guardTargets = {
+  'arm64-v8a': {arch: 'arm64', triple: 'aarch64-linux-gnu', machine: 183},
+  'x86_64': {arch: 'x64', triple: 'x86_64-linux-gnu', machine: 62},
+};
+const pageSize = 16384;
+
+function validGuard(elf, machine) {
+  if (elf.length < 64 || elf.readUInt32LE(0) !== 0x464c457f ||
+      elf[4] !== 2 || elf[5] !== 1 || elf.readUInt16LE(16) !== 3 ||
+      elf.readUInt16LE(18) !== machine || !elf.includes('napi_register_module_v1\0')) return false;
+  const table = Number(elf.readBigUInt64LE(32));
+  const stride = elf.readUInt16LE(54), count = elf.readUInt16LE(56);
+  if (stride < 56 || table + stride * count > elf.length) return false;
+  let executable = false;
+  for (let i = 0; i < count; i++) {
+    const p = table + i * stride;
+    if (elf.readUInt32LE(p) !== 1) continue; // PT_LOAD
+    if (elf.readBigUInt64LE(p + 48) < BigInt(pageSize) ||
+        (elf.readUInt32LE(p + 8) % pageSize) !== (elf.readUInt32LE(p + 16) % pageSize)) return false;
+    if (elf.readUInt32LE(p + 4) & 1) executable = true;
+  }
+  return executable;
+}
+
+function buildPluginGuard(runtime, dir, abi) {
+  if (!Object.hasOwn(guardTargets, abi)) throw new Error('Unsupported plugin process ABI ' + abi);
+  const {arch, triple, machine} = guardTargets[abi];
+  const name = 'plugin-sandbox-' + arch + '.node';
+  const dest = path.join(dir, name);
+  const compilers = [[triple + '-gcc'], ['clang', '--target=' + triple, '-fuse-ld=lld']];
+  if (process.platform === 'linux' && arch === process.arch) compilers.unshift(['cc'], ['gcc']);
+  const failures = [];
+  for (const [cmd, ...args] of compilers) {
+    const result = spawnSync(cmd, [...args, '-O2', '-fPIC', '-shared', '-nostdlib',
+      '-Wl,-z,relro,-z,now,-z,noexecstack,-z,max-page-size=' + pageSize + ',--build-id=none',
+      '-o', dest, path.join(runtime, 'plugin-sandbox.c')], {encoding: 'utf8', timeout: 30000});
+    if (result.status === 0 && fs.existsSync(dest)) {
+      const bytes = fs.readFileSync(dest);
+      if (validGuard(bytes, machine)) return {name, bytes};
+    }
+    fs.rmSync(dest, {force: true});
+    failures.push(cmd + ': ' + (result.error?.code || result.stderr?.trim() || 'invalid Linux N-API library'));
+  }
+  throw new Error('Building the ' + abi + ' plugin guard requires ' + triple + '-gcc or clang and ld.lld. ' + failures.join(' / '));
+}
+
+function buildPluginGuards(runtime, abis) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'purrcat-plugin-build-'));
+  try {
+    const requested = [...new Set(abis.split(',').map(abi => abi.trim()).filter(Boolean))];
+    if (!requested.length) throw new Error('Missing plugin process ABI');
+    return requested.map(abi => buildPluginGuard(runtime, dir, abi));
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+}
+
+// The PR job has no offline distribution archives. Exercise both architectures
+// through the same path used for packaging before signing any releases.
+if (process.argv[2] === '--check-plugin-guards') {
+  const guards = buildPluginGuards(path.resolve(__dirname, '../runtime'), Object.keys(guardTargets).join(','));
+  console.log('Verified plugin guards: ' + guards.map(guard => guard.name).join(', '));
+  return;
+}
+
 // 打包 runtime/ 平台脚本、三端原生桌面程序源码与共享工具 到 assets/galiais/runtime。
-const [runtime, archives, destination] = process.argv.slice(2);
-if (!runtime || !archives || !destination) throw new Error('Usage: runtime-assets.cjs <runtime-dir> <archives-dir> <output-dir>');
+const [runtime, archives, destination, requestedAbis] = process.argv.slice(2);
+if (!runtime || !archives || !destination) throw new Error('Usage: runtime-assets.cjs <runtime-dir> <archives-dir> <output-dir> [abis]');
 const output = path.resolve(destination);
 if (path.basename(output) !== 'runtimeAssets') throw new Error('Refusing to clean an unexpected asset output directory: ' + output);
 const manifestFile = path.join(runtime, 'components.json');
@@ -45,6 +114,7 @@ if (!fs.existsSync(path.join(nativeSrcDir, 'go.mod'))) throw new Error('Missing 
 const plan = fs.readFileSync(path.join(archives, manifest.plan.archive));
 const planEntries = planFiles(plan, manifest.plan);
 const terminal = manifest.terminal.flatMap(spec => terminalFiles(fs.readFileSync(path.join(archives, spec.archive)), spec));
+const guards = buildPluginGuards(runtime, requestedAbis ?? 'arm64-v8a');
 fs.rmSync(output, {recursive: true, force: true});
 const target = path.join(output, 'galiais', 'runtime');
 fs.mkdirSync(target, {recursive: true});
@@ -57,6 +127,7 @@ for (const name of names) {
     fs.copyFileSync(src, dst);
   }
 }
+for (const {name, bytes} of guards) fs.writeFileSync(path.join(target, name), bytes);
 fs.writeFileSync(path.join(target, 'pc-agent-native.tgz'), buildDeterministicTarGz(nativeSrcDir));
 for (const entry of terminal) fs.writeFileSync(path.join(target, entry.name), entry.bytes);
 fs.copyFileSync(manifestFile, path.join(target, 'components.json'));

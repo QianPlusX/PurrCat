@@ -15,12 +15,39 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InteractiveVisualComponentsTest {
+    @Test fun commandReportsRequireRealTestSummaries() {
+        val mixed = "bash -lc './gradlew test && git diff'"
+        assertNull(parseTestBuildReport(mixed, "verification 18 passed checks\n+ assert 1 failed", 0))
+        assertNull(parseTestBuildReport(mixed, "18 passed\n> Task :app:compileDebugKotlin", 0))
+        assertNull(parseTestBuildReport(mixed, "+ assertEquals(\"BUILD SUCCESSFUL\", text)", 0))
+        assertNull(parseTestBuildReport(mixed, "+ val fixture = \"Tests: 18 passed\"", 0))
+        assertEquals(1, parseTestBuildReport(mixed, "BUILD FAILED in 12s", 1)?.failed)
+        assertEquals(17, parseTestBuildReport("jest", "Tests: 1 failed, 17 passed, 18 total", 1)?.passed)
+        val python = parseTestBuildReport("python3 -m unittest", "Ran 18 tests in 0.37s\n\nOK", 0)
+        assertEquals("unittest", python?.framework)
+        assertEquals(18, python?.passed)
+        val gradle = parseTestBuildReport(mixed, "18 tests completed, 1 failed, 2 skipped", 1)
+        assertEquals(15, gradle?.passed)
+        assertEquals(2, gradle?.skipped)
+        val last = parseTestBuildReport("pytest", "2 passed in 0.1s\n3 passed, 1 failed in 0.1s", 1)
+        assertEquals(3, last?.passed)
+        assertEquals(1, last?.failed)
+        assertNull(parseTestBuildReport("pytest", "source: assert 18 passed == expected", 0))
+        val colored = parseTestBuildReport("pytest", "\u001b[32m=== 2 passed, 1 error in 0.8s ===\u001b[0m", 1)
+        assertEquals(1, colored?.failed)
+        assertEquals("0.8s", colored?.durationLabel)
+        val errors = parseTestBuildReport("unittest", "Ran 9 tests in 1.20s\n\nFAILED (failures=2, errors=1, skipped=1)", 1)
+        assertEquals(5, errors?.passed)
+        assertEquals(3, errors?.failed)
+        assertNull(parseTestBuildReport(mixed, "2 tests completed, 1 failed, 2 skipped", 1))
+        assertNull(parseTestBuildReport(mixed, "2 passed in 0.5s\ncommand failed", 1))
+    }
 
     @Test
     fun `ArtifactKind and extractor recognize SDUI fenced blocks, antArtifact, and show_widget`() {
-        assertEquals(ArtifactKind.SDUI, ArtifactKind.fromMimeOrLang("application/vnd.solbraid.sdui+json", null))
+        assertEquals(ArtifactKind.SDUI, ArtifactKind.fromMimeOrLang("application/vnd.galiais.sdui+json", null))
         assertEquals(ArtifactKind.SDUI, ArtifactKind.fromMimeOrLang(null, "sdui"))
-        assertEquals(ArtifactKind.SDUI, ArtifactKind.fromMimeOrLang(null, "solbraid-ui"))
+        assertEquals(ArtifactKind.SDUI, ArtifactKind.fromMimeOrLang(null, "galiais-ui"))
 
         val sduiJson = """{"title":"部署面板","nodes":[{"type":"metric","label":"状态","value":"健康"}]}"""
         val items = listOf(

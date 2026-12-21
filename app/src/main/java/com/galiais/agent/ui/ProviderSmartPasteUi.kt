@@ -6,7 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,7 +79,7 @@ internal fun SmartPasteInputDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "可粘贴地址和 API Key、cURL 命令、export、.env、Claude settings.json、opencode.json 或 solbraid:// 链接。导入时会忽略示例密钥。",
+                    "支持地址+Key、cURL、.env、export、Claude/OpenCode 配置或 galiais:// 链接，自动忽略示例密钥",
                     style = SolTheme.typography.bodySmall,
                     color = G.inkMuted,
                 )
@@ -269,7 +269,7 @@ internal fun ProviderMatrixProbeDialog(
             modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            items(rowList, key = { it.optString("model") }) { row ->
+            itemsIndexed(rowList, key = { idx, it -> "$idx:${it.optString("model")}" }) { _, row ->
                 val model = row.optString("model")
                 val resObj = row.optJSONObject("results")
                 val rec = row.optString("recommended")

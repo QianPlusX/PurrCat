@@ -3,9 +3,12 @@ package com.galiais.agent
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.engine.ThemePresetCatalog
+import com.galiais.agent.ui.ActiveModalChildWindow
 import com.galiais.agent.ui.ColorEngine
+import com.galiais.agent.ui.InWindowModalHostState
 import com.galiais.agent.ui.designOf
 import com.galiais.agent.ui.galiaisColors
+import com.galiais.agent.ui.nextModalLayerOrder
 import com.galiais.agent.ui.resolveAgentAccentAndTint
 import com.galiais.agent.ui.ds.SolControlSpec
 import com.galiais.agent.ui.ds.computeVariableSlidingIndicatorBoundsPx
@@ -69,6 +72,8 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -366,7 +371,7 @@ class SolDesignSystemTest {
 
     @Test
     fun completionPackControlsBreadcrumbsStepperAvatarAndContextMeterWork() {
-        assertEquals(listOf("home", "…", "ui", "ds"), collapseSolBreadcrumbs(listOf("home", "agent", "workspace", "Solbraid", "ui", "ds"), maxVisible = 4))
+        assertEquals(listOf("home", "…", "ui", "ds"), collapseSolBreadcrumbs(listOf("home", "agent", "workspace", "Galiais", "ui", "ds"), maxVisible = 4))
         assertEquals(listOf("a", "b"), collapseSolBreadcrumbs(listOf("a", "", "  ", "b"), maxVisible = 4))
 
         assertEquals(SolStatusKind.Completed, resolveSolStepStatus(0, activeIndex = 1))
@@ -424,7 +429,7 @@ class SolDesignSystemTest {
         assertTrue(aiSrc.contains("SolAiEffectPolicy.resolve"))
 
         assertTrue(File(root, "docs/design/UI_ECOSYSTEM_BENCHMARK.md").isFile)
-        assertTrue(File(root, "docs/design/SOLBRAID_UI_SPEC.md").isFile)
+        assertTrue(File(root, "docs/design/GALIAIS_UI_SPEC.md").isFile)
     }
 
     @Test
@@ -474,7 +479,7 @@ class SolDesignSystemTest {
 
         // 3. Breadcrumb entries preserve original non-blank indices across ellipsis collapse
         val entries = resolveSolBreadcrumbEntries(
-            listOf("home", "", "agent", "workspace", "Solbraid", "ui", "ds"),
+            listOf("home", "", "agent", "workspace", "Galiais", "ui", "ds"),
             maxVisible = 4,
         )
         assertEquals(
@@ -606,7 +611,8 @@ class SolDesignSystemTest {
             "SubPageScaffold must not append trailing Spacer inside spacedBy Column",
             subPageBody.contains("if (scrollable) Spacer(Modifier.height(24.dp))"),
         )
-        assertTrue("InWindowPopoverHost must mount InWindowModalOverlay", componentsSrc.contains("InWindowModalOverlay("))
+        val popoverSrc = File(uiDir, "AnchoredPopover.kt").readText()
+        assertTrue("InWindowPopoverHost must mount InWindowModalOverlay", popoverSrc.contains("InWindowModalOverlay("))
 
         val primitivesSrc = File(uiDir, "UiPrimitives.kt").readText()
         assertTrue(primitivesSrc.substringAfter("fun GaliaisSheetScaffold(").contains("solVerticalScrollFade("))
@@ -838,9 +844,10 @@ class SolDesignSystemTest {
         assertTrue("GaliaisCheckbox must delegate to SolCheckboxVisual", checkSrc.contains("SolCheckboxVisual("))
         assertTrue("GaliaisRadio must delegate to SolRadioVisual", radioSrc.contains("SolRadioVisual("))
 
-        val popoverLayerSrc = componentsSrc.substringAfter("fun InWindowAnchoredPopoverLayer(").substringBefore("fun GaliaisAnchoredPopover(")
+        val popoverSrc = File(uiDir, "AnchoredPopover.kt").readText()
+        val popoverLayerSrc = popoverSrc.substringAfter("fun InWindowAnchoredPopoverLayer(").substringBefore("fun GaliaisAnchoredPopover(")
         assertFalse("InWindowAnchoredPopoverLayer must not paint a full-screen dark scrim", popoverLayerSrc.contains("scrimColor"))
-        assertTrue("GaliaisAnchoredPopoverSurface must shrink-wrap menus with IntrinsicSize.Max", componentsSrc.contains("IntrinsicSize.Max"))
+        assertTrue("GaliaisAnchoredPopoverSurface must shrink-wrap menus with IntrinsicSize.Max", popoverSrc.contains("IntrinsicSize.Max"))
         assertTrue("GaliaisDropdownMenu must use SolControlSpec.MenuMinWidth", componentsSrc.contains("SolControlSpec.MenuMinWidth"))
         assertTrue("SegmentedPillBar must use resolveSolSegmentedTokens", componentsSrc.substringAfter("fun <T> SegmentedPillBar(").substringBefore("fun <T> GaliaisScrollableTabBar(").contains("resolveSolSegmentedTokens("))
         assertTrue("GaliaisScrollableTabBar must use resolveSolSegmentedTokens", componentsSrc.substringAfter("fun <T> GaliaisScrollableTabBar(").substringBefore("fun GaliaisSwitch(").contains("resolveSolSegmentedTokens("))
@@ -853,17 +860,18 @@ class SolDesignSystemTest {
         assertTrue("SolPopover must use resolveSolPopoverSurfaceTokens", solOverlaysSrc.contains("resolveSolPopoverSurfaceTokens("))
         assertTrue("SolPopover must shrink-wrap with IntrinsicSize.Max", solOverlaysSrc.contains("IntrinsicSize.Max"))
 
-        val specDoc = File(root, "docs/design/SOLBRAID_UI_SPEC.md").readText()
-        assertTrue("SOLBRAID_UI_SPEC.md must codify v2.0 concentric radius & SolControlSpec rules", specDoc.contains("设计规范 v2.0") && specDoc.contains("SolControlSpec") && specDoc.contains("resolveSolPopoverSurfaceTokens"))
+        val specDoc = File(root, "docs/design/GALIAIS_UI_SPEC.md").readText()
+        assertTrue("GALIAIS_UI_SPEC.md must codify v2.0 concentric radius & SolControlSpec rules", specDoc.contains("设计规范 v2.0") && specDoc.contains("SolControlSpec") && specDoc.contains("resolveSolPopoverSurfaceTokens"))
 
         // 5. Regression guard against D8 >= 256 DEX register truncation crash in ChatScreen
-        val chatSrc = File(uiDir, "ChatScreen.kt").readText()
+        val chatHoldersSrc = File(uiDir, "ChatScreenStateHolders.kt").readText()
+        val chatOverlaysSrc = File(uiDir, "ChatScreenOverlays.kt").readText()
         assertTrue(
             "ChatScreen must group modal/session/draft MutableStates into @Stable state holders to stay strictly below 256 DEX registers",
-            chatSrc.contains("class ChatUiOverlayState") &&
-                chatSrc.contains("class ChatSessionUiState") &&
-                chatSrc.contains("class ChatDraftUiState") &&
-                chatSrc.contains("fun ChatScreenSecondarySheets("),
+            chatHoldersSrc.contains("class ChatUiOverlayState") &&
+                chatHoldersSrc.contains("class ChatSessionUiState") &&
+                chatHoldersSrc.contains("class ChatDraftUiState") &&
+                chatOverlaysSrc.contains("fun ChatScreenSecondarySheets("),
         )
         val verifierSrc = File(root, "tools/verify-runtime-package.cjs").readText()
         assertTrue(
@@ -918,5 +926,162 @@ class SolDesignSystemTest {
         val scrTabPerfSrc = componentsSrc.substringAfter("fun <T> GaliaisScrollableTabBar(").substringBefore("fun GaliaisSwitch(")
         assertFalse("Components.kt must not import CompositingStrategy", componentsSrc.contains("import androidx.compose.ui.graphics.CompositingStrategy"))
         assertFalse("GaliaisScrollableTabBar must avoid offscreen GPU FBO", scrTabPerfSrc.contains("compositingStrategy"))
+    }
+
+    @Test
+    fun modalHostStateRoutesDialogsAboveActiveChildSheetsAndDialogs() {
+        val mainView = Any()
+        val sheet1View = Any()
+        val sheet2View = Any()
+        val nestedSheetView = Any()
+        val rawDialogView = Any()
+
+        val rootHost = InWindowModalHostState(mainView)
+        val chatHost = InWindowModalHostState(mainView, parent = rootHost)
+        assertSame("Nested same-window hosts must share one windowRoot", rootHost, chatHost.windowRoot())
+
+        val orderBeforeSheet = nextModalLayerOrder()
+        assertSame(rootHost, rootHost.resolveActiveTargetHostFor(orderBeforeSheet))
+        assertSame(chatHost, chatHost.resolveActiveTargetHostFor(orderBeforeSheet))
+
+        // Sheet 1 opens inside nested chatHost (same mainView); global dialogs on rootHost must see it.
+        val sheet1Order = nextModalLayerOrder()
+        val sheet1Host = InWindowModalHostState(sheet1View, parent = chatHost)
+        val sheet1Child = ActiveModalChildWindow.Hosted(sheet1Host, sheet1Order)
+        chatHost.registerChildDialog(sheet1Child)
+
+        val siblingDialogOrder = nextModalLayerOrder()
+        assertSame(
+            "Dialog opened after sheet must forward into active sheet host",
+            sheet1Host,
+            rootHost.resolveActiveTargetHostFor(siblingDialogOrder),
+        )
+        assertSame(
+            "Dialog opened before sheet must not jump in front of newer sheet",
+            rootHost,
+            rootHost.resolveActiveTargetHostFor(orderBeforeSheet),
+        )
+
+        // Nested sheet inside sheet 1 must recursively become the topmost target.
+        val nestedOrder = nextModalLayerOrder()
+        val nestedHost = InWindowModalHostState(nestedSheetView, parent = sheet1Host)
+        val nestedChild = ActiveModalChildWindow.Hosted(nestedHost, nestedOrder)
+        sheet1Host.registerChildDialog(nestedChild)
+
+        val modalAboveNested = nextModalLayerOrder()
+        assertSame(nestedHost, rootHost.resolveActiveTargetHostFor(modalAboveNested))
+
+        // Closing nested sheet restores forwarding to sheet 1.
+        sheet1Host.unregisterChildDialog(nestedChild)
+        assertSame(sheet1Host, rootHost.resolveActiveTargetHostFor(modalAboveNested))
+
+        // Second sibling sheet takes precedence over sheet 1; unregistering falls back cleanly.
+        val sheet2Order = nextModalLayerOrder()
+        val sheet2Host = InWindowModalHostState(sheet2View, parent = rootHost)
+        val sheet2Child = ActiveModalChildWindow.Hosted(sheet2Host, sheet2Order)
+        rootHost.registerChildDialog(sheet2Child)
+
+        val modalAboveSheet2 = nextModalLayerOrder()
+        assertSame(sheet2Host, rootHost.resolveActiveTargetHostFor(modalAboveSheet2))
+
+        rootHost.unregisterChildDialog(sheet2Child)
+        assertSame(sheet1Host, rootHost.resolveActiveTargetHostFor(modalAboveSheet2))
+
+        // Unhosted entry on the SAME windowView as an already Hosted child is superseded by Hosted.
+        val redundantUnhosted = ActiveModalChildWindow.Unhosted(sheet1View, nextModalLayerOrder())
+        rootHost.registerChildDialog(redundantUnhosted)
+        assertSame(sheet1Host, rootHost.resolveActiveTargetHostFor(nextModalLayerOrder()))
+        rootHost.unregisterChildDialog(redundantUnhosted)
+
+        // Truly unhosted raw Dialog window forces fallback (null -> separate Android Dialog window above it).
+        val unhostedChild = ActiveModalChildWindow.Unhosted(rawDialogView, nextModalLayerOrder())
+        rootHost.registerChildDialog(unhostedChild)
+        assertNull(
+            "Unhosted child Dialog covering the window must force separate fallback Dialog",
+            rootHost.resolveActiveTargetHostFor(nextModalLayerOrder()),
+        )
+
+        rootHost.unregisterChildDialog(unhostedChild)
+        chatHost.unregisterChildDialog(sheet1Child)
+        assertSame(rootHost, rootHost.resolveActiveTargetHostFor(nextModalLayerOrder()))
+    }
+
+    @Test
+    fun everyUiDialogWindowMountsInWindowModalHostAndRecycleBinOwnsConfirm() {
+        val root = repoRoot()
+        val uiDir = File(root, "app/src/main/java/com/galiais/agent/ui")
+        val rawDialogRegex = Regex("""(?<![A-Za-z0-9_])Dialog\s*\(""")
+        val dialogFiles = mutableListOf<String>()
+
+        for (file in uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.sortedBy { it.path }) {
+            val lines = file.readLines()
+            lines.forEachIndexed { idx, line ->
+                val trimmed = line.trim()
+                if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
+                if (!rawDialogRegex.containsMatchIn(line)) return@forEachIndexed
+                dialogFiles += "${file.name}:${idx + 1}"
+                val window = lines.subList(idx, minOf(lines.size, idx + 14)).joinToString("\n")
+                assertTrue(
+                    "${file.name}:${idx + 1} Dialog(...) must mount InWindowModalHost so modals above it never render behind",
+                    window.contains("InWindowModalHost(") || window.contains("InWindowModalHost {"),
+                )
+            }
+        }
+        assertTrue("Expected UI Dialog call sites to be audited", dialogFiles.size >= 15)
+
+        val popoverSrc = File(uiDir, "AnchoredPopover.kt").readText()
+        assertTrue(
+            "InWindowPopoverHost must link nested modalHost to parentModalHost",
+            popoverSrc.contains("InWindowModalHostState(view, parent = parentModalHost)"),
+        )
+        val sheetSrc = File(uiDir, "SolModalSheet.kt").readText()
+        assertTrue(
+            "GaliaisSheet must unregister from active dialog routing while dismissing",
+            sheetSrc.contains("registerAsActiveDialog = !dismissing"),
+        )
+        val fileDialogsSrc = File(uiDir, "files/FileDialogs.kt").readText()
+        val trashSheetBody = fileDialogsSrc
+            .substringAfter("fun FileBookmarksAndTrashSheet(")
+            .substringBefore("fun DiskUsageAnalyzerSheet(")
+        val sheetOpenIdx = trashSheetBody.indexOf("GaliaisSheet(onDismissRequest = onDismiss)")
+        val confirmIdx = trashSheetBody.indexOf("if (confirmEmptyTrash)")
+        val lastBraceIdx = trashSheetBody.lastIndexOf('}')
+        val sheetCloseIdx = trashSheetBody.lastIndexOf('}', lastBraceIdx - 1)
+        assertTrue(
+            "Recycle bin empty confirmation dialog must live inside GaliaisSheet",
+            sheetOpenIdx in 0 until confirmIdx && confirmIdx < sheetCloseIdx,
+        )
+    }
+
+    @Test
+    fun zeroPaddingCardsNeverDirectlyWrapSettingsToggleRows() {
+        val uiDir = File(repoRoot(), "app/src/main/java/com/galiais/agent/ui")
+        val toggleCall = Regex("""\b(?:SettingsToggleRow|SolSettingsToggle)\(""")
+        val padCall = Regex("""padding\([^)]*(?:horizontal|start|\d+\.dp)""")
+        val violations = mutableListOf<String>()
+        for (file in uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.sortedBy { it.path }) {
+            val lines = file.readLines()
+            lines.forEachIndexed { idx, line ->
+                if (!toggleCall.containsMatchIn(line)) return@forEachIndexed
+                var depth = 0
+                for (j in idx - 1 downTo maxOf(0, idx - 24)) {
+                    val prev = lines[j]
+                    depth += prev.count { it == '}' } - prev.count { it == '{' }
+                    if (depth < 0) {
+                        val openingLine = lines[j]
+                        if (padCall.containsMatchIn(openingLine)) break
+                        val header = lines.subList(maxOf(0, j - 2), j + 1).joinToString(" ")
+                        if (header.contains("CrispCard(") && header.contains("PaddingValues(0.dp)")) {
+                            val inner = lines.subList(j, idx).joinToString(" ")
+                            if (!padCall.containsMatchIn(inner)) {
+                                violations += "${file.name}:${idx + 1} wraps SettingsToggleRow directly inside CrispCard(padding = PaddingValues(0.dp))"
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        assertTrue("Zero-padding toggle card violations:\n${violations.joinToString("\n")}", violations.isEmpty())
     }
 }

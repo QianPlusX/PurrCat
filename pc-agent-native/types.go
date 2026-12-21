@@ -34,8 +34,9 @@ type AgentConfig struct {
 	CertFile        string `json:"certFile,omitempty"`
 	KeyFile         string `json:"keyFile,omitempty"`
 	DiscoveryPort   int    `json:"discoveryPort,omitempty"`
-	DisableDiscover bool   `json:"disableDiscovery,omitempty"`
-	DisableUsbWatch bool   `json:"disableUsbWatch,omitempty"`
+	DisableDiscover    bool   `json:"disableDiscovery,omitempty"`
+	DisableUsbWatch    bool   `json:"disableUsbWatch,omitempty"`
+	DisableUsbAutoPair bool   `json:"disableUsbAutoPair,omitempty"`
 }
 
 // MonitorInfo describes an attached desktop monitor in virtual screen coordinates.
@@ -153,10 +154,25 @@ func collectNetworks() []NetIfaceInfo {
 			out = append(out, NetIfaceInfo{Name: ifc.Name, Address: v4.String(), MAC: mac})
 		}
 	}
-	// Move non-198.18 and non-zero MAC interfaces to the front.
+	// Rank real physical LAN interfaces ahead of virtual bridges (docker0, br-*, veth*, virbr*) and TUN/fake-IP (198.18.*).
+	isVirtualIface := func(n NetIfaceInfo) bool {
+		low := strings.ToLower(n.Name)
+		if strings.HasPrefix(n.Address, "198.18.") || strings.HasPrefix(n.Address, "198.19.") {
+			return true
+		}
+		if n.MAC == "" || n.MAC == "00:00:00:00:00:00" {
+			return true
+		}
+		for _, pfx := range []string{"docker", "br-", "veth", "virbr", "cni", "flannel", "podman", "tun", "tap", "utun", "wg", "tailscale", "zt", "mihomo", "clash", "vboxnet", "vmnet"} {
+			if strings.HasPrefix(low, pfx) {
+				return true
+			}
+		}
+		return false
+	}
 	var preferred, fallback []NetIfaceInfo
 	for _, n := range out {
-		if !strings.HasPrefix(n.Address, "198.18.") && n.MAC != "" && n.MAC != "00:00:00:00:00:00" {
+		if !isVirtualIface(n) {
 			preferred = append(preferred, n)
 		} else {
 			fallback = append(fallback, n)

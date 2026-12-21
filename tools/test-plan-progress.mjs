@@ -68,6 +68,16 @@ export async function testPlanProgress() {
   assert.deepEqual(turn.planSteps, [], "Explicit clears take precedence over attached documents");
   recordTurnPlanUpdate(turn, {entries: steps, artifactType: "task", markdown: "- [ ] Old task"});
   assert.deepEqual(turn.planSteps, steps, "Structured progress takes precedence over document snapshots");
+  assert.equal(turn.hasPlanUpdate, true, "Explicit plan updates must mark turn.hasPlanUpdate");
+
+  // Verify hub never inherits record.plan into subsequent turns without plan updates,
+  // and clears record.plan when a turn completes without emitting its own plan.
+  assert.ok(hubSource.includes("planSteps: [],\n        planExplanation: null,\n        hasPlanUpdate: false,"),
+    "New turns must start with empty planSteps and hasPlanUpdate=false");
+  assert.ok(hubSource.includes("record.planUserMsgId = turn.latestUserMsgId || turn.userMsgId || null;"),
+    "Completed turn plans must record their owning planUserMsgId");
+  assert.ok(hubSource.includes("record.plan = []; record.planExplanation = null; record.planUserMsgId = null;"),
+    "Turns without plan updates must clear stale record.plan");
 
   const claudeSource = await fs.readFile(new URL("../runtime/claude-host.mjs", import.meta.url), "utf8");
   const historyStart = claudeSource.indexOf("function priorHistoryState(");

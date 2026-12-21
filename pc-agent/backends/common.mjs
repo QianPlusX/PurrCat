@@ -1,5 +1,6 @@
 // 跨平台通用文件操作、Shell 执行与主机系统信息模块（Windows / macOS / Linux 共享，零外部依赖）
 import fs from "node:fs/promises";
+import syncFs from "node:fs";
 import os from "node:os";
 import {createHash} from "node:crypto";
 import path from "node:path";
@@ -26,8 +27,8 @@ async function writeUploadChunk(target, params) {
   if (!upload) {
     if (params.cancel) return {ok: true};
     if (offset !== 0 || !params.truncate) throw new Error("上传偏移无效");
-    const part = path.join(path.dirname(target), ".solbraid-upload-" + id + ".part");
-    if (path.basename(target).toLowerCase().startsWith(".solbraid-upload-")) throw new Error("临时文件名保留");
+    const part = path.join(path.dirname(target), ".galiais-upload-" + id + ".part");
+    if (path.basename(target).toLowerCase().startsWith(".galiais-upload-")) throw new Error("临时文件名保留");
     upload = {id, target, part, totalSize, offset: 0, hash: createHash("sha256"), sha256: params.sha256};
     uploads.set(id, upload);
   }
@@ -156,15 +157,40 @@ export async function runShellCommand(params = {}) {
   });
 }
 
+export const previousDesktopName = "solbraid";
+
+export function importDesktopState(home) {
+  const dir = path.join(home, ".galiais-pc-agent");
+  const old = path.join(home, "." + previousDesktopName + "-pc-agent");
+  const info = syncFs.lstatSync(old, {throwIfNoEntry:false});
+  if (!info) return;
+  if (!info.isDirectory() || !syncFs.lstatSync(dir).isDirectory()) throw new Error("电脑端配置目录无效");
+  if (syncFs.lstatSync(path.join(dir,"config.json"),{throwIfNoEntry:false})) return;
+  for (const name of ["STOP","tls/server.key","tls/server.crt","config.json"]) {
+    if (name.startsWith("tls/")) {
+      const source = syncFs.lstatSync(path.join(old,"tls"),{throwIfNoEntry:false});
+      if (!source) continue;
+      const target = path.join(dir,"tls");
+      syncFs.mkdirSync(target,{recursive:true,mode:0o700});
+      if (!source.isDirectory() || !syncFs.lstatSync(target).isDirectory()) throw new Error("电脑端证书目录无效");
+    }
+    const src = path.join(old, name), dst = path.join(dir, name);
+    const file = syncFs.lstatSync(src, {throwIfNoEntry:false});
+    if (!file || syncFs.lstatSync(dst,{throwIfNoEntry:false})) continue;
+    if (!file.isFile()) throw new Error("电脑端配置文件无效");
+    syncFs.copyFileSync(src,dst,syncFs.constants.COPYFILE_EXCL);
+    syncFs.chmodSync(dst,0o600);
+  }
+}
+
 function isProtectedAgentConfigPath(targetPath) {
   const home = path.resolve(os.homedir());
-  const cfgDir = path.resolve(home, ".solbraid-pc-agent");
+  const cfgDir = path.resolve(home, ".galiais-pc-agent");
   const abs = path.resolve(targetPath);
   const norm = p => (process.platform === "win32" ? p.toLowerCase() : p);
   const nAbs = norm(abs);
-  const nCfg = norm(cfgDir);
-  if (nAbs === nCfg || nAbs.startsWith(nCfg + path.sep)) return true;
-  return false;
+  const previous = path.resolve(home, "." + previousDesktopName + "-pc-agent");
+  return [cfgDir, previous].map(norm).some(dir => nAbs === dir || nAbs.startsWith(dir + path.sep));
 }
 
 function isDangerousDeleteRoot(targetPath) {
@@ -199,7 +225,7 @@ export async function handleFilesAction(params = {}, act = normalizeFileAction(p
     : path.resolve(rawPath);
 
   if (isProtectedAgentConfigPath(target)) {
-    throw new Error("文件接口禁止访问电脑代理的配置目录 ~/.solbraid-pc-agent");
+    throw new Error("文件接口禁止访问电脑代理的配置目录 ~/.galiais-pc-agent");
   }
   if (act === "delete" && isDangerousDeleteRoot(target)) {
     throw new Error("安全策略禁止删除磁盘根目录或用户主目录");

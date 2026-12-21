@@ -58,8 +58,8 @@ class AuditBatch2M1Test {
         assertFalse(status.contains("prune"))
         assertFalse(status.contains("stagedLeases"))
         val leases = StagedApkLeases()
-        val apk = File(temp.root, "solbraid-test.apk")
-        val dm = File(temp.root, "solbraid-test.dm")
+        val apk = File(temp.root, "galiais-test.apk")
+        val dm = File(temp.root, "galiais-test.dm")
         leases.acquire(apk)
         for (file in listOf(apk, dm)) {
             file.writeText("data")
@@ -87,6 +87,7 @@ class AuditBatch2M1Test {
         shell("""
             heartbeat_instance() {$functions
             PKG=mock
+            user_id=10
             TX_ID=abc
             TARGET_VERSION=5
             HEARTBEAT_FILE=heartbeat
@@ -98,7 +99,10 @@ class AuditBatch2M1Test {
             heartbeat() {
                 printf '{"txId":"%s","ok":1,"versionCode":%s,"pid":%s,"processStartTime":%s}' "§1" "§2" "§3" "§4" > heartbeat
             }
-            am() { heartbeat abc 5 @@ "§expected_start"; }
+            am() {
+                [ "§1" = start ] && [ "§2" = --user ] && [ "§3" = 10 ] || return 1
+                heartbeat abc 5 @@ "§expected_start"
+            }
             sleep() { :; }
             launch_and_verify
             heartbeat wrong 5 @@ "§expected_start"

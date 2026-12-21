@@ -1,9 +1,13 @@
 {
   "priority": {
     "P0": [
-      "engine/fs/*", "engine/AppSettings.kt", "engine/mobile/*", "engine/*Security*", "engine/*Verification*",
+      "engine/fs/*", "engine/AppSettings.kt", "engine/AppSettingsExtras.kt", "engine/mobile/*", "engine/*Verification*",
       "engine/SuperAgentStore*", "engine/Maintenance*", "engine/UsbPc*", "app/src/main/AndroidManifest.xml",
-      "runtime/worktree-*", "runtime/safe-file-io*", "runtime/super-maintenance*", "runtime/security-*",
+      "runtime/worktree-*", "runtime/plugin-kernel.mjs", "runtime/plugin-validator.mjs", "runtime/plugin-store.mjs", "runtime/plugin-broker.mjs",
+      "runtime/plugin-sandbox*", "runtime/plugin-market.mjs", "runtime/host-control-*", "runtime/studio-overrides.mjs",
+      "runtime/plugin-operations.mjs", "runtime/plugin-worker-host.mjs", "runtime/fs-atomic.mjs", "runtime/safe-file-io*", "runtime/super-maintenance*", "runtime/security-*",
+      "runtime/credential-redactor.mjs", "runtime/irq-controller.mjs", "runtime/session-ledger.mjs",
+      "runtime/liveness-oracle.mjs", "runtime/pre-tool-gate.mjs", "runtime/network-recovery.mjs",
       "runtime/self-*", "runtime/components.json", ".github/workflows/android.yml", "tools/*signing*",
       "app/build.gradle.kts", "RootShell.kt", "ManagedRootProcess.kt", "engine/server/*", "runtime/*install*",
       "runtime/cli-components.mjs", ".github/workflows/maintenance.yml", "tools/regressions.py"
@@ -11,10 +15,17 @@
     "P2": ["docs/*", "*.md", ".agents/*", ".github/*template*", "LICENSE"]
   },
   "areas": {
+    "独立会话界面": {
+      "paths": ["panel/*", "panel-protocol/*", "SessionPanelService.kt", "runtime/mux-replay.mjs", "runtime/guest-mux.mjs",
+        "CliRpcConnection.kt", "VmRuntimeService.kt", "VmRuntimeSelfHeal.kt", "VmRuntimeMaintenance.kt", "engine/mobile/SelfBuildInstallCoordinator.kt",
+        "runtime/self-build-apk.sh", "ui/SettingsSelfBuildScreen.kt", "tools/test-keepalive.mjs"],
+      "jvm": ["SelfBuildConfigTest", "UniversalAgentTurnLifecycleTest"],
+      "device": ["ArchiveSignatureTest", "LiveRuntimeAcceptanceTest"]
+    },
     "文件与授权": {
       "paths": [
         "engine/fs/*", "engine/Workspace*", "ui/files/*", "ui/Files*", "ui/ProjectSheets*", "ui/Git*",
-        "ui/Workspace*", "runtime/*file*", "runtime/*mount*", "runtime/workspace-*", "tools/test-file-mount.sh"
+        "ui/Workspace*", "runtime/*file*", "runtime/fs-atomic.mjs", "runtime/workspace-*", "tools/test-file-mount.sh"
       ],
       "jvm": [
         "ExternalTreeRegressionTest", "FileManagerUnitTest", "FsProCapabilitiesTest", "AuditBatch3M5FsTest",
@@ -24,7 +35,7 @@
     },
     "工作区与编辑": {
       "paths": [
-        "engine/fs/*", "engine/AppSettings.kt", "engine/Workspace*", "ui/Workspace*", "ui/files/*",
+        "engine/fs/*", "engine/AppSettings.kt", "engine/AppSettingsExtras.kt", "engine/Workspace*", "ui/Workspace*", "ui/files/*",
         "ui/*Editor*", "ui/Syntax*", "ui/CustomSyntax*", "runtime/workspace-*"
       ],
       "jvm": ["DirectWorkspacesTest", "FileTransactionAndEditorTest", "ApkAndSyntaxProTest"],
@@ -35,57 +46,72 @@
         "runtime/components.json", "runtime/cli-*", "runtime/agent-hub.mjs", "runtime/*download*",
         "runtime/*install*", "runtime/*pi-*", "engine/Cli*", "engine/Agent*", "ui/Agent*", "ui/Cli*",
         "ui/SettingsEngine*", "tools/*component*", "tools/*cli*", ".github/scripts/*", "runtime/agent-*",
-        "runtime/solbraid-cli.mjs", "tools/prepare-antigravity.cjs"
+        "runtime/*-cli.mjs", "tools/test-agent-config.mjs", "tools/test-agent-control.mjs",
+        "runtime/guest-mux.mjs", "runtime/profile-manager.mjs", "tools/test-agent-cloning-and-linux-envs.mjs"
       ],
       "jvm": [
-        "AgentFeedbackTest", "AgentControlCenterTest", "AgentParityModelTest", "AgentProfileAndLinuxEnvTest",
+        "AgentReloadTest", "AgentFeedbackTest", "AgentControlCenterTest", "AgentParityModelTest", "AgentProfileAndLinuxEnvTest",
         "AgentProtocolAdaptationTest", "PiAndUniversalParityTest", "AuditBatch1M1Test", "AuditBatch1M3Test",
         "AuditBatch1M4Test", "AuditBatch1M5Test", "AuditBatch1M6Test"
       ],
-      "device": ["AgentChooserTest", "OnDemandRuntimeTest", "AgentFeedbackDeviceTest"]
+      "device": ["CloneEnvironmentAcceptanceTest", "AgentReloadAcceptanceTest", "AgentChooserTest", "OnDemandRuntimeTest", "AgentFeedbackDeviceTest"]
+    },
+    "Bot 协作": {
+      "paths": ["engine/Bot*", "engine/ExecutionRegistry.kt", "ui/Bot*", "engine/ConversationRepository.kt", "engine/ExecutionJournal.kt",
+        "ui/GaliaisApp.kt", "ui/ConversationListScreen.kt", "ui/SettingsScreen.kt", "ui/SuperAgentSettingsUi.kt", "docs/bots.md"],
+      "jvm": ["BotCoordinatorTest", "SuperAgentCoordinatorTest"],
+      "device": ["BotRoomAcceptanceTest", "BotLiveAcceptanceTest", "RoleRouteAndDeletionTest"]
     },
     "对话与委派": {
       "paths": [
         "ui/Chat*", "ui/Conversation*", "ui/*Drawer*", "ui/ProgressiveGlassChrome.kt", "ui/*Composer*",
         "ui/*Activity*", "ui/Timeline*", "ui/Codex*", "ui/Session*", "ui/*Delegation*", "ui/*Question*",
         "ui/RequestCard*", "ui/*Streaming*", "ui/*ToolImages*", "ui/*Message*", "ui/Command*",
-        "engine/*Engine.kt", "engine/*Protocol*", "engine/Conversation*", "engine/Delegation*", "engine/*Plan*",
+        "engine/*Engine.kt", "engine/HostPacketRouter.kt", "engine/*Protocol*", "engine/Conversation*", "engine/Delegation*", "engine/*Plan*",
         "engine/*Streaming*", "engine/Model.kt", "engine/*Message*", "engine/*Question*", "engine/ToolDetails*",
-        "runtime/*history*", "runtime/*claude*", "runtime/*codex*", "runtime/*conversation*",
+        "ui/ToolOrchestrationUi.kt",
+        "runtime/*history*", "runtime/*claude*",
+        "runtime/*subagent*", "runtime/unified-gateway-models.mjs", "runtime/model-input-types.mjs",
         "runtime/*session*", "runtime/*delegat*", "runtime/*agent-hub*", "runtime/*plan*",
         "runtime/*tool-details*", "tools/test-claude-*", "tools/test-audit-batch2-m2-*", "CliRpcConnection.kt",
-        "engine/CodexCollaboration.kt", "engine/DraftAttachmentStore.kt", "engine/TaskResult.kt",
-        "runtime/acp-driver.mjs", "runtime/agy-hidden-router.mjs", "runtime/ai-reviewer.mjs"
+        "engine/CodexCollaboration.kt", "engine/DraftAttachmentStore.kt", "engine/AttachmentStaging.kt", "engine/TaskResult.kt",
+        "ui/FileAttachmentCodec.kt", "ui/FileAttachmentPreviewDialog.kt",
+        "runtime/acp-driver.mjs", "runtime/agy-stream-driver.mjs", "runtime/agy-hidden-router.mjs", "runtime/ai-reviewer.mjs",
+        "runtime/hub-rpc-ops.mjs", "runtime/hub-cli-installer.mjs",
+        "runtime/liveness-oracle.mjs", "runtime/pre-tool-gate.mjs", "runtime/network-recovery.mjs",
+        "runtime/web-search-proxy.mjs", "runtime/web-fetch-proxy.mjs",
+        "runtime/hub-extensions.mjs", "runtime/memory-*.mjs", "engine/AdaptiveAdmission.kt"
       ],
       "jvm": [
         "ActivityStatusTest", "AsyncUserQuestionsTest", "ChatAgentsDrawerModelTest", "ChatComposerAndDraftTest",
-        "ChatEntryPerfTest", "ChatExpandedHeightTest", "ChatFileLinksTest", "ChatInteractionSuiteTest",
-        "ChatReadingLayoutTest",
-        "CodexCollaborationTest", "ConversationImagesTest", "ConversationListFilterTest",
-        "ConversationRevertRetryEditTest", "DelegationConfigurationTest", "DelegationCoordinatorTest",
+        "ChatEntryPerfTest", "ChatExpandedHeightTest", "ChatFileLinksTest", "ChatInteractionSuiteTest", "ChatReadingLayoutTest",
+        "CodexCollaborationTest", "CodexGoalTest", "CodexImageAndComposerUxTest", "ConversationImagesTest", "ConversationListFilterTest",
+        "ConversationRevertRetryEditTest", "ConversationTitlePolicyTest", "DelegationConfigurationTest", "DelegationCoordinatorTest",
         "DelegationLaunchGuardsTest", "EffortLabelAndTimelineListTest", "ExecutionPlanLifecycleTest",
         "MessageImageGalleryMathTest", "PlanProgressTest", "StreamingLifecycleTest", "StreamingOutputTest",
         "SubagentInspectorAllAgentsTest", "TimelineAndCodeReadingTest", "ToolDetailsTest", "ToolImagesTest",
         "UniversalAgentTurnLifecycleTest", "AuditBatch2M1Test", "AuditBatch2M2AndroidTest",
-        "AuditBatch2M2RuntimeTest", "AuditBatch2M3ChatTest", "AuditBatch2M4Test"
+        "AuditBatch2M2RuntimeTest", "AuditBatch2M3ChatTest", "AuditBatch2M4Test",
+        "AcpFileDiffTest", "ToolDetailsMetadataTest", "ToolOrchestrationUiTest", "AgentFullAccessSwitchTest", "FileAttachmentPipelineTest"
       ],
       "device": [
         "ActivityRowsAcceptanceTest", "ActivityStatusAcceptanceTest", "AsyncQuestionAcceptanceTest",
-        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "ConversationForkTest",
-        "DelegationAcceptanceTest", "ReasoningEffortAcceptanceTest", "ToolDetailsAcceptanceTest",
+        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "CodexGoalTest", "ConversationForkTest",
+        "DelegationAcceptanceTest", "AgentReloadAcceptanceTest", "ProviderSwitchTest", "ReasoningEffortAcceptanceTest", "ToolDetailsAcceptanceTest",
         "ToolImagePreviewTest"
       ]
     },
     "内容渲染": {
       "paths": [
         "ui/*Markdown*", "ui/*Native*", "ui/*Image*", "ui/*Artifact*", "ui/*Diff*", "ui/*Inline*", "ui/*Code*",
-        "ui/*Preview*", "ui/*Math*", "ui/Sdui*", "ui/PluginSdui*", "engine/*Diff*", "engine/*Artifact*",
-        "engine/*Image*", "ui/TextLineIndex.kt", "runtime/artifact-*"
+        "ui/*Preview*", "ui/*Math*", "ui/Sdui*", "ui/PluginSdui*", "ui/browser/*", "engine/browser/*",
+        "engine/*Diff*", "engine/*Artifact*", "engine/*Image*", "ui/TextLineIndex.kt",
+        "runtime/artifact-*", "runtime/browser-*", "runtime/mcp-tools-browser.mjs", "tools/test-in-app-browser.mjs"
       ],
       "jvm": [
         "ArtifactInspectionTest", "DiffInspectionTest", "FlagshipUxBenchmarkTest",
         "InteractiveVisualComponentsTest", "LargeContentTest", "MarkdownRichRenderingTest",
-        "AuditBatch2M3RenderTest"
+        "AuditBatch2M3RenderTest", "InAppBrowserTest"
       ],
       "device": ["ChatImageAcceptanceTest", "ToolImagePreviewTest", "ActivityRowsAcceptanceTest"]
     },
@@ -99,89 +125,101 @@
     },
     "主题与导航": {
       "paths": [
-        "ui/Theme*", "ui/*Motion*", "ui/*Color*", "ui/*Yarn*", "ui/*Icon*", "ui/*Components*",
+        "sol-core/*", "tools/sol-*", "tools/test-sol-*", "ui/Theme*", "ui/*Motion*", "ui/*Color*", "ui/*Yarn*", "ui/*Icon*", "ui/*Components*", "ui/AnchoredPopover.kt",
         "ui/*UiPrimitives*", "ui/GaliaisApp.kt", "ui/*Backdrop*", "ui/*Background*",
-        "ui/ProgressiveGlassChrome.kt", "ui/Sol*", "ui/ds/*", "ui/*RefreshRate*", "ui/*Settings*",
+        "ui/ProgressiveGlassChrome.kt", "ui/ModalWindowStack.kt", "ui/Sol*", "ui/ds/*", "ui/*RefreshRate*", "ui/*Settings*",
         "engine/Theme*", "app/src/main/res/*", "app/src/main/assets/*", "docs/design/*", "tools/*frames*",
         "tools/UiSnapshotCheck.java", "ThemeArtwork.kt", "island/*", "ui/Haptics.kt", "ui/ScrollableItems.kt",
-        "MainActivity.kt", "app/src/catalogBenchmark/*", "ui/ModalWindowStack.kt"
+        "MainActivity.kt", "app/src/catalogBenchmark/*", "app/src/test/resources/*"
       ],
       "jvm": [
-        "BackdropFilesTest", "ChoiceGridTest", "DynamicIslandTest", "PerfAndFlickerTest",
+        "BackdropFilesTest", "ChoiceGridTest", "DynamicIslandTest", "PerfAndFlickerTest", "SettingsAndProviderUiTest",
         "RetryPauseRecallAndThemeTest", "SolAtomicComponentsTest", "SolComponentContractTest",
         "SolDesignSystemTest", "SolDesignV3Test", "ThemeContrastAndDesignTest", "ThemeInlineStyleTest",
-        "UiTransitionAndTabStabilityTest", "YarnGlyphTest", "YarnThemeTest", "AuditBatch2M3IslandTest"
+        "UiTransitionAndTabStabilityTest", "YarnGlyphTest", "YarnThemeTest", "AuditBatch2M3IslandTest",
+        "UiCopyLengthRatchetTest"
       ],
       "device": [
         "AdaptiveAppearanceAcceptanceTest", "AtomicComponentsAcceptanceTest", "BackdropImportAcceptanceTest",
         "DesignSystemAcceptanceTest", "DesignV3AcceptanceTest", "GalleryFramesAcceptanceTest",
-        "MotionAcceptanceTest", "SectionSpacingTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
+        "MotionAcceptanceTest", "PageMotionTest", "SectionSpacingTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
       ]
     },
     "环境与终端": {
       "paths": [
-        "*RuntimeService*", "engine/*Runtime*", "engine/*Linux*", "engine/*Terminal*", "engine/*Ssh*",
+        "*RuntimeService*", "VmRuntimeMaintenance.kt", "engine/*Runtime*", "engine/*Linux*", "engine/*Terminal*", "engine/*Ssh*",
         "engine/*Toolchain*", "ui/*Terminal*", "ui/*Ssh*", "ui/*Linux*", "ui/*Runtime*", "ui/*Toolchain*",
         "ui/*Environment*", "ui/Sftp*", "runtime/*.sh", "runtime/*vm-*", "runtime/*terminal*",
         "runtime/*toolchain*", "runtime/*ssh*", "LinuxRuntime.kt", "ManagedRootProcess.kt", "RootShell.kt",
-        "Runtime*.kt", "VmNetworkBroker.kt", "engine/PortForwardManager.kt", "engine/ssh/*",
-        "engine/terminal/*", "runtime/android-network.c", "runtime/dev-tools-hub.mjs", "runtime/distro-ops.mjs",
-        "runtime/env-pty-*", "runtime/guest-mux.mjs", "runtime/oci-*", "runtime/project-deps-*",
-        "runtime/*-vm.cjs", "engine/magpie/*", "ui/*Magpie*", "runtime/launch-magpie*",
-        "app/src/main/assets/magpie/*", "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*"
+        "Runtime*.kt", "engine/PortForwardManager.kt", "engine/ssh/*",
+        "engine/terminal/*", "app/src/test/java/com/galiais/agent/*TerminalEngineTest.kt", "runtime/runtime-migration.sh", "runtime/dev-tools-hub.mjs", "runtime/distro-ops.mjs",
+        "tools/test-agent-cloning-and-linux-envs.mjs", "runtime/env-pty-*", "runtime/guest-mux.mjs", "runtime/mux-replay.mjs", "tools/test-keepalive.mjs", "runtime/oci-*", "runtime/project-deps-*",
+        "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*",
+        "runtime/adaptive-*.mjs", "engine/AdaptiveAdmission.kt", "tools/test-env-hub.mjs",
+        "app/src/test/java/com/galiais/agent/LinuxEnvTimezoneTest.kt"
       ],
       "jvm": [
-        "RuntimeKeepAliveTest", "NativeSshTerminalTest", "SshAndTerminalUiLogicTest",
-        "TerminalColorAndLayoutTest", "SolbraidTerminalEngineTest", "ToolchainModelTest",
-        "AuditBatch3M5TermSshTest", "AuditBatch3M1Test", "MagpieIntegrationTest"
+        "AgentProfileAndLinuxEnvTest", "LinuxEnvTimezoneTest", "RuntimeKeepAliveTest", "NativeSshTerminalTest", "SshAndTerminalUiLogicTest",
+        "TerminalColorAndLayoutTest", "GaliaisTerminalEngineTest", "ToolchainModelTest",
+        "AuditBatch3M5TermSshTest", "AuditBatch3M1Test", "AdaptiveAdmissionTest", "EnvHubSuiteTest"
       ],
-      "device": ["OnDemandRuntimeTest", "LiveRuntimeAcceptanceTest"]
+      "device": ["LinuxManagementTest", "CloneEnvironmentAcceptanceTest", "OnDemandRuntimeTest", "LiveRuntimeAcceptanceTest"]
     },
     "提供商与用量": {
       "paths": [
-        "engine/*Provider*", "engine/Network*", "ui/*Provider*", "ui/Usage*", "ui/Account*",
+        "engine/*Provider*", "engine/CustomProtocol.kt", "engine/Network*", "ui/*Provider*", "ui/Usage*", "ui/Account*",
         "runtime/*provider*", "runtime/*usage*", "runtime/*account*", "runtime/*gateway*",
-        "runtime/gemini-signatures.mjs", "engine/magpie/*"
+        "runtime/model*", "runtime/gemini-signatures.mjs", "engine/magpie/*", "ui/Magpie*"
       ],
       "jvm": [
-        "ProviderEndpointTest", "ProviderModelEffortsTest", "ProviderRequestOptionsTest",
+        "MagpieIntegrationTest", "ProviderEndpointTest", "ProviderModelEffortsTest", "ProviderModelCapabilityTest", "ProviderRequestOptionsTest",
         "ProviderUiComponentsTest", "NetworkResilienceTest", "SettingsAndProviderUiTest",
         "AccountTierAndModelSyncTest"
       ],
-      "device": ["ProviderEditorAcceptanceTest"]
+      "device": ["ProviderEditorAcceptanceTest", "ProviderSwitchTest"]
     },
     "资源库与插件": {
       "paths": [
-        "engine/Extension*", "ui/*Extension*", "ui/*Plugin*", "plugins/*", "runtime/*extension*",
-        "runtime/*plugin*", "runtime/*mcp*"
+        "engine/Extension*", "engine/HostPlugin*", "engine/HostOperationsRepository.kt", "engine/MemoryRepository.kt",
+        "engine/PluginWorkbench*", "engine/PluginTurnInterceptor.kt",
+        "ui/*Extension*", "ui/*Plugin*", "plugins/*", "sdk/plugin-sdk/*", "runtime/*extension*",
+        "runtime/*plugin*", "runtime/*mcp*", "runtime/skill-*.md", "runtime/studio-overrides.mjs", "runtime/self-build-service.mjs", "runtime/host-control-*",
+        "tools/test-plugin-*.mjs", "tools/plugin-publish.mjs", "tools/runtime-assets.cjs", "ui/Sdui*",
+        "ui/ArtifactStudioSheet.kt", "ui/MemoryAndPendingSkillsSection.kt", "docs/plugins.md", "runtime/memory-*.mjs", "runtime/skill-crystallize.mjs",
+        "runtime/colab-cli-bridge.mjs", "tools/test-colab-cli-bridge.mjs"
       ],
-      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest"],
-      "device": ["DesignSystemAcceptanceTest"]
+      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest", "PluginSurfaceStateTest", "PluginWorkbenchTest", "PluginFrameworkV2Test", "BotCoordinatorTest", "MemoryAndCrystallizeModelTest"],
+      "device": ["DesignSystemAcceptanceTest", "BotRoomAcceptanceTest"]
     },
     "手机与桌面桥接": {
       "paths": [
         "engine/mobile/*", "engine/*Computer*", "engine/*Remote*", "engine/*Usb*", "ui/*Mobile*",
-        "ui/*Computer*", "ui/*Remote*", "pc-agent/*", "pc-agent-native/*", "runtime/*computer*",
-        "runtime/*mobile*", "runtime/*ctl*", "tools/test-native-ctl.mjs", "runtime/*ui-tree*",
-        "app/src/main/aidl/*", "engine/server/*", "ui/QrScannerDialog.kt", "runtime/*remote-*",
-        "runtime/security-policy.mjs", "app/src/androidTest/java/com/galiais/agent/displaytest/*"
+        "ui/*Computer*", "ui/*Remote*", "ui/*Skydive*", "pc-agent/*", "pc-agent-native/*", "runtime/*computer*",
+        "runtime/*ctl*", "runtime/*skydive*", "tools/test-native-ctl.mjs", "tools/test-skydive-engine.mjs", "runtime/*ui-tree*",
+        "runtime/galiais-cli.mjs", "runtime/plugin-kernel.mjs", "runtime/plugin-mcp.mjs",
+        "runtime/extension-sync.mjs", "runtime/agent-hub.mjs", "engine/CodexEngine.kt",
+        "app/src/main/aidl/*", "engine/server/*", "ui/QrScannerDialog.kt", "runtime/*remote-*", "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs", "tools/test-computer-use-guard.mjs",
+        "runtime/security-policy.mjs", "runtime/security-event-log.mjs", "runtime/credential-redactor.mjs",
+        "app/src/androidTest/java/com/galiais/agent/displaytest/*",
+        "app/src/androidTest/*/IsolatedTestDisplay.kt", "app/src/catalogBenchmark/*/AcceptanceIme.kt"
       ],
       "jvm": [
-        "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest"
+        "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest", "SkydiveMobileArchitectureTest"
       ],
-      "device": []
+      "device": ["MobileUseImeTest", "ChatAcceptanceTest", "AsyncQuestionAcceptanceTest", "DesktopConnectTest"]
     },
     "持续维护": {
       "paths": [
-        "engine/Maintenance*", "engine/SuperAgentStore*", "ui/Maintenance*", "runtime/super-maintenance*",
-        "tools/test-super-agent-maintenance*", "docs/super-agent-*"
+        "engine/Maintenance*", "engine/ExecutionRegistry.kt", "engine/SuperAgentStore*", "ui/Maintenance*", "runtime/super-maintenance*",
+        "runtime/irq-controller.mjs", "tools/test-super-agent-maintenance*", "docs/super-agent-*"
       ],
       "jvm": ["MaintenancePolicyTest", "SuperAgentCoordinatorTest"],
-      "device": ["MaintenanceStoreTest", "SuperAgentDeliveryTest"]
+      "device": ["MaintenanceEditorTest", "MaintenanceStoreTest", "SuperAgentDeliveryTest"]
     },
     "构建与发布": {
       "paths": [
-        "*.gradle.kts", "gradle*", "app/*.pro", "app/src/main/AndroidManifest.xml", "ui/SettingsSelfBuild*",
+        "*.gradle.kts", "gradle*", "panel/*", "SessionPanelService.kt", "tools/test-self-update-watchdog.mjs",
+        "tools/test-audit-batch3-m1.mjs", "tools/test-audit-batch4-m1.mjs", "app/*.pro", "app/src/main/AndroidManifest.xml", "ui/SettingsSelfBuild*",
         "runtime/self-*", "runtime/components.json", ".github/workflows/*", ".github/scripts/*",
         "tools/*build*", "tools/*runtime*", "tools/*bundle*", "tools/*component*", "docs/building.md",
         "app/src/main/baseline-prof.txt", "app/src/androidTest/AndroidManifest.xml",
@@ -194,7 +232,8 @@
       "paths": [
         "AGENTS.md", "GEMINI.md", "CLAUDE.md", "LESSONS.md", "docs/*", ".agents/*", ".github/*", "tools/*.py",
         "tools/test-*.mjs", "tools/maintenance.json", "tools/self-test.mjs", "tools/*cli*", ".gitignore",
-        "*.md", ".claude/*", ".gitattributes", "LICENSE", "tools/device-acceptance-receiver.mjs"
+        "*.md", ".claude/*", ".gitattributes", "LICENSE", "tools/device-acceptance-receiver.mjs",
+        "tools/baselines/*"
       ],
       "jvm": [],
       "device": []

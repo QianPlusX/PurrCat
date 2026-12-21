@@ -201,7 +201,7 @@ export async function detectArchiveCompression(filePath) {
 }
 
 /** 在受限暂存目录内解压 RootFS 归档（支持 .tar.xz / .tar.gz / .tar.bz2 / .tar.zst / .tar）。 */
-export async function extractRootfsArchiveInStage({archivePath, destDir, allowedRoot = "/opt/solbraid-oci-stage"} = {}) {
+export async function extractRootfsArchiveInStage({archivePath, destDir, allowedRoot = "/opt/galiais-oci-stage"} = {}) {
   const cleanRoot = path.resolve(allowedRoot);
   const absArchive = path.resolve(String(archivePath || ""));
   const absDest = path.resolve(String(destDir || ""));

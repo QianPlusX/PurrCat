@@ -161,7 +161,7 @@ data class ThemeConfig(
         val BUBBLE_STYLES = setOf("auto", "neutral", "accent")
         val INLINE_CODE_STYLES = setOf("tinted_pill", "soft_shadow", "outlined", "plain_text")
         val LINK_STYLES = setOf("underline", "none", "pill")
-        val BACKDROP_ARTS = setOf("none", "solbraid_aurora", "kyoto_washi", "cyber_atelier", "alpine_mist", BACKDROP_CUSTOM)
+        val BACKDROP_ARTS = setOf("none", "galiais_aurora", "kyoto_washi", "cyber_atelier", "alpine_mist", BACKDROP_CUSTOM)
 
         fun fromJson(raw: String?, legacyMode: String? = null): ThemeConfig {
             val fallback = legacyMode?.takeIf { it in MODES }?.let { DEFAULT.copy(mode = it) } ?: DEFAULT
@@ -203,7 +203,10 @@ data class ThemeConfig(
                     inlineCodeColor = o.optLong("inlineCodeColor", d.inlineCodeColor),
                     linkColor = o.optLong("linkColor", d.linkColor),
                     linkStyle = o.optString("linkStyle", d.linkStyle),
-                    backdropArt = o.optString("backdropArt", d.backdropArt),
+                    backdropArt = when (val art = o.optString("backdropArt", d.backdropArt)) {
+                        "${PREVIOUS_NAMESPACE}_aurora" -> "galiais_aurora"
+                        else -> art
+                    },
                     backdropOpacity = o.optDouble("backdropOpacity", d.backdropOpacity.toDouble()).toFloat(),
                     customBackdropPath = o.optString("customBackdropPath", d.customBackdropPath),
                     illustrationStyle = o.optString("illustrationStyle", d.illustrationStyle),

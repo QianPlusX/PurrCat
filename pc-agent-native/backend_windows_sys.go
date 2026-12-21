@@ -10,6 +10,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -168,40 +169,70 @@ func (b *windowsBackend) WindowAction(params map[string]any) (map[string]any, er
 	return map[string]any{"ok": true, "action": act, "window": target}, nil
 }
 
+// EmptyClipboard makes the opener the owner. A null owner can make SetClipboardData fail.
+// Allocate and populate the movable buffer before touching the previous clipboard contents.
+func writeWindowsClipboard(text string) error {
+	units, err := syscall.UTF16FromString(text)
+	if err != nil {
+		return fmt.Errorf("文本包含空字符")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	name, _ := syscall.UTF16PtrFromString("STATIC")
+	hwnd, _, err := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(name)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	if hwnd == 0 {
+		return fmt.Errorf("无法创建剪贴板窗口: %w", err)
+	}
+	defer pDestroyWindow.Call(hwnd)
+	mem, _, err := pGlobalAlloc.Call(gmemMoveable, uintptr(len(units)*2))
+	if mem == 0 {
+		return fmt.Errorf("分配剪贴板缓冲区失败: %w", err)
+	}
+	defer func() {
+		if mem != 0 {
+			pGlobalFree.Call(mem)
+		}
+	}()
+	ptr, _, err := pGlobalLock.Call(mem)
+	if ptr == 0 {
+		return fmt.Errorf("锁定剪贴板缓冲区失败: %w", err)
+	}
+	copy(unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(units)), units)
+	pGlobalUnlock.Call(mem)
+	if ok, _, err := pOpenClipboard.Call(hwnd); ok == 0 {
+		return fmt.Errorf("无法打开剪贴板: %w", err)
+	}
+	defer pCloseClipboard.Call()
+	if ok, _, err := pEmptyClipboard.Call(); ok == 0 {
+		return fmt.Errorf("无法清空剪贴板: %w", err)
+	}
+	if ok, _, err := pSetClipboardData.Call(cfUnicodeText, mem); ok == 0 {
+		return fmt.Errorf("无法写入剪贴板: %w", err)
+	}
+	mem = 0 // ownership transferred
+	return nil
+}
+
 func (b *windowsBackend) ClipboardAction(params map[string]any) (map[string]any, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "get")))
+	if act == "set" {
+		text := paramStr(params, "text", "")
+		if err := writeWindowsClipboard(text); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "action": "set", "length": len([]rune(text))}, nil
+	}
+	if act != "get" {
+		return nil, fmt.Errorf("未知剪贴板操作")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if ret, _, _ := pOpenClipboard.Call(0); ret == 0 {
 		return nil, fmt.Errorf("无法打开 Windows 剪贴板，可能正被其他进程占用")
 	}
 	defer pCloseClipboard.Call()
-
-	if act == "set" {
-		text := paramStr(params, "text", "")
-		units := utf16.Encode([]rune(text))
-		units = append(units, 0)
-		byteLen := len(units) * 2
-		hMem, _, _ := pGlobalAlloc.Call(0x0002, uintptr(byteLen)) // GMEM_MOVEABLE
-		if hMem == 0 {
-			return nil, fmt.Errorf("GlobalAlloc 失败")
-		}
-		ptr, _, _ := pGlobalLock.Call(hMem)
-		if ptr == 0 {
-			_, _, _ = pGlobalFree.Call(hMem)
-			return nil, fmt.Errorf("GlobalLock 失败")
-		}
-		dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(units))
-		copy(dst, units)
-		_, _, _ = pGlobalUnlock.Call(hMem)
-		_, _, _ = pEmptyClipboard.Call()
-		if setRet, _, setErr := pSetClipboardData.Call(13, hMem); setRet == 0 {
-			_, _, _ = pGlobalFree.Call(hMem)
-			return nil, fmt.Errorf("SetClipboardData 失败: %v", setErr)
-		}
-		return map[string]any{"ok": true, "action": "set", "length": len([]rune(text))}, nil
-	}
-
 	hData, _, _ := pGetClipboardData.Call(13) // CF_UNICODETEXT
 	if hData == 0 {
 		return map[string]any{"ok": true, "text": ""}, nil

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -80,7 +81,7 @@ internal fun artifactSandboxResponse() = WebResourceResponse(
     mapOf("Content-Security-Policy" to "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"),
     """<!doctype html><meta charset="utf-8"><script>
         addEventListener("message", function init(event) {
-            if (event.source !== parent || event.data?.type !== "solbraid:init") return;
+            if (event.source !== parent || event.data?.type !== "galiais:init") return;
             removeEventListener("message", init);
             document.open();
             document.write(event.data.html);
@@ -89,7 +90,7 @@ internal fun artifactSandboxResponse() = WebResourceResponse(
     </script>""".byteInputStream(),
 )
 
-private const val INLINE_ARTIFACT_HOST = "artifact.solbraid.local"
+private const val INLINE_ARTIFACT_HOST = "artifact.galiais.local"
 
 /** 转义 U+2028 / U+2029，确保 JSON 字符串安全嵌入 WebView `evaluateJavascript` 表达式。 */
 internal fun escapeJsPayloadLiteral(json: String): String =
@@ -541,7 +542,7 @@ fun InlineVisualArtifactCard(
                                                     }
                                                 }
                                             },
-                                            "SolbraidInlineBridge",
+                                            "GaliaisInlineBridge",
                                         )
                                         webViewClient = object : ArtifactWebViewClient({ dead ->
                                             if (webViewHolder.view === dead) {
@@ -570,7 +571,7 @@ fun InlineVisualArtifactCard(
                                                 if (view == null || view !== webViewHolder.view || url?.substringBefore('?') != "https://$INLINE_ARTIFACT_HOST/artifact-viewer.html") return
                                                 val currentPayload = latestPayloadJson
                                                 view.tag = currentPayload
-                                                view.evaluateJavascript("window.SolbraidStudio && window.SolbraidStudio.render($currentPayload);") {
+                                                view.evaluateJavascript("window.GaliaisStudio && window.GaliaisStudio.render($currentPayload);") {
                                                     if (webViewHolder.view === view) pageLoaded = true
                                                 }
                                             }
@@ -592,7 +593,7 @@ fun InlineVisualArtifactCard(
                                     // 去重：仅当内容/主题变化时重渲染 WebView，彻底杜绝父重组触发的重复渲染与高度抖动风暴
                                     if (pageLoaded && wv.tag != payloadJson) {
                                         wv.tag = payloadJson
-                                        wv.evaluateJavascript("window.SolbraidStudio && window.SolbraidStudio.render($payloadJson);", null)
+                                        wv.evaluateJavascript("window.GaliaisStudio && window.GaliaisStudio.render($payloadJson);", null)
                                     }
                                 },
                             )
@@ -790,5 +791,5 @@ fun InlineCsvTableCard(
 @Composable
 fun InlineImageCard(destination: String, alt: String, modifier: Modifier = Modifier) {
     val image = remember(destination, alt) { com.galiais.agent.engine.MessageImage(destination, name = alt) }
-    MessageImageCard(image, modifier.fillMaxWidth(), showCaption = true)
+    MessageImageCard(image, modifier.widthIn(min = 96.dp, max = 264.dp), showCaption = alt.isNotBlank())
 }

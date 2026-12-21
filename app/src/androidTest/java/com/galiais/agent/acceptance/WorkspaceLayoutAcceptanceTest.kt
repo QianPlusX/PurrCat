@@ -2,7 +2,6 @@ package com.galiais.agent.acceptance
 
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.fs.FileRef
@@ -20,7 +19,7 @@ import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class WorkspaceLayoutAcceptanceTest {
-    @get:Rule val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule val compose = mainScreenComposeRule()
     private val app get() = compose.activity.application as GaliaisApplication
 
     @Test fun fileToolbarSwitchesBetweenSearchAndBrowsingWithoutRoot() {

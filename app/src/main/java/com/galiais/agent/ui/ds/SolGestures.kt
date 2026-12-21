@@ -71,11 +71,11 @@ import com.galiais.agent.ui.D
 import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.LocalReducedMotion
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 import kotlin.math.roundToInt
 
 /**
- * Solbraid 扩展包 B（Part 1）：手势物理交互原语（左滑显示操作托盘、拖拽排序列表、左右对比滑杆）。
+ * Galiais 扩展包 B（Part 1）：手势物理交互原语（左滑显示操作托盘、拖拽排序列表、左右对比滑杆）。
  * 吸收 beUI `Swipeable List / Before After Slider / Sortable List` 与 Cilo `Sortable`。
  */
 
@@ -155,7 +155,7 @@ fun SolSwipeRevealRow(
     }
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val density = LocalDensity.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val direction = if (rtl) -1f else 1f
@@ -299,7 +299,7 @@ fun <T> SolSortableList(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val density = LocalDensity.current
     val rowStepPx = with(density) { 56.dp.toPx() }
     val latestOnMove by rememberUpdatedState(onMove)
@@ -445,7 +445,7 @@ fun SolCompareSlider(
 ) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     var fraction by remember(initialFraction) {
         val safe = if (initialFraction.isFinite()) initialFraction else 0.5f
         mutableFloatStateOf(safe.coerceIn(0.05f, 0.95f))

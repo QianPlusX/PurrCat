@@ -143,7 +143,7 @@ class RuntimeKeepAliveTest {
 
     @Test
     fun parseShizukuSentinelExitCodeHandlesValidAndNoiseLines() {
-        val marker = "__SOLBRAID_SHIZUKU_END_abc123__"
+        val marker = "__GALIAIS_SHIZUKU_END_abc123__"
         assertEquals(0, parseShizukuSentinelExitCode("$marker:0", marker))
         assertEquals(127, parseShizukuSentinelExitCode("$marker:127  ", marker))
         assertEquals(1, parseShizukuSentinelExitCode("$marker:bad", marker))
@@ -263,6 +263,30 @@ class RuntimeKeepAliveTest {
         assertTrue(geom.layerWidth - geom.shadowRight >= spreadPx)
         assertTrue(geom.shadowTop >= spreadPx)
         assertTrue(geom.layerHeight - geom.shadowBottom >= spreadPx)
+    }
+
+    private fun chatScreenSource(): String {
+        val root = listOf(File("."), File("..")).first { File(it, "app/src/main/java").isDirectory }
+        return File(root, "app/src/main/java/com/galiais/agent/ui/ChatScreen.kt").readText()
+    }
+
+    @Test
+    fun scrollingChatNeverRecordsOrOverlaysTheTimelineForComposerEffects() {
+        val screen = chatScreenSource()
+        assertFalse(screen.contains("ChatComposerGlassOverlay("))
+        assertFalse(screen.contains("timelineCaptureLayer"))
+        assertFalse(screen.contains("rememberGraphicsLayer()"))
+        val viewport = screen.substringBefore("ChatTimelineViewport(").substringAfterLast(".padding(bottom = composerBottomPadDp)")
+        assertTrue(viewport.contains(".clipToBounds()"))
+        assertFalse(viewport.contains(".drawWithContent"))
+    }
+
+    @Test
+    fun scrollControlIsCenteredAboveTheMeasuredComposer() {
+        val placement = chatScreenSource().substringBefore("ScrollToBottomFab(").substringAfterLast("modifier = Modifier.align(")
+        assertTrue(placement.startsWith("Alignment.BottomCenter)"))
+        assertTrue(placement.contains(".padding(bottom = composerBottomPadDp"))
+        assertFalse(placement.contains("end ="))
     }
 
     @Test
@@ -538,5 +562,283 @@ class RuntimeKeepAliveTest {
         val cardSrc = File(repo, "app/src/main/java/com/galiais/agent/ui/RuntimeKeepAliveCard.kt").readText()
         assertTrue(cardSrc.contains("Root 状态异常"))
         assertTrue(cardSrc.contains("diag.error.isNullOrBlank()"))
+    }
+
+    @Test
+    fun muxReloadProbeHandlesLegacyTryAgainAndSeparatesReplayFromActiveWork() {
+        // Android LocalSocket SO_RCVTIMEO against pre-reloadState guest-mux (v1.0.7) throws IOException("Try again").
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Try again")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Resource temporarily unavailable")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("EAGAIN")))
+        assertTrue(isRecoverableMuxProbeIoError(java.net.SocketTimeoutException("Read timed out")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Connection refused")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Permission denied")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Broken pipe")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Connection reset by peer")))
+        assertFalse(isRecoverableMuxProbeIoError(java.io.IOException("corrupt framing")))
+
+        assertEquals(
+            MuxReloadProbeStatus.IDLE,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"agent-hub","busy":false,"activeWork":false,"hasReplay":false,"hasClient":false}"""),
+                peerPid = 42,
+                expectedChannel = "agent-hub",
+            ),
+        )
+        assertEquals(
+            MuxReloadProbeStatus.REPLAY_ONLY,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"agent-hub","busy":true,"activeWork":false,"hasReplay":true,"hasClient":false}"""),
+                peerPid = 42,
+                expectedChannel = "agent-hub",
+            ),
+        )
+        assertEquals(
+            MuxReloadProbeStatus.CLIENT_ONLY,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"codex:cx_1","busy":true,"activeWork":false,"hasReplay":false,"hasClient":true}"""),
+                peerPid = 42,
+                expectedChannel = "codex:cx_1",
+            ),
+        )
+        assertEquals(
+            MuxReloadProbeStatus.ACTIVE_WORK,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"claude","busy":true,"activeWork":true,"hasReplay":true,"hasClient":false}"""),
+                peerPid = 42,
+                expectedChannel = "claude",
+            ),
+        )
+        // Older bad75c4 daemon without activeWork stays conservative.
+        assertEquals(
+            MuxReloadProbeStatus.ACTIVE_WORK,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"gateway","busy":true}"""),
+                peerPid = 42,
+                expectedChannel = "gateway",
+            ),
+        )
+        assertTrue(
+            runCatching {
+                classifyMuxReloadReply(
+                    org.json.JSONObject("""{"pid":99,"channel":"gateway","busy":false}"""),
+                    peerPid = 42,
+                    expectedChannel = "gateway",
+                )
+            }.exceptionOrNull()?.message?.contains("身份不匹配") == true,
+        )
+
+        for (error in listOf(java.net.SocketTimeoutException(), java.io.EOFException(),
+            java.io.IOException("EAGAIN"), java.io.IOException("Permission denied"), java.io.IOException("Broken pipe"))) {
+            val status = classifyMuxProbeFailure(error, connected = false)
+            assertEquals(MuxReloadProbeStatus.UNKNOWN, status)
+            assertTrue(isProtectedMuxStatus(status, upgrading = true))
+            assertTrue(isProtectedMuxStatus(status, upgrading = false))
+        }
+        for (reason in listOf("ENOENT", "Connection refused")) {
+            assertEquals(MuxReloadProbeStatus.UNAVAILABLE, classifyMuxProbeFailure(java.io.IOException(reason), false))
+            assertEquals(MuxReloadProbeStatus.UNKNOWN, classifyMuxProbeFailure(java.io.IOException(reason), true))
+        }
+
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.UNAVAILABLE, upgrading = false))
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.UNAVAILABLE, upgrading = true))
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.IDLE, upgrading = false))
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.IDLE, upgrading = true))
+        // Same-version restart reattaches to drain replay; cross-version APK upgrade must not deadlock on stale replay.
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.REPLAY_ONLY, upgrading = false))
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.REPLAY_ONLY, upgrading = true))
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.CLIENT_ONLY, upgrading = false))
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.CLIENT_ONLY, upgrading = true))
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.ACTIVE_WORK, upgrading = false))
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.ACTIVE_WORK, upgrading = true))
+    }
+
+    @Test
+    fun fastReattachDecisionAndGenerationValidationContracts() {
+        assertTrue(
+            shouldFastReattachRuntime(
+                checkpointChanged = false,
+                hasHealthyBaseline = true,
+                recovered = false,
+                linuxReady = true,
+                vmProvisioned = true,
+                daemonPresent = true,
+                generationMatched = true,
+                runtimeScriptPresent = true,
+            ),
+        )
+        assertFalse(shouldFastReattachRuntime(true, true, false, true, true, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, false, false, true, true, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, true, true, true, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, false, true, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, true, false, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, true, true, false, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, true, true, true, false, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, true, true, true, true, false))
+
+        assertEquals(
+            "0.42.0",
+            resolveFastReattachCodexVersion(org.json.JSONObject("""{"userAgent":"codex_cli_rs/0.42.0 (Linux)"}"""), "fallback"),
+        )
+        assertEquals(
+            "fallback",
+            resolveFastReattachCodexVersion(org.json.JSONObject("""{"userAgent":"no-slash"}"""), "fallback"),
+        )
+        assertEquals("fallback", resolveFastReattachCodexVersion(null, "fallback"))
+
+        val tmpDir = java.nio.file.Files.createTempDirectory("galiais-reattach-gen").toFile()
+        try {
+            val sock = File(tmpDir, "gateway.sock")
+            val gen = File(tmpDir, "gateway.generation")
+            gen.writeText("native-v1:abc", Charsets.UTF_8)
+            assertTrue(isDirectMuxGenerationValid(sock, "native-v1:abc"))
+            assertTrue(isDirectMuxGenerationValid(sock, null))
+            assertTrue(isDirectMuxGenerationValid(sock, ""))
+            assertFalse(isDirectMuxGenerationValid(sock, "native-v2:abc"))
+            assertFalse(isDirectMuxGenerationValid(File(tmpDir, "missing.sock"), "native-v1:abc"))
+            val symGen = File(tmpDir, "sym.generation")
+            java.nio.file.Files.createSymbolicLink(symGen.toPath(), gen.toPath())
+            assertFalse(isDirectMuxGenerationValid(File(tmpDir, "sym.sock"), "native-v1:abc"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+
+        val bothRunning = java.util.concurrent.CountDownLatch(2)
+        val optionalFailures = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val parallel = connectChannelsInParallel(
+            startGateway = {
+                bothRunning.countDown()
+                assertTrue(bothRunning.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                org.json.JSONObject().put("ch", "gateway")
+            },
+            startHub = {
+                bothRunning.countDown()
+                assertTrue(bothRunning.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                org.json.JSONObject().put("ch", "agent-hub")
+            },
+            startCodex = { org.json.JSONObject().put("ch", "codex") },
+            startClaude = { throw IllegalStateException("claude offline") },
+            onOptionalFailure = { id, _ -> optionalFailures.add(id) },
+        )
+        assertEquals("gateway", parallel.gatewayInfo.getString("ch"))
+        assertEquals("agent-hub", parallel.hubInfo.getString("ch"))
+        assertEquals("codex", parallel.codexInfo?.getString("ch"))
+        assertNull(parallel.claudeInfo)
+        assertEquals(listOf("claude"), optionalFailures)
+
+        val requiredFailure = runCatching {
+            connectChannelsInParallel(
+                startGateway = { org.json.JSONObject().put("ok", true) },
+                startHub = { throw IllegalStateException("hub boom") },
+                startCodex = null,
+                startClaude = null,
+                onOptionalFailure = { _, _ -> },
+            )
+        }.exceptionOrNull()
+        assertTrue(requiredFailure?.message?.contains("Agent 服务：hub boom") == true)
+    }
+
+    @Test
+    fun transientRuntimeCardDeferralSuppressesFastReconnectFlashWithoutHidingActionableStates() {
+        assertTrue(shouldDeferTransientRuntimeCard("connecting", reattached = false, firstTimeSetup = false, installed = true))
+        assertTrue(shouldDeferTransientRuntimeCard("connecting", reattached = false, firstTimeSetup = false, installed = false))
+        assertTrue(shouldDeferTransientRuntimeCard("preparing", reattached = false, firstTimeSetup = false, installed = true))
+        assertFalse(shouldDeferTransientRuntimeCard("preparing", reattached = false, firstTimeSetup = false, installed = false))
+        assertTrue(shouldDeferTransientRuntimeCard("starting-engine", reattached = true, firstTimeSetup = false, installed = true))
+        assertTrue(shouldDeferTransientRuntimeCard("starting-engine", reattached = false, firstTimeSetup = false, installed = true))
+        assertFalse(shouldDeferTransientRuntimeCard("starting-engine", reattached = false, firstTimeSetup = false, installed = false))
+        assertFalse(shouldDeferTransientRuntimeCard("connecting", reattached = true, firstTimeSetup = true, installed = true))
+        assertFalse(shouldDeferTransientRuntimeCard("preparing", reattached = false, firstTimeSetup = true, installed = true))
+        for (immediateState in listOf("stopped", "standby", "error", "maintenance", "stopping", "ready")) {
+            assertFalse(
+                "State $immediateState must never be deferred",
+                shouldDeferTransientRuntimeCard(immediateState, reattached = true, firstTimeSetup = false, installed = true),
+            )
+        }
+    }
+
+    @Test
+    fun upgradeDeadlockRecoveryContractsAndUiEscapeHatch() {
+        val tmpDir = java.nio.file.Files.createTempDirectory("galiais-mux-pid-").toFile()
+        try {
+            val fakeProc = File(tmpDir, "proc").apply { mkdirs() }
+            val liveDir = File(fakeProc, "12345").apply { mkdirs() }
+            File(liveDir, "cmdline").writeBytes("/opt/node\u0000/opt/galiais-codex/android/guest-mux.mjs\u0000--daemon\u0000agent-hub\u0000".toByteArray())
+            val profileDir = File(fakeProc, "23456").apply { mkdirs() }
+            File(profileDir, "cmdline").writeBytes("/opt/node\u0000/opt/galiais-codex/android/guest-mux.mjs\u0000--daemon\u0000codex:cx_1\u0000".toByteArray())
+            val reusedDir = File(fakeProc, "34567").apply { mkdirs() }
+            File(reusedDir, "cmdline").writeBytes("/system/bin/sh\u0000-c\u0000sleep 99\u0000".toByteArray())
+
+            val livePid = File(tmpDir, "agent-hub.pid").apply { writeText("12345\n") }
+            val profilePid = File(tmpDir, "codex-cx_1.pid").apply { writeText("23456\n") }
+            val reusedPid = File(tmpDir, "reused.pid").apply { writeText("34567\n") }
+            val deadPid = File(tmpDir, "dead.pid").apply { writeText("99999\n") }
+            val invalidPid = File(tmpDir, "invalid.pid").apply { writeText("1\n") }
+
+            assertEquals(true, isMuxPidAlive(livePid, "agent-hub", fakeProc))
+            assertEquals(false, isMuxPidAlive(livePid, "codex", fakeProc))
+            assertEquals(true, isMuxPidAlive(profilePid, canonicalMuxChannelName("codex-cx_1"), fakeProc))
+            assertEquals(false, isMuxPidAlive(reusedPid, "agent-hub", fakeProc))
+            assertEquals(false, isMuxPidAlive(deadPid, "agent-hub", fakeProc))
+            assertEquals(false, isMuxPidAlive(invalidPid, "agent-hub", fakeProc))
+            assertNull(isMuxPidAlive(File(tmpDir, "missing.pid"), "agent-hub", fakeProc))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+
+        assertEquals(MuxReloadProbeStatus.UNAVAILABLE, parsePrivilegedMuxProbeStatus("""{"channel":"agent-hub","status":"unavailable"}""", "agent-hub"))
+        assertEquals(MuxReloadProbeStatus.IDLE, parsePrivilegedMuxProbeStatus("noise\n{\"channel\":\"agent-hub\",\"status\":\"idle\"}\n", "agent-hub"))
+        assertEquals(MuxReloadProbeStatus.REPLAY_ONLY, parsePrivilegedMuxProbeStatus("""{"channel":"codex","status":"replay_only"}""", "codex"))
+        assertEquals(MuxReloadProbeStatus.CLIENT_ONLY, parsePrivilegedMuxProbeStatus("""{"channel":"codex","status":"client_only"}""", "codex"))
+        assertEquals(MuxReloadProbeStatus.ACTIVE_WORK, parsePrivilegedMuxProbeStatus("""{"channel":"claude","status":"active_work"}""", "claude"))
+        assertEquals(MuxReloadProbeStatus.UNKNOWN, parsePrivilegedMuxProbeStatus("""{"channel":"other","status":"idle"}""", "claude"))
+        assertEquals(MuxReloadProbeStatus.UNKNOWN, parsePrivilegedMuxProbeStatus("not-json", "claude"))
+
+        val activeMsg = ProtectedWorkReport(listOf(MuxChannelIssue("agent-hub", MuxReloadProbeStatus.ACTIVE_WORK))).formatUpgradeBlockedMessage()
+        assertTrue(activeMsg.contains("Agent 服务") && activeMsg.contains("强制重启"))
+        assertTrue(isUpgradeBlockedRuntimeError(activeMsg))
+
+        val clientMsg = ProtectedWorkReport(listOf(MuxChannelIssue("codex", MuxReloadProbeStatus.CLIENT_ONLY))).formatUpgradeBlockedMessage()
+        assertTrue(clientMsg.contains("Codex") && clientMsg.contains("连接未断开") && clientMsg.contains("强制重启"))
+        assertTrue(isUpgradeBlockedRuntimeError(clientMsg))
+
+        val unknownMsg = ProtectedWorkReport(listOf(MuxChannelIssue("gateway", MuxReloadProbeStatus.UNKNOWN))).formatUpgradeBlockedMessage()
+        assertTrue(unknownMsg.contains("协议网关") && unknownMsg.contains("强制重启"))
+        assertTrue(isUpgradeBlockedRuntimeError(unknownMsg))
+        assertTrue(isUpgradeBlockedRuntimeError("旧版引擎仍有任务或状态未知，已保留运行环境，请稍后重连"))
+        assertFalse(isUpgradeBlockedRuntimeError("系统当前限制在后台启动前台服务，请打开应用后重试"))
+
+        // 强制重启必须无条件停止目标模式旧守护进程（即使 daemonPresent/hasArtifacts 漏检），但未安装环境跳过。
+        assertTrue(shouldStopModeOnRestart(linuxReady = true, vmProvisioned = true, daemonPresent = false, hasArtifacts = false, forceStop = true))
+        assertTrue(shouldStopModeOnRestart(linuxReady = true, vmProvisioned = true, daemonPresent = false, hasArtifacts = true, forceStop = false))
+        assertFalse(shouldStopModeOnRestart(linuxReady = true, vmProvisioned = true, daemonPresent = false, hasArtifacts = false, forceStop = false))
+        assertFalse(shouldStopModeOnRestart(linuxReady = false, vmProvisioned = true, daemonPresent = true, hasArtifacts = true, forceStop = true))
+
+        // RuntimeCard 错误态逃生舱：升级阻塞主按钮为「强制重启」+ 副按钮「重试重连」；一般已安装错误亦提供「强制重启」。
+        val blockedPlan = com.galiais.agent.ui.resolveRuntimeErrorActionPlan(activeMsg, installed = true, hasRestart = true)
+        assertEquals("强制重启", blockedPlan.primaryLabel)
+        assertTrue(blockedPlan.primaryForcesRestart)
+        assertEquals("重试重连", blockedPlan.secondaryLabel)
+        assertFalse(blockedPlan.secondaryForcesRestart)
+
+        val generalPlan = com.galiais.agent.ui.resolveRuntimeErrorActionPlan("网络超时", installed = true, hasRestart = true)
+        assertEquals("重新启动", generalPlan.primaryLabel)
+        assertFalse(generalPlan.primaryForcesRestart)
+        assertEquals("强制重启", generalPlan.secondaryLabel)
+        assertTrue(generalPlan.secondaryForcesRestart)
+
+        val uninstalledPlan = com.galiais.agent.ui.resolveRuntimeErrorActionPlan("下载失败", installed = false, hasRestart = true)
+        assertEquals("重新启动", uninstalledPlan.primaryLabel)
+        assertNull(uninstalledPlan.secondaryLabel)
+
+        val cwd = File(System.getProperty("user.dir") ?: ".")
+        val repo = if (File(cwd, "app/src/main/java").isDirectory) cwd else cwd.parentFile ?: cwd
+        val convListSrc = File(repo, "app/src/main/java/com/galiais/agent/ui/ConversationListScreen.kt").readText()
+        assertTrue(convListSrc.contains("onRestart = app.runtime::restart"))
+        val clientSrc = File(repo, "app/src/main/java/com/galiais/agent/engine/RuntimeClient.kt").readText()
+        assertTrue(clientSrc.contains("VmRuntimeService.EXTRA_FORCE_STOP"))
+        val serviceSrc = File(repo, "app/src/main/java/com/galiais/agent/VmRuntimeService.kt").readText()
+        assertTrue(serviceSrc.contains("closeStartupConnections(mode, upgrading = checkpoint.changed)"))
+        assertTrue(serviceSrc.contains("shouldStopModeOnRestart("))
     }
 }

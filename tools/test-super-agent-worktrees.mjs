@@ -10,7 +10,7 @@ import * as manager from '../runtime/worktree-manager.mjs';
 import {prepareWorktree, diffWorktree, diffWorkspace, mergeWorktree, discardWorktree, saveTicketRecord, listTicketRecords, deleteTicketRecord} from '../runtime/worktree-manager.mjs';
 
 export async function testSuperAgentWorktrees() {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'solbraid-superagent-'));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'galiais-superagent-'));
   const git = async (args, cwd = dir) => (await promisify(execFile)('git', args, {cwd})).stdout.trim();
   const managed = [];
   const records = [];

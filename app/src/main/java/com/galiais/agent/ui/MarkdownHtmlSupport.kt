@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.engine.PREVIOUS_SESSION
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -32,7 +33,7 @@ private val HTML_ENTITY_RE = Regex("""&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+
 private val HTML_TAG_RE = Regex("""^<\s*(/?)\s*([A-Za-z][A-Za-z0-9-]*)\b([\s\S]*?)(/?)\s*>$""")
 private val HTML_ATTR_RE = Regex("""([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
 private val CSS_RGB_RE = Regex("""^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$""", RegexOption.IGNORE_CASE)
-private val BARE_URL_RE = Regex("""(?:https?://|solbraid://session/|sb://s/)[^\s<>"'`「」『』【】（）《》，。；：！？、]+""", RegexOption.IGNORE_CASE)
+private val BARE_URL_RE = Regex("""(?:https?://|galiais://session/|$PREVIOUS_SESSION|sb://s/)[^\s<>"'`「」『』【】（）《》，。；：！？、]+""", RegexOption.IGNORE_CASE)
 private val CALLOUT_PREFIX_RE = Regex("""^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)][ \t]*""", RegexOption.IGNORE_CASE)
 
 private fun isCommonMarkPunctChar(ch: Char): Boolean {
@@ -590,7 +591,7 @@ private fun AnnotatedString.Builder.appendTextWithBareUrls(
     insideLink: Boolean,
     insideCode: Boolean,
 ) {
-    if (insideLink || insideCode || (!text.contains("http://") && !text.contains("https://") && !text.contains("solbraid://session/", ignoreCase = true) && !text.contains("sb://s/", ignoreCase = true))) {
+    if (insideLink || insideCode || (!text.contains("http://") && !text.contains("https://") && !text.contains("galiais://session/", ignoreCase = true) && !text.contains(PREVIOUS_SESSION, ignoreCase = true) && !text.contains("sb://s/", ignoreCase = true))) {
         append(text)
         return
     }
@@ -599,7 +600,7 @@ private fun AnnotatedString.Builder.appendTextWithBareUrls(
         val url = trimBareUrlMatch(m.value)
         if (url.length <= 8) continue
         if (m.range.first > cursor) append(text.substring(cursor, m.range.first))
-        val sessionBadge = if (url.startsWith("solbraid://session/", true) || url.startsWith("sb://s/", true)) {
+        val sessionBadge = if (url.startsWith("galiais://session/", true) || url.startsWith(PREVIOUS_SESSION, true) || url.startsWith("sb://s/", true)) {
             cfg.resolveSessionLabel?.invoke(url)
         } else null
         val displayLabel = if (sessionBadge != null) "\u00A0$sessionBadge\u00A0" else url
@@ -699,7 +700,7 @@ private fun AnnotatedString.Builder.applyHtmlLinkRange(
     val webStyle = linkSpanStyleFor(cfg, mediumWeight = false)
     val fileStyle = linkSpanStyleFor(cfg, mediumWeight = true)
     when {
-        (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:") || lower.startsWith("solbraid://session/") || lower.startsWith("sb://s/")) && openUrl != null -> {
+        (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:") || lower.startsWith("galiais://session/") || lower.startsWith(PREVIOUS_SESSION, true) || lower.startsWith("sb://s/")) && openUrl != null -> {
             addLink(
                 LinkAnnotation.Url(
                     url = href,
@@ -1113,7 +1114,7 @@ internal fun buildMarkdownInlineAnnotatedString(
                                     current.astChildren().forEach(::appendBody)
                                 }
                             }
-                            (lowerUrl.startsWith("https://") || lowerUrl.startsWith("http://") || lowerUrl.startsWith("mailto:") || lowerUrl.startsWith("solbraid://session/") || lowerUrl.startsWith("sb://s/")) && cfg.openUrl != null -> {
+                            (lowerUrl.startsWith("https://") || lowerUrl.startsWith("http://") || lowerUrl.startsWith("mailto:") || lowerUrl.startsWith("galiais://session/") || lowerUrl.startsWith(PREVIOUS_SESSION, true) || lowerUrl.startsWith("sb://s/")) && cfg.openUrl != null -> {
                                 val openUrl = cfg.openUrl
                                 withLink(
                                     LinkAnnotation.Url(

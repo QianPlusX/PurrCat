@@ -12,12 +12,19 @@ set -eu
 PKG="com.galiais.agent"
 script_dir=$(cd "$(dirname "$0")" && pwd)
 local_dir="/data/local"
-host_dir="$local_dir/solbraid-keepalive"
-base="${SOLBRAID_APP_FILES:-$(dirname "$script_dir")}"
-case "$base" in
-    /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
-    *) base=/data/user/0/com.galiais.agent/files ;;
-esac
+host_dir="$local_dir/galiais-keepalive"
+base="${GALIAIS_APP_FILES:-$(dirname "$script_dir")}"
+if [ "${GALIAIS_KEEPALIVE_LIB_ONLY:-0}" != "1" ]; then
+    . "$script_dir/host-identity.sh"
+    host_dir="$host_dir$host_suffix"
+    if [ -n "$host_suffix" ]; then
+        case "${1:-}" in
+            --migrate-boot-entries) exit 0 ;;
+            --install-*|--remove-*|--apply-system-policy|--disable-system-hardening)
+                echo '此安装不支持修改全局保活策略' >&2; exit 126 ;;
+        esac
+    fi
+fi
 root="$base/linux"
 mux_dir="$root/home/agent/.galiais/mux"
 fifo_path="$mux_dir/guard.ctl"
@@ -37,15 +44,15 @@ boot_circuit_file="$base/boot-circuit.stamp"
 hardening_disabled_file="$base/system-hardening.disabled"
 adb_dir="/data/adb"
 boot_dir="$adb_dir/service.d"
-boot_script="$boot_dir/99-solbraid-chroot.sh"
+boot_script="$boot_dir/99-galiais-chroot.sh"
 modules_dir="$adb_dir/modules"
 modules_update_dir="$adb_dir/modules_update"
-sys_mod_dir="$modules_dir/solbraid_systemize"
-sys_mod_update_dir="$modules_update_dir/solbraid_systemize"
-sys_wl_mounted="/system/etc/sysconfig/solbraid-whitelist.xml"
+sys_mod_dir="$modules_dir/galiais_systemize"
+sys_mod_update_dir="$modules_update_dir/galiais_systemize"
+sys_wl_mounted="/system/etc/sysconfig/galiais-whitelist.xml"
 wake_lock_file="/sys/power/wake_lock"
 wake_unlock_file="/sys/power/wake_unlock"
-wlock_name="solbraid_chroot_turn"
+wlock_name="galiais_chroot_turn${host_suffix:-}"
 
 app_uid=$(stat -c %u "$base" 2>/dev/null || echo 0)
 case "$app_uid" in ''|*[!0-9]*) app_uid=0 ;; esac
@@ -53,10 +60,7 @@ user_id=$((app_uid / 100000))
 
 # 防变砖硬边界：严禁触碰任何只读系统分区或挂载 OverlayFS 模块，所有状态仅限应用沙盒目录与 /data/adb/service.d 单文件脚本
 verify_zero_brick_invariants() {
-    case "$base" in
-        /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) return 0 ;;
-        *) echo '{"ok":false,"error":"安全拦截：仅允许在应用私有目录内写入保活状态"}' >&2; exit 1 ;;
-    esac
+    host_identity || exit 126
 }
 
 # 低内存安全水位保护：当整机 MemAvailable < 350MB 时自动将工作进程 OOM 保护从 -500 放宽至 -100，绝不与 system_server 争抢保命内存
@@ -278,7 +282,7 @@ is_pid_running_same_instance() {
     [ ! -d "/proc/$_ipr_pid" ] && kill -0 "$_ipr_pid" 2>/dev/null
 }
 
-# 严格判定命令行是否为本脚本的 --guard-loop 实例（按独立参数词匹配，拒绝松散子串误命中）
+# 严格判定命令行是否为本安装实例的 --guard-loop（按独立参数词匹配，拒绝跨包/跨用户误命中）
 is_guard_cmdline() {
     _igc_cmd="$1"
     [ -n "$_igc_cmd" ] || return 1
@@ -289,7 +293,12 @@ is_guard_cmdline() {
     IFS=' '
     for _igc_tok in $_igc_cmd; do
         case "$_igc_tok" in
-            */chroot-keepalive.sh|chroot-keepalive.sh) _igc_has_script=1 ;;
+            "$host_dir/chroot-keepalive.sh"|"$script_dir/chroot-keepalive.sh")
+                _igc_has_script=1
+                ;;
+            "/data/user/0/$PKG/files/vm-runtime/chroot-keepalive.sh"|"/data/data/$PKG/files/vm-runtime/chroot-keepalive.sh")
+                [ -z "${host_suffix:-}" ] && _igc_has_script=1
+                ;;
             --guard-loop) _igc_has_flag=1 ;;
         esac
     done
@@ -301,7 +310,7 @@ is_guard_cmdline() {
 # 纯 POSIX 读取纯数字 PID 文件（无外部子进程派生）
 read_pid_file() {
     _rpf_path="$1"
-    [ -r "$_rpf_path" ] || return 1
+    [ -f "$_rpf_path" ] && [ ! -L "$_rpf_path" ] && [ -r "$_rpf_path" ] || return 1
     _rpf_raw=""
     IFS= read -r _rpf_raw < "$_rpf_path" 2>/dev/null || true
     _rpf_raw="${_rpf_raw#"${_rpf_raw%%[! 	]*}"}"
@@ -445,11 +454,18 @@ is_our_runtime_pid() {
     esac
 }
 
+is_own_app_proc() {
+    [ -d "/proc/$1" ] || return 1
+    case "${app_uid:-0}" in ''|*[!0-9]*) return 0 ;; esac
+    [ "${app_uid:-0}" -lt 10000 ] && return 0
+    [ "$(stat -c %u "/proc/$1" 2>/dev/null || echo 0)" = "$app_uid" ]
+}
+
 find_android_app_pid() {
     _pids=$(pidof "$PKG" 2>/dev/null || true)
     for _p in $_pids; do
         case "$_p" in ''|*[!0-9]*) continue ;; esac
-        if [ "$_p" -gt 1 ] && [ -d "/proc/$_p" ]; then
+        if [ "$_p" -gt 1 ] && is_own_app_proc "$_p"; then
             printf '%s' "$_p"
             return 0
         fi
@@ -468,7 +484,7 @@ find_android_app_pid() {
                         case "$_rest" in
                             *[!" "]*) continue ;;
                         esac
-                        if [ -d "/proc/$_p" ]; then
+                        if is_own_app_proc "$_p"; then
                             printf '%s' "$_p"
                             break
                         fi
@@ -585,13 +601,20 @@ harden_host_only() {
     printf '{"ok":true,"hardened":true}\n'
 }
 
+list_mux_channels() {
+    printf '%s\n' gateway codex claude agent-hub mcp-pool
+    for _pf in "$mux_dir"/codex-*.pid "$mux_dir"/claude-*.pid; do
+        [ -r "$_pf" ] || continue
+        _bn=${_pf##*/}; printf '%s\n' "${_bn%.pid}"
+    done
+}
 harden_all_daemons() {
     [ "$(id -u)" = 0 ] || { echo '{"ok":false,"error":"需要 Root 权限"}' >&2; exit 1; }
     verify_zero_brick_invariants
     rm -f "$hardening_disabled_file" 2>/dev/null || true
     harden_android_app_process
     hardened=0
-    for ch in gateway codex claude agent-hub; do
+    for ch in $(list_mux_channels); do
         pf="$mux_dir/$ch.pid"
         [ -r "$pf" ] || continue
         pid=$(cat "$pf" 2>/dev/null | tr -dc '0-9' || true)
@@ -600,34 +623,24 @@ harden_all_daemons() {
             hardened=$((hardened + 1))
         fi
     done
-    # 顺带加固正在运行的 guard 自身，并确保编译守护进程（Gradle/Kotlin）不继承 -500 高权重
     if [ -r "$guard_pid_file" ]; then
         gpid=$(cat "$guard_pid_file" 2>/dev/null | tr -dc '0-9' || true)
         if [ -n "$gpid" ] && kill -0 "$gpid" 2>/dev/null; then
-            escape_pid_cgroups "$gpid" daemon
-            set_pid_oom "$gpid" -800
+            escape_pid_cgroups "$gpid" daemon; set_pid_oom "$gpid" -800
         fi
     fi
     demote_build_daemons
     printf '{"ok":true,"hardenedCount":%s}\n' "$hardened"
 }
-
 script_fingerprint() {
-    if command -v cksum >/dev/null 2>&1; then
-        cksum "$0" 2>/dev/null | cut -d' ' -f1-2 || true
-    else
-        wc -c < "$0" 2>/dev/null | tr -dc '0-9' || echo 0
-    fi
+    if command -v cksum >/dev/null 2>&1; then cksum "$0" 2>/dev/null | cut -d' ' -f1-2 || true
+    else wc -c < "$0" 2>/dev/null | tr -dc '0-9' || echo 0; fi
 }
-
 has_any_live_mux_daemon() {
-    for _ch in gateway codex claude agent-hub; do
-        _pf="$mux_dir/$_ch.pid"
-        [ -r "$_pf" ] || continue
+    for _ch in $(list_mux_channels); do
+        _pf="$mux_dir/$_ch.pid"; [ -r "$_pf" ] || continue
         _p=$(cat "$_pf" 2>/dev/null | tr -dc '0-9' || true)
-        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && is_our_runtime_pid "$_p"; then
-            return 0
-        fi
+        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && is_our_runtime_pid "$_p"; then return 0; fi
     done
     return 1
 }
@@ -657,10 +670,7 @@ revive_app_service_if_needed() {
     if [ -r "$revive_fail_file" ]; then
         fail_cnt=$(read_proc_int "$revive_fail_file" 0)
     fi
-    # 动态节流：
-    # - lease 周期巡检且宿主已存活时节流 120s（避免每 30s 反复唤醒 system_server / VmRuntimeService）；
-    # - 失败时退避 15s -> 30s -> 60s；
-    # - immediate（划卡断连/新任务启动）保持 8s 快速恢复。
+    # 动态节流：lease 且宿主存活 120s；失败退避 15/30/60s；宿主已死且无连续失败 2s 极速拉起，其余 8s。
     _min_gap=8
     if [ "$_rev_mode" = "lease" ] && [ -n "$apid" ] && [ -d "/proc/$apid" ]; then
         _min_gap=120
@@ -670,14 +680,14 @@ revive_app_service_if_needed() {
         _min_gap=30
     elif [ "$fail_cnt" -eq 1 ]; then
         _min_gap=15
+    elif [ -z "$apid" ] || [ ! -d "/proc/$apid" ]; then
+        _min_gap=2
     fi
     if [ "$now_rev" -gt 0 ] && [ "$prev_rev" -gt 0 ] && [ $((now_rev - prev_rev)) -lt "$_min_gap" ]; then
         release_dir_lock "$revive_lock_dir"
         return 0
     fi
-    # 先给予 30 秒临时白名单，确保 Android 12-16 允许无前台 Activity 时静默拉起前台服务；
-    # 所有系统 Binder 调用均施加硬超时（TERM + KILL 升级）。
-    run_bounded 6 cmd deviceidle tempwhitelist -d 30000 -u "$user_id" "$PKG" >/dev/null 2>&1 || true
+    # UID 0 直连 am 拉起前台服务；仅首次失败时补 30s 临时白名单再重试，省去无谓 Binder 延迟。
     _am_ok=0
     for _try in 1 2; do
         if run_bounded 8 am start-foreground-service --user "$user_id" \
@@ -688,7 +698,10 @@ revive_app_service_if_needed() {
             _am_ok=1
             break
         fi
-        [ "$_try" = 1 ] && sleep 1
+        if [ "$_try" = 1 ]; then
+            run_bounded 6 cmd deviceidle tempwhitelist -d 30000 -u "$user_id" "$PKG" >/dev/null 2>&1 || true
+            sleep 0.5 2>/dev/null || sleep 1
+        fi
     done
     printf '%s\n' "$now_rev" > "$revive_stamp_file.tmp.$$" 2>/dev/null || true
     mv -f "$revive_stamp_file.tmp.$$" "$revive_stamp_file" 2>/dev/null || true
@@ -766,18 +779,13 @@ write_guard_meta() {
 }
 
 ensure_fifo() {
+    for _ef_d in "$root" "$root/home" "$root/home/agent" "$root/home/agent/.galiais" "$mux_dir"; do [ ! -L "$_ef_d" ] || return 1; done
     mkdir -p "$mux_dir" 2>/dev/null || true
-    if [ -e "$fifo_path" ] && [ ! -p "$fifo_path" ]; then
-        rm -f "$fifo_path" 2>/dev/null || true
-    fi
-    if [ ! -p "$fifo_path" ]; then
-        mkfifo "$fifo_path" 2>/dev/null || mknod "$fifo_path" p 2>/dev/null || true
-    fi
-    if [ -p "$fifo_path" ]; then
-        if [ "$app_uid" -ge 10000 ]; then
-            chown "$app_uid:$app_uid" "$fifo_path" 2>/dev/null || true
-            chown "$app_uid:$app_uid" "$mux_dir" 2>/dev/null || true
-        fi
+    [ -d "$mux_dir" ] && [ ! -L "$mux_dir" ] || return 1
+    if [ -L "$fifo_path" ] || { [ -e "$fifo_path" ] && [ ! -p "$fifo_path" ]; }; then rm -f "$fifo_path" 2>/dev/null || true; fi
+    [ -p "$fifo_path" ] || mkfifo "$fifo_path" 2>/dev/null || mknod "$fifo_path" p 2>/dev/null || true
+    if [ -p "$fifo_path" ] && [ ! -L "$fifo_path" ]; then
+        [ "$app_uid" -ge 10000 ] && chown -h "$app_uid:$app_uid" "$fifo_path" "$mux_dir" 2>/dev/null || true
         chmod 660 "$fifo_path" 2>/dev/null || true
     fi
 }
@@ -813,11 +821,11 @@ run_guard_loop() {
     if [ "$_self_pg" = "$$" ] && [ "$_self_sid" = "$$" ]; then
         _self_excl="1"
     fi
-    if [ -z "${SOLBRAID_GUARD_TOKEN:-}" ]; then
-        SOLBRAID_GUARD_TOKEN="sg-$(date +%s 2>/dev/null || echo 0)-$$"
-        export SOLBRAID_GUARD_TOKEN
+    if [ -z "${GALIAIS_GUARD_TOKEN:-}" ]; then
+        GALIAIS_GUARD_TOKEN="sg-$(date +%s 2>/dev/null || echo 0)-$$"
+        export GALIAIS_GUARD_TOKEN
     fi
-    write_guard_meta "$$" "$_self_pg" "$_self_sid" "$_self_start" "$_self_excl" "$SOLBRAID_GUARD_TOKEN"
+    write_guard_meta "$$" "$_self_pg" "$_self_sid" "$_self_start" "$_self_excl" "$GALIAIS_GUARD_TOKEN"
     _pid_tmp="$guard_pid_file.tmp.$$"
     printf '%s\n' "$$" > "$_pid_tmp"
     chmod 644 "$_pid_tmp" 2>/dev/null || true
@@ -856,11 +864,11 @@ run_guard_loop() {
                 ;;
             detach)
                 (
-                    sleep 0.25 2>/dev/null || sleep 1
+                    sleep 0.08 2>/dev/null || sleep 1
                     [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
                     has_any_live_mux_daemon || exit 0
                     revive_app_service_if_needed immediate
-                    sleep 0.75 2>/dev/null || sleep 1
+                    sleep 2 2>/dev/null || sleep 2
                     [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
                     has_any_live_mux_daemon || exit 0
                     revive_app_service_if_needed immediate
@@ -1051,7 +1059,7 @@ stop_guard_process_only() {
         esac
     fi
 
-    # 读取持久化守卫元数据（即便组长先退出形成 PPID=1 孤儿，仍可借持久化独占 PGID + SOLBRAID_GUARD_TOKEN 核验并回收）
+    # 读取持久化守卫元数据（即便组长先退出形成 PPID=1 孤儿，仍可借持久化独占 PGID + GALIAIS_GUARD_TOKEN 核验并回收）
     _meta_pid=""; _meta_pgid=""; _meta_sid=""; _meta_start=""; _meta_excl="0"; _meta_tok=""
     if [ -r "$guard_meta_file" ]; then
         _mline=""
@@ -1112,7 +1120,7 @@ stop_guard_process_only() {
 
     # 单次宽行 ps 快照扫描全部遗留的 --guard-loop 进程、持久化独占组孤儿及其完整后代树：
     # 1) 共享组（如与 RootFsDaemon 同组，PGID != guard PID）绝不执行组杀，仅清理守卫本身及已验证后代；
-    # 2) 组长先死形成的孤儿（PPID=1），通过持久化 meta 的独占 PGID + SOLBRAID_GUARD_TOKEN 核验后精准回收；
+    # 2) 组长先死形成的孤儿（PPID=1），通过持久化 meta 的独占 PGID + GALIAIS_GUARD_TOKEN 核验后精准回收；
     # 3) 后代展开直至不动点（无 6 层上限截断）。
     if command -v ps >/dev/null 2>&1; then
         _ps_guard=$(ps -A -ww -o pid,ppid,pgid,args 2>/dev/null || ps -A -w -o pid,ppid,pgid,args 2>/dev/null || ps -A -o pid,ppid,pgid,args 2>/dev/null || ps -A -o PID,PPID,PGID,ARGS 2>/dev/null || true)
@@ -1144,7 +1152,7 @@ stop_guard_process_only() {
                     _is_guard=1
                 else
                     case "$_args" in
-                        *com.galiais.agent/files/vm-runtime*|*chroot-keepalive*)
+                        *"$host_dir"*|*"$base/vm-runtime"*|*"$PKG/files/vm-runtime"*|*chroot-keepalive*)
                             _full_cmd=$(read_proc_cmdline "$_p" || true)
                             is_guard_cmdline "$_full_cmd" && _is_guard=1
                             ;;
@@ -1167,9 +1175,9 @@ stop_guard_process_only() {
                     continue
                 fi
 
-                # 组长先死形成的孤儿回收：仅对匹配持久化独占 PGID 且 environ 持有本实例 SOLBRAID_GUARD_TOKEN 的成员生效
+                # 组长先死形成的孤儿回收：仅对匹配持久化独占 PGID 且 environ 持有本实例 GALIAIS_GUARD_TOKEN 的成员生效
                 if [ "$_meta_excl" = "1" ] && [ -n "$_meta_pgid" ] && [ -n "$_meta_tok" ] && [ "$_pg" = "$_meta_pgid" ]; then
-                    if proc_has_env_exact "$_p" "SOLBRAID_GUARD_TOKEN=$_meta_tok"; then
+                    if proc_has_env_exact "$_p" "GALIAIS_GUARD_TOKEN=$_meta_tok"; then
                         _record_target_pid "$_p"
                         _record_exclusive_pgid "$_meta_pgid"
                     fi
@@ -1308,11 +1316,12 @@ start_power_guard() {
     # 脚本已更新或旧守卫异常退出：先清干净旧守卫进程组及其所有遗留子进程，绝不写入用户主动停止标记
     stop_guard_process_only
     rm -f "$guard_pid_file" "$guard_meta_file" "$guard_ver_file" "$guard_state_file" 2>/dev/null || true
+    [ -f "$guard_log_file" ] && [ "$(wc -c < "$guard_log_file" 2>/dev/null || echo 0)" -ge 524288 ] && mv -f "$guard_log_file" "${guard_log_file}.1" 2>/dev/null || true
     _launch_tok="sg-$(date +%s 2>/dev/null || echo 0)-$$"
     if command -v setsid >/dev/null 2>&1; then
-        SOLBRAID_GUARD_TOKEN="$_launch_tok" setsid /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
+        GALIAIS_GUARD_TOKEN="$_launch_tok" setsid /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
     else
-        SOLBRAID_GUARD_TOKEN="$_launch_tok" nohup /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
+        GALIAIS_GUARD_TOKEN="$_launch_tok" nohup /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
     fi
     i=0
     while [ "$i" -lt 25 ]; do
@@ -1463,7 +1472,7 @@ disable_system_hardening() {
     apid=$(find_android_app_pid || true)
     [ -n "$apid" ] && set_pid_oom "$apid" 0
     reverted=0
-    for ch in gateway codex claude agent-hub; do
+    for ch in $(list_mux_channels); do
         pf="$mux_dir/$ch.pid"
         [ -r "$pf" ] || continue
         pid=$(cat "$pf" 2>/dev/null | tr -dc '0-9' || true)
@@ -1554,7 +1563,7 @@ verify_host_entries() {
         echo "脚本执行目录异常 · $script_dir != $host_dir" >&2
         return 1
     fi
-    for entry in "$host_dir/chroot-keepalive.sh" "$host_dir/run-linux.sh"; do
+    for entry in "$host_dir/host-identity.sh" "$host_dir/chroot-keepalive.sh" "$host_dir/run-linux.sh"; do
         if [ ! -f "$entry" ] || [ -L "$entry" ]; then
             echo "宿主脚本缺失或为符号链接：$entry" >&2
             return 1
@@ -1603,7 +1612,7 @@ migrate_boot_entries() {
 emit_module_service() {
     cat <<EOF
 #!/system/bin/sh
-export SOLBRAID_APP_FILES="$base"
+export GALIAIS_APP_FILES="$base"
 # PurrCat Systemless 模块开机初始化脚本（在确认 boot_completed=1 后执行开机策略；无法阻止当次挂载）
 MODDIR="\${0%/*}"
 (
@@ -1648,8 +1657,10 @@ verify_boot_health() {
             });
         }
         async function verify() {
+            const chans = ["gateway", "agent-hub"];
+            for (const opt of ["codex", "claude"]) if (fs.existsSync(path.join(home, ".galiais", "cli", opt, "active.json"))) chans.push(opt);
             for (let i = 0; i < 20; i++) {
-                const ready = await Promise.all(["gateway", "codex", "claude", "agent-hub"].map(connect));
+                const ready = await Promise.all(chans.map(connect));
                 if (ready.every(Boolean)) return;
                 await new Promise(resolve => setTimeout(resolve, 500));
             }
@@ -1670,10 +1681,10 @@ install_boot_script() {
         echo '{"ok":false,"error":"开机脚本或宿主目录权限校验失败"}' >&2
         exit 126
     }
-    tmp_boot=$(mktemp "$boot_dir/.solbraid.XXXXXXXX")
+    tmp_boot=$(mktemp "$boot_dir/.galiais.XXXXXXXX")
     cat > "$tmp_boot" <<EOF
 #!/system/bin/sh
-export SOLBRAID_APP_FILES="$base"
+export GALIAIS_APP_FILES="$base"
 # PurrCat Root chroot 开机低耗能预热脚本（含安全模式逃生与二次启动熔断防变砖保护）
 (
     [ "\$(getprop persist.sys.safemode 2>/dev/null)" = "1" ] && exit 0
@@ -1701,7 +1712,8 @@ export SOLBRAID_APP_FILES="$base"
     fi
     /system/bin/sh "$host_dir/chroot-keepalive.sh" --start-power-guard >/dev/null 2>&1 || exit 1
     if [ -f "$base/native-lib.path" ] && [ -f "$host_dir/run-linux.sh" ]; then
-        for ch in gateway codex claude agent-hub; do
+        for ch in gateway agent-hub codex claude; do
+            case "\$ch" in codex|claude) [ -f "$root/home/agent/.galiais/cli/\$ch/active.json" ] || continue ;; esac
             setsid /system/bin/sh "$host_dir/run-linux.sh" \
                 /opt/galiais-codex/usr/lib/chatgpt/resources/node \
                 /opt/galiais-codex/android/guest-mux.mjs --daemon "\$ch" </dev/null >/dev/null 2>&1 &
@@ -1758,16 +1770,16 @@ install_system_module() {
     mkdir -p "$stage/system/etc/sysconfig" || fail_stage "无法创建系统化模块目录"
 
     cat > "$stage/module.prop" <<EOF || fail_stage "无法写入 module.prop"
-id=solbraid_systemize
+id=galiais_systemize
 name=PurrCat System Resident
 version=v1 ($mod_mode)
 versionCode=1
 author=PurrCat
 description=Systemless sysconfig whitelist ($mod_mode) for PurrCat. Reboot required after install, update, or removal.
 EOF
-    printf '%s\n' "$mod_mode" > "$stage/.solbraid-mode" || fail_stage "无法写入模块模式记录"
+    printf '%s\n' "$mod_mode" > "$stage/.galiais-mode" || fail_stage "无法写入模块模式记录"
 
-    cat > "$stage/system/etc/sysconfig/solbraid-whitelist.xml" <<'EOF' || fail_stage "无法写入系统白名单配置"
+    cat > "$stage/system/etc/sysconfig/galiais-whitelist.xml" <<'EOF' || fail_stage "无法写入系统白名单配置"
 <?xml version="1.0" encoding="utf-8"?>
 <config>
     <allow-in-power-save package="com.galiais.agent" />
@@ -1793,8 +1805,8 @@ EOF
             x86*) abi_dir="x86"; zip_abi="x86" ;;
             *) abi_dir="arm64"; zip_abi="arm64-v8a" ;;
         esac
-        mkdir -p "$stage/system/etc/permissions" "$stage/system/priv-app/Solbraid/lib/$abi_dir" || fail_stage "无法创建 priv-app 目录"
-        cat > "$stage/system/etc/permissions/privapp-permissions-solbraid.xml" <<'EOF' || fail_stage "无法写入 privapp 权限配置"
+        mkdir -p "$stage/system/etc/permissions" "$stage/system/priv-app/Galiais/lib/$abi_dir" || fail_stage "无法创建 priv-app 目录"
+        cat > "$stage/system/etc/permissions/privapp-permissions-galiais.xml" <<'EOF' || fail_stage "无法写入 privapp 权限配置"
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
     <privapp-permissions package="com.galiais.agent">
@@ -1802,10 +1814,10 @@ EOF
     </privapp-permissions>
 </permissions>
 EOF
-        cp -f "$apk_src" "$stage/system/priv-app/Solbraid/Solbraid.apk" || fail_stage "复制 APK 到系统化模块失败"
+        cp -f "$apk_src" "$stage/system/priv-app/Galiais/Galiais.apk" || fail_stage "复制 APK 到系统化模块失败"
 
         # 收集所有原生可执行组件（libproot.so / libbin_*.so 等必须保留 0755 可执行权限）
-        lib_dst="$stage/system/priv-app/Solbraid/lib/$abi_dir"
+        lib_dst="$stage/system/priv-app/Galiais/lib/$abi_dir"
         copied_libs=0
         if [ -z "$custom_apk" ]; then
             apk_dir=$(dirname "$apk_src")
@@ -1832,11 +1844,11 @@ EOF
 
     # 显式统一属主、目录 0755、普通配置/APK 0644、原生 .so 与脚本 0755、SELinux system_file 上下文
     find "$stage" -type d -exec chmod 755 {} + || fail_stage "设置模块目录权限失败"
-    chmod 644 "$stage/module.prop" "$stage/.solbraid-mode" "$stage/system/etc/sysconfig/solbraid-whitelist.xml" || fail_stage "设置模块配置权限失败"
+    chmod 644 "$stage/module.prop" "$stage/.galiais-mode" "$stage/system/etc/sysconfig/galiais-whitelist.xml" || fail_stage "设置模块配置权限失败"
     chmod 755 "$stage/service.sh" || fail_stage "设置 service.sh 权限失败"
     if [ "$mod_mode" = "privapp" ]; then
-        chmod 644 "$stage/system/etc/permissions/privapp-permissions-solbraid.xml" "$stage/system/priv-app/Solbraid/Solbraid.apk" || fail_stage "设置 priv-app 文件权限失败"
-        chmod 755 "$stage/system/priv-app/Solbraid/lib/"*/*.so || fail_stage "设置原生组件可执行权限失败"
+        chmod 644 "$stage/system/etc/permissions/privapp-permissions-galiais.xml" "$stage/system/priv-app/Galiais/Galiais.apk" || fail_stage "设置 priv-app 文件权限失败"
+        chmod 755 "$stage/system/priv-app/Galiais/lib/"*/*.so || fail_stage "设置原生组件可执行权限失败"
     fi
     chown -R 0:0 "$stage" || fail_stage "设置模块 root 属主失败"
     if command -v chcon >/dev/null 2>&1; then
@@ -1849,7 +1861,7 @@ EOF
 
     # 正在挂载生效中的模块不得直接 rm -rf 替换底层文件，改用 Magisk/KernelSU/APatch 原生 modules_update 原子热更通道
     is_live_mounted=0
-    if [ -f "$sys_wl_mounted" ] || [ -d "/system/priv-app/Solbraid" ]; then
+    if [ -f "$sys_wl_mounted" ] || [ -d "/system/priv-app/Galiais" ]; then
         is_live_mounted=1
     fi
     if [ "$is_live_mounted" = "1" ] && [ -d "$sys_mod_dir" ]; then
@@ -1872,7 +1884,7 @@ remove_system_module() {
     verify_zero_brick_invariants
     rm -rf "$sys_mod_update_dir" 2>/dev/null || true
     is_live_mounted=0
-    if [ -f "$sys_wl_mounted" ] || [ -d "/system/priv-app/Solbraid" ]; then
+    if [ -f "$sys_wl_mounted" ] || [ -d "/system/priv-app/Galiais" ]; then
         is_live_mounted=1
     fi
     if [ "$is_live_mounted" = "1" ]; then
@@ -1907,7 +1919,7 @@ read_pid_cgroup() {
 is_cgroup_escaped() {
     cg="$1"
     case "$cg" in
-        ""|*"/uid_"*|*"/apps"*|*"/background"*|*"/frozen"*|*"/restricted"*) return 1 ;;
+        ""|*"/uid_"*|*"/apps"*|*"/frozen"*|*"/restricted"*) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -2000,9 +2012,9 @@ print_status() {
     sys_mod_mode="none"
     if [ -d "$sys_mod_update_dir" ]; then
         sys_mod_inst=true
-        if [ -r "$sys_mod_update_dir/.solbraid-mode" ]; then
-            sys_mod_mode=$(tr -d '\r\n ' < "$sys_mod_update_dir/.solbraid-mode" 2>/dev/null || echo "whitelist")
-        elif [ -f "$sys_mod_update_dir/system/priv-app/Solbraid/Solbraid.apk" ]; then
+        if [ -r "$sys_mod_update_dir/.galiais-mode" ]; then
+            sys_mod_mode=$(tr -d '\r\n ' < "$sys_mod_update_dir/.galiais-mode" 2>/dev/null || echo "whitelist")
+        elif [ -f "$sys_mod_update_dir/system/priv-app/Galiais/Galiais.apk" ]; then
             sys_mod_mode="privapp"
         else
             sys_mod_mode="whitelist"
@@ -2012,9 +2024,9 @@ print_status() {
             sys_mod_pending_rm=true
         elif [ ! -f "$sys_mod_dir/disable" ]; then
             sys_mod_inst=true
-            if [ -r "$sys_mod_dir/.solbraid-mode" ]; then
-                sys_mod_mode=$(tr -d '\r\n ' < "$sys_mod_dir/.solbraid-mode" 2>/dev/null || echo "whitelist")
-            elif [ -f "$sys_mod_dir/system/priv-app/Solbraid/Solbraid.apk" ]; then
+            if [ -r "$sys_mod_dir/.galiais-mode" ]; then
+                sys_mod_mode=$(tr -d '\r\n ' < "$sys_mod_dir/.galiais-mode" 2>/dev/null || echo "whitelist")
+            elif [ -f "$sys_mod_dir/system/priv-app/Galiais/Galiais.apk" ]; then
                 sys_mod_mode="privapp"
             else
                 sys_mod_mode="whitelist"
@@ -2030,7 +2042,7 @@ print_status() {
     oom_ok_count=0
     sample_cg=""
 
-    for ch in gateway codex claude agent-hub; do
+    for ch in $(list_mux_channels); do
         pid=$(read_pid_file "$mux_dir/$ch.pid" || true)
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && is_our_runtime_pid "$pid"; then
             live_count=$((live_count + 1))
@@ -2077,7 +2089,7 @@ print_status() {
         "$live_count" "$all_escaped" "$(json_escape "$sample_cg")" "$all_oom" "$channels_json"
 }
 
-if [ "${SOLBRAID_KEEPALIVE_LIB_ONLY:-0}" != "1" ]; then
+if [ "${GALIAIS_KEEPALIVE_LIB_ONLY:-0}" != "1" ]; then
     cmd="${1:-}"
     case "$cmd" in
         --harden-host) harden_host_only ;;

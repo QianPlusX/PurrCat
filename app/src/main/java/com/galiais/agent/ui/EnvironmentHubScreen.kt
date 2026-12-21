@@ -38,21 +38,28 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
-import com.galiais.agent.engine.EnvPresetTemplate
 import com.galiais.agent.engine.EnvVarEntry
 import com.galiais.agent.engine.GitIdentityConfig
-import com.galiais.agent.engine.RuntimeEnvEntry
+import com.galiais.agent.engine.LocalEnvDiscoveryResult
+import com.galiais.agent.engine.LocalEnvFileDiscovery
+import com.galiais.agent.engine.RuntimeEnvSnapshotResult
 import com.galiais.agent.engine.ShellAlias
-import com.galiais.agent.engine.curatedEnvPresets
+import com.galiais.agent.engine.detectEnvReferenceIssues
+import com.galiais.agent.engine.envVarMirrorPartner
+import com.galiais.agent.engine.findEnvVarReferences
+import com.galiais.agent.engine.isSensitiveEnvKey
+import com.galiais.agent.engine.previewDotEnvImport
 import com.galiais.agent.newId
 import kotlinx.coroutines.launch
 
@@ -80,13 +87,24 @@ fun EnvironmentHubScreen(
     var varSearch by remember { mutableStateOf("") }
     var editingVar by remember { mutableStateOf<EnvVarEntry?>(null) }
     var deletingVar by remember { mutableStateOf<EnvVarEntry?>(null) }
+    var duplicatingVar by remember { mutableStateOf<EnvVarEntry?>(null) }
     var creatingVar by remember { mutableStateOf(false) }
-    var presetSeed by remember { mutableStateOf<EnvPresetTemplate?>(null) }
     var showImportDotEnv by remember { mutableStateOf(false) }
     var showSnapshot by remember { mutableStateOf(false) }
+    var localDiscovery by remember { mutableStateOf<LocalEnvDiscoveryResult?>(null) }
+    var discoveryReload by remember { mutableStateOf(0) }
+    var importingLocal by remember { mutableStateOf(false) }
 
     val projectPaths = remember(settings.projects, settings.defaultCwd) {
         (listOf(settings.defaultCwd) + settings.projects).distinct()
+    }
+
+    LaunchedEffect(runtime.ready, discoveryReload) {
+        if (!runtime.ready) {
+            localDiscovery = null
+            return@LaunchedEffect
+        }
+        localDiscovery = runCatching { app.envSsh.discoverLocalEnvironment() }.getOrNull()
     }
 
     // Shell & Git 表单草稿状态
@@ -97,11 +115,15 @@ fun EnvironmentHubScreen(
     var gitEmail by remember(envConfig.git.userEmail) { mutableStateOf(envConfig.git.userEmail) }
     var gitBranch by remember(envConfig.git.defaultBranch) { mutableStateOf(envConfig.git.defaultBranch) }
     var gitAutoCrlf by remember(envConfig.git.autoCrlf) { mutableStateOf(envConfig.git.autoCrlf) }
+    var gitSigningKey by remember(envConfig.git.signingKey) { mutableStateOf(envConfig.git.signingKey) }
+    var gitGpgFormat by remember(envConfig.git.gpgFormat) { mutableStateOf(envConfig.git.gpgFormat) }
+    var gitCommitGpgSign by remember(envConfig.git.commitGpgSign) { mutableStateOf(envConfig.git.commitGpgSign) }
+    var gitAdopting by remember { mutableStateOf(false) }
     var shellSaving by remember { mutableStateOf(false) }
     var shellError by remember { mutableStateOf<String?>(null) }
 
     // 项目 .env 在线编辑状态
-    var selectedDotEnvCwd by remember(projectPaths) { mutableStateOf(projectPaths.firstOrNull() ?: settings.defaultCwd) }
+    var selectedDotEnvCwd by remember { mutableStateOf(projectPaths.firstOrNull() ?: settings.defaultCwd) }
     var dotEnvExists by remember { mutableStateOf(false) }
     var dotEnvContent by remember { mutableStateOf("") }
     var dotEnvLoading by remember { mutableStateOf(false) }
@@ -149,12 +171,28 @@ fun EnvironmentHubScreen(
 
     val enabledCount = envConfig.vars.count { it.enabled }
     val secretCount = envConfig.vars.count { it.secret }
+    val disabledCount = envConfig.vars.count { !it.enabled }
+    val managedGlobalKeys = remember(envConfig.vars) {
+        envConfig.vars.filter { it.scope == "global" }.mapTo(hashSetOf()) { it.key }
+    }
+    val trustedLocalFiles = remember(localDiscovery) {
+        localDiscovery?.files?.filter { it.trusted && it.vars.isNotEmpty() }.orEmpty()
+    }
+    val unmanagedLocalFiles = remember(trustedLocalFiles, managedGlobalKeys) {
+        trustedLocalFiles.filter { file -> file.vars.any { !it.alreadyManaged && it.key !in managedGlobalKeys } }
+    }
+    val untrustedLocalFiles = remember(localDiscovery) {
+        localDiscovery?.files?.filter { !it.trusted }.orEmpty()
+    }
+    val localAutoLoadedCount = remember(trustedLocalFiles) {
+        trustedLocalFiles.flatMap { it.vars }.map { it.key }.distinct().size
+    }
 
     SubPageScaffold(
-        title = "环境中心",
+        title = "环境变量与 Git",
         onBack = onBack,
         snackbar = snackbar,
-        loading = syncing || dotEnvLoading,
+        loading = syncing || dotEnvLoading || importingLocal || gitAdopting,
         actions = {
             if (runtime.ready) {
                 CompactActionButton("快照", onClick = { showSnapshot = true })
@@ -200,7 +238,11 @@ fun EnvironmentHubScreen(
             }
         } else {
             Text(
-                "已启用 $enabledCount 条，已加密 $secretCount 条 · PATH 新增 ${envConfig.extraPaths.size} 项 · 别名 ${envConfig.aliases.size} 个。仅对新启动的 Agent 和终端生效",
+                buildString {
+                    append("已启用 $enabledCount 条（加密 $secretCount）")
+                    if (localAutoLoadedCount > 0) append("· 本机私有 $localAutoLoadedCount 项生效")
+                    append("· PATH +${envConfig.extraPaths.size} · 别名 ${envConfig.aliases.size} · 全引擎生效")
+                },
                 style = SolTheme.typography.labelSmall,
                 color = G.inkMuted,
                 maxLines = 2,
@@ -227,9 +269,43 @@ fun EnvironmentHubScreen(
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
                     when (activeSection) {
             "vars" -> {
+                if (unmanagedLocalFiles.isNotEmpty() || untrustedLocalFiles.isNotEmpty()) {
+                    LocalEnvDiscoveryBanner(
+                        unmanagedFiles = unmanagedLocalFiles,
+                        untrustedFiles = untrustedLocalFiles,
+                        managedGlobalKeys = managedGlobalKeys,
+                        importing = importingLocal,
+                        onImportAll = {
+                            importingLocal = true
+                            scope.launch {
+                                try {
+                                    app.envSsh.importLocalEnvFiles(
+                                        paths = unmanagedLocalFiles.map { it.path },
+                                        scopeTag = "global",
+                                        treatSensitiveAsSecret = true,
+                                    )
+                                    discoveryReload++
+                                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                    throw cancel
+                                } catch (e: Exception) {
+                                    app.conversations.notify("导入本机配置失败：${e.message ?: "请重试"}")
+                                } finally {
+                                    importingLocal = false
+                                }
+                            }
+                        },
+                    )
+                }
+
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     SelectableChip("全部", selected = scopeFilter == "all", onClick = { scopeFilter = "all" })
                     SelectableChip("全局", selected = scopeFilter == "global", onClick = { scopeFilter = "global" })
+                    if (secretCount > 0) {
+                        SelectableChip("加密 · $secretCount", selected = scopeFilter == "secret", onClick = { scopeFilter = "secret" })
+                    }
+                    if (disabledCount > 0) {
+                        SelectableChip("已停用 · $disabledCount", selected = scopeFilter == "disabled", onClick = { scopeFilter = "disabled" })
+                    }
                     projectPaths.forEach { p ->
                         val tag = "project:$p"
                         SelectableChip(p.substringAfterLast('/').ifBlank { p }, selected = scopeFilter == tag, onClick = { scopeFilter = tag })
@@ -237,11 +313,12 @@ fun EnvironmentHubScreen(
                 }
 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    PrimaryPillButton("添加变量", icon = GaliaisIcons.Add, onClick = { presetSeed = null; creatingVar = true }, modifier = Modifier.weight(1f))
+                    PrimaryPillButton("添加变量", icon = GaliaisIcons.Add, onClick = { creatingVar = true }, modifier = Modifier.weight(1f))
                     SecondaryPillButton(".env 导入", onClick = { showImportDotEnv = true }, modifier = Modifier.weight(1f))
                     if (envConfig.vars.isNotEmpty()) {
                         CompactActionButton("导出", tonal = true, onClick = {
-                            val text = app.envSsh.exportNonSecretDotEnv(scopeFilter.takeUnless { it == "all" })
+                            val exportScope = scopeFilter.takeIf { it == "global" || it.startsWith("project:") }
+                            val text = app.envSsh.exportNonSecretDotEnv(exportScope)
                             scope.launch {
                                 clipboard.setClipEntry(ClipData.newPlainText("env", text).toClipEntry())
                                 app.conversations.notify("已复制环境变量，敏感值已隐藏")
@@ -250,43 +327,69 @@ fun EnvironmentHubScreen(
                     }
                 }
 
-                if (envConfig.vars.size > 3) {
+                if (envConfig.vars.size > 1) {
                     SearchBar(value = varSearch, onValueChange = { varSearch = it }, placeholder = "搜索变量名、值或备注…")
                 }
 
                 val q = varSearch.trim().lowercase()
                 val filtered = remember(envConfig.vars, scopeFilter, q) {
                     envConfig.vars.filter { v ->
-                        (scopeFilter == "all" || v.scope == scopeFilter) &&
-                            (q.isEmpty() || v.key.lowercase().contains(q) || (!v.secret && v.value.lowercase().contains(q)) || v.note.lowercase().contains(q))
+                        val scopeMatch = when (scopeFilter) {
+                            "all" -> true
+                            "secret" -> v.secret
+                            "disabled" -> !v.enabled
+                            else -> v.scope == scopeFilter
+                        }
+                        scopeMatch && (q.isEmpty() || v.key.lowercase().contains(q) || (!v.secret && v.value.lowercase().contains(q)) || v.note.lowercase().contains(q))
+                    }
+                }
+                if (filtered.size > 1) {
+                    val hasDisabled = filtered.any { !it.enabled }
+                    val hasEnabled = filtered.any { it.enabled }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("当前 ${filtered.size} 项", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                        if (hasDisabled) {
+                            CompactActionButton("全部启用", tonal = true, onClick = { app.envSsh.batchSetEnabled(scopeFilter, true) })
+                        }
+                        if (hasEnabled) {
+                            CompactActionButton("全部停用", ghost = true, onClick = { app.envSsh.batchSetEnabled(scopeFilter, false) })
+                        }
                     }
                 }
                 if (filtered.isEmpty()) {
                     EmptyStateView(
                         icon = GaliaisIcons.Key,
                         title = "此分组暂无环境变量",
-                        description = "可添加变量、导入 .env 或使用预设。",
+                        description = "可点击上方「添加变量」或「.env 导入」管理环境变量。",
                         compact = true,
                     )
                 } else {
                     ScrollableItems(filtered, maxHeight = 480.dp, key = { it.id }) { item ->
+                        val refCount = remember(item.value, item.secret) {
+                            if (item.secret) 0 else findEnvVarReferences(item.value).size
+                        }
                         CrispCard(
                             padding = PaddingValues(start = 13.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
                             onClick = { editingVar = item },
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                         Text(
                                             item.key,
                                             style = SolTextRole.CodeBody.style(),
                                             fontWeight = FontWeight.SemiBold,
-                                            color = G.ink,
+                                            color = if (item.enabled) G.ink else G.inkMuted,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false),
                                         )
                                         if (item.secret) TagPill("Secret", fg = G.warning, bg = G.warningTint)
+                                        if (refCount > 0) TagPill("\${VAR}", fg = G.accent, bg = G.accentContainer)
                                         TagPill(
                                             if (item.scope == "global") "全局" else item.scope.removePrefix("project:").substringAfterLast('/'),
                                             fg = G.inkMuted,
@@ -295,7 +398,7 @@ fun EnvironmentHubScreen(
                                     }
                                     Text(
                                         if (item.secret) {
-                                            if (app.envSsh.hasEnvSecret(item.id)) "••••••••" else "未填写密钥"
+                                            if (app.envSsh.hasEnvSecret(item.id)) "••••••••（Keystore 加密）" else "未填写密钥"
                                         } else item.value.ifBlank { "空值" },
                                         style = SolTextRole.Code.style(),
                                         color = G.inkMuted,
@@ -306,30 +409,22 @@ fun EnvironmentHubScreen(
                                         Text(item.note, style = SolTheme.typography.bodySmall, color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            clipboard.setClipEntry(ClipData.newPlainText("env-key", item.key).toClipEntry())
+                                            app.conversations.notify("已复制变量名：${item.key}")
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    SolIcon(GaliaisIcons.Copy, contentDescription = "复制变量名", tint = G.inkMuted, modifier = Modifier.size(15.dp))
+                                }
                                 GaliaisSwitch(checked = item.enabled, onCheckedChange = { app.envSsh.toggleEnvVar(item.id, it) })
-                                IconButton(onClick = { deletingVar = item }, modifier = Modifier.size(38.dp)) {
-                                    SolIcon(GaliaisIcons.Trash, contentDescription = "删除变量", tint = G.danger, modifier = Modifier.size(16.dp))
+                                IconButton(onClick = { deletingVar = item }, modifier = Modifier.size(34.dp)) {
+                                    SolIcon(GaliaisIcons.Trash, contentDescription = "删除变量", tint = G.danger, modifier = Modifier.size(15.dp))
                                 }
                             }
-                        }
-                    }
-                }
-
-                SectionLabel("常用预设")
-                CrispCard(padding = PaddingValues(12.dp)) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        curatedEnvPresets.forEach { preset ->
-                            val exists = envConfig.vars.any { it.key == preset.key }
-                            SolButton(
-                                text = if (exists) preset.title else preset.title + " · " + preset.key,
-                                leadingIcon = if (exists) GaliaisIcons.Check else GaliaisIcons.Add,
-                                variant = SolButtonVariant.Tonal, size = SolSize.Xs,
-                                tone = if (exists) SolTone.Success else SolTone.Neutral,
-                                onClick = {
-                                    presetSeed = preset
-                                    creatingVar = true
-                                },
-                            )
                         }
                     }
                 }
@@ -378,7 +473,44 @@ fun EnvironmentHubScreen(
                     }
                 }
 
-                SectionLabel("Git 全局身份与行为")
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    SectionLabel("Git 全局身份与签名")
+                    if (runtime.ready) {
+                        CompactActionButton(
+                            text = if (gitAdopting) "读取中…" else "读取 ~/.gitconfig",
+                            tonal = true,
+                            enabled = !gitAdopting && !shellSaving,
+                            onClick = {
+                                gitAdopting = true
+                                scope.launch {
+                                    try {
+                                        val discovered = app.envSsh.discoverLocalEnvironment()
+                                        localDiscovery = discovered
+                                        val g = discovered.git
+                                        if (g.isEmpty) {
+                                            app.conversations.notify("未在 ~/.gitconfig 中发现全局配置")
+                                        } else {
+                                            if (g.userName.isNotBlank()) gitName = g.userName
+                                            if (g.userEmail.isNotBlank()) gitEmail = g.userEmail
+                                            if (g.defaultBranch.isNotBlank()) gitBranch = g.defaultBranch
+                                            if (g.autoCrlf.isNotBlank()) gitAutoCrlf = g.autoCrlf
+                                            if (g.signingKey.isNotBlank()) gitSigningKey = g.signingKey
+                                            if (g.gpgFormat.isNotBlank()) gitGpgFormat = g.gpgFormat
+                                            if (g.commitGpgSign.isNotBlank()) gitCommitGpgSign = g.commitGpgSign
+                                            app.conversations.notify("已从 ~/.gitconfig 读取，确认后点击保存同步")
+                                        }
+                                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                        throw cancel
+                                    } catch (e: Exception) {
+                                        app.conversations.notify("读取 ~/.gitconfig 失败：${e.message ?: "请重试"}")
+                                    } finally {
+                                        gitAdopting = false
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
                 CrispCard(padding = PaddingValues(14.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         GaliaisTextField(
@@ -424,6 +556,30 @@ fun EnvironmentHubScreen(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                        CrispCard(padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp), background = G.surfaceSubtle) {
+                            SettingsToggleRow(
+                                title = "自动签名提交（commit.gpgsign）",
+                                subtitle = "支持 SSH 公钥或 OpenPGP 签名 GitHub Verified 提交",
+                                checked = gitCommitGpgSign == "true",
+                                onCheckedChange = { gitCommitGpgSign = if (it) "true" else "" },
+                            )
+                        }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SelectableChip("签名格式：默认", selected = gitGpgFormat.isBlank(), onClick = { gitGpgFormat = "" })
+                            SelectableChip("SSH 签名", selected = gitGpgFormat == "ssh", onClick = { gitGpgFormat = "ssh" })
+                            SelectableChip("OpenPGP", selected = gitGpgFormat == "openpgp", onClick = { gitGpgFormat = "openpgp" })
+                        }
+                        GaliaisTextField(
+                            value = gitSigningKey,
+                            onValueChange = { gitSigningKey = it.trim() },
+                            label = { Text("签名密钥（user.signingkey）") },
+                            placeholder = { Text("~/.ssh/id_ed25519.pub 或 GPG Key ID") },
+                            singleLine = true,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                         shellError?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             PrimaryPillButton(if (shellSaving) "正在保存" else "保存并同步", enabled = runtime.ready && !shellSaving, onClick = {
@@ -450,6 +606,9 @@ fun EnvironmentHubScreen(
                                         userEmail = gitEmail.trim(),
                                         defaultBranch = gitBranch.trim(),
                                         autoCrlf = gitAutoCrlf.trim(),
+                                        signingKey = gitSigningKey.trim(),
+                                        gpgFormat = gitGpgFormat.trim(),
+                                        commitGpgSign = gitCommitGpgSign.trim(),
                                     ),
                                 )
                                 } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
@@ -591,26 +750,85 @@ fun EnvironmentHubScreen(
         )
     }
 
+    duplicatingVar?.let { source ->
+        val candidateScopes = remember(source, projectPaths, envConfig.vars) {
+            (listOf("global") + projectPaths.map { "project:$it" }).filter { s ->
+                s != source.scope && envConfig.vars.none { it.key == source.key && it.scope == s }
+            }
+        }
+        GaliaisAlertDialog(
+            onDismissRequest = { duplicatingVar = null },
+            title = "复制 ${source.key} 到其他范围",
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (candidateScopes.isEmpty()) {
+                        Text("所有可选范围均已包含同名变量。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                    } else {
+                        Text("选择目标生效范围（加密 Secret 将安全克隆到新范围）：", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            candidateScopes.forEach { target ->
+                                val label = if (target == "global") "全局生效" else target.removePrefix("project:").substringAfterLast('/').ifBlank { target }
+                                SolButton(
+                                    text = label,
+                                    leadingIcon = GaliaisIcons.Copy,
+                                    variant = SolButtonVariant.Tonal,
+                                    size = SolSize.Xs,
+                                    onClick = {
+                                        runCatching { app.envSsh.duplicateEnvVar(source, target) }
+                                            .onFailure { app.conversations.notify(it.message ?: "复制失败") }
+                                        duplicatingVar = null
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { CompactActionButton(text = "关闭", ghost = true, onClick = { duplicatingVar = null }) },
+        )
+    }
+
     if (creatingVar || editingVar != null) {
+        val defaultEditorScope = scopeFilter.takeIf { it == "global" || it.startsWith("project:") } ?: "global"
         EnvVarEditorSheet(
             app = app,
+            existingVars = envConfig.vars,
             initial = editingVar,
-            preset = if (editingVar == null) presetSeed else null,
             projectPaths = projectPaths,
-            defaultScope = scopeFilter.takeUnless { it == "all" } ?: "global",
-            onDismiss = { creatingVar = false; editingVar = null; presetSeed = null },
+            defaultScope = defaultEditorScope,
+            onDuplicate = editingVar?.let { target -> { editingVar = null; duplicatingVar = target } },
+            onDismiss = { creatingVar = false; editingVar = null },
         )
     }
     if (showImportDotEnv) {
+        val defaultImportScope = scopeFilter.takeIf { it == "global" || it.startsWith("project:") } ?: "global"
         DotEnvImportDialog(
+            existingVars = envConfig.vars,
             projectPaths = projectPaths,
-            defaultScope = scopeFilter.takeUnless { it == "all" } ?: "global",
+            defaultScope = defaultImportScope,
+            trustedLocalFiles = trustedLocalFiles,
             onDismiss = { showImportDotEnv = false },
             onImport = { raw, scopeTag, autoSecret ->
                 val n = app.envSsh.importDotEnv(raw, scopeTag, autoSecret)
                 require(n > 0) { "未找到环境变量" }
                 showImportDotEnv = false
             },
+            onImportLocalFiles = if (runtime.ready && trustedLocalFiles.isNotEmpty()) { scopeTag, autoSecret ->
+                importingLocal = true
+                showImportDotEnv = false
+                scope.launch {
+                    try {
+                        app.envSsh.importLocalEnvFiles(trustedLocalFiles.map { it.path }, scopeTag, autoSecret)
+                        discoveryReload++
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (e: Exception) {
+                        app.conversations.notify("导入本机配置失败：${e.message ?: "请重试"}")
+                    } finally {
+                        importingLocal = false
+                    }
+                }
+            } else null,
         )
     }
     if (showSnapshot) {
@@ -625,21 +843,98 @@ fun EnvironmentHubScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+@UiComposable
+private fun LocalEnvDiscoveryBanner(
+    unmanagedFiles: List<LocalEnvFileDiscovery>,
+    untrustedFiles: List<LocalEnvFileDiscovery>,
+    managedGlobalKeys: Set<String>,
+    importing: Boolean,
+    onImportAll: () -> Unit,
+) {
+    CrispCard(
+        padding = PaddingValues(12.dp),
+        background = if (unmanagedFiles.isNotEmpty()) G.accentContainer else G.warningTint,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (unmanagedFiles.isNotEmpty()) {
+                val unmanagedVars = remember(unmanagedFiles, managedGlobalKeys) {
+                    unmanagedFiles.flatMap { f ->
+                        f.vars.filter { !it.alreadyManaged && it.key !in managedGlobalKeys }.map { f.name to it.key }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SolIcon(GaliaisIcons.ShieldCheck, contentDescription = null, tint = G.accent, modifier = Modifier.size(18.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("发现本机私有配置（已自动全局生效）", style = SolTheme.typography.labelLarge, color = G.ink)
+                        Text(
+                            unmanagedFiles.joinToString("、") { it.name } + " · " + unmanagedVars.joinToString(" · ") { it.second },
+                            style = SolTextRole.CodeCaption.style(),
+                            color = G.inkMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    PrimaryPillButton(
+                        text = if (importing) "导入中…" else "一键加密导入全局",
+                        enabled = !importing,
+                        onClick = onImportAll,
+                    )
+                }
+            }
+            if (untrustedFiles.isNotEmpty()) {
+                untrustedFiles.forEach { bad ->
+                    val reasonText = when (bad.reason) {
+                        "permissions_too_open" -> "权限过宽，请执行 chmod 600 后生效"
+                        "symlink_refused" -> "拒绝加载符号链接文件"
+                        "owner_mismatch" -> "文件属主不匹配"
+                        "file_too_large" -> "文件超过 64 KB 上限"
+                        else -> "未通过安全校验（${bad.reason}）"
+                    }
+                    Text(
+                        "已忽略 ${bad.name}：$reasonText",
+                        style = SolTheme.typography.labelSmall,
+                        color = G.warning,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+@UiComposable
 private fun EnvVarEditorSheet(
     app: GaliaisApplication,
+    existingVars: List<EnvVarEntry>,
     initial: EnvVarEntry?,
-    preset: EnvPresetTemplate?,
     projectPaths: List<String>,
     defaultScope: String,
+    onDuplicate: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
-    var key by remember { mutableStateOf(initial?.key ?: preset?.key ?: "") }
-    var value by remember { mutableStateOf(if (initial?.secret == true) "" else (initial?.value ?: preset?.defaultValue ?: "")) }
-    var secret by remember { mutableStateOf(initial?.secret ?: preset?.secret ?: false) }
+    var key by remember { mutableStateOf(initial?.key ?: "") }
+    var value by remember { mutableStateOf(if (initial?.secret == true) "" else (initial?.value ?: "")) }
+    var secret by remember { mutableStateOf(initial?.secret ?: false) }
+    var revealSecret by remember { mutableStateOf(false) }
     var clearSecret by remember { mutableStateOf(false) }
     var scopeTag by remember { mutableStateOf(initial?.scope ?: defaultScope) }
-    var note by remember { mutableStateOf(initial?.note ?: preset?.note ?: "") }
+    var note by remember { mutableStateOf(initial?.note ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
+
+    val mirrorPartner = remember(key) { envVarMirrorPartner(key) }
+    var syncMirror by remember(initial?.id, mirrorPartner, scopeTag) {
+        mutableStateOf(
+            mirrorPartner != null && initial == null && existingVars.none { it.key == mirrorPartner && it.scope == scopeTag },
+        )
+    }
+    val sensitiveSuggestion = remember(key, secret) { !secret && key.isNotBlank() && isSensitiveEnvKey(key) }
+    val refs = remember(value, secret) { findEnvVarReferences(value, secret = secret) }
+    val refIssues = remember(existingVars, initial?.id, key, value, scopeTag, secret) {
+        detectEnvReferenceIssues(existingVars, initial?.id, key, value, scopeTag, secret)
+    }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
         Column(
@@ -651,7 +946,19 @@ private fun EnvVarEditorSheet(
                 .padding(bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(if (initial == null) "添加环境变量" else "编辑环境变量 · ${initial.key}", style = SolTheme.typography.titleLarge, color = G.ink)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    if (initial == null) "添加环境变量" else "编辑环境变量 · ${initial.key}",
+                    style = SolTheme.typography.titleLarge,
+                    color = G.ink,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (onDuplicate != null && projectPaths.isNotEmpty()) {
+                    CompactActionButton("复制到其他范围", tonal = true, onClick = onDuplicate)
+                }
+            }
             GaliaisTextField(
                 value = key,
                 onValueChange = { key = it.trim() },
@@ -670,10 +977,22 @@ private fun EnvVarEditorSheet(
                     Text(
                         if (secret && initial != null && app.envSsh.hasEnvSecret(initial.id)) "新密钥，留空不变"
                         else if (secret) "密钥值"
-                        else "变量值",
+                        else "变量值（支持 \${VAR} 引用与 ~/ 路径）",
                     )
                 },
-                visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+                visualTransformation = if (secret && !revealSecret) PasswordVisualTransformation() else VisualTransformation.None,
+                trailingIcon = if (secret) {
+                    {
+                        IconButton(onClick = { revealSecret = !revealSecret }, modifier = Modifier.size(34.dp)) {
+                            SolIcon(
+                                if (revealSecret) GaliaisIcons.EyeOff else GaliaisIcons.Eye,
+                                contentDescription = if (revealSecret) "隐藏密钥" else "显示密钥",
+                                tint = G.inkMuted,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                } else null,
                 singleLine = !value.contains('\n'),
                 maxLines = 4,
                 shape = D.fieldShape,
@@ -681,16 +1000,42 @@ private fun EnvVarEditorSheet(
                 textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
                 modifier = Modifier.fillMaxWidth(),
             )
-            CrispCard(padding = PaddingValues(0.dp)) {
+            if (sensitiveSuggestion) {
+                CrispCard(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), background = G.warningTint) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("检测到敏感键名，建议开启加密存储", style = SolTheme.typography.labelSmall, color = G.warning, modifier = Modifier.weight(1f))
+                        CompactActionButton("开启加密", tonal = true, onClick = { secret = true })
+                    }
+                }
+            }
+            if (refs.isNotEmpty() && refIssues.isEmpty()) {
+                Text(
+                    "运行时自动展开引用：${refs.joinToString("、") { "\${$it}" }}",
+                    style = SolTheme.typography.labelSmall,
+                    color = G.accent,
+                )
+            }
+            refIssues.forEach { issue ->
+                Text(issue, style = SolTheme.typography.labelSmall, color = G.warning)
+            }
+            CrispCard(padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp), verticalSpacing = 8.dp) {
                 SettingsToggleRow(
                     title = "加密存储",
-                    subtitle = "本机加密存储，不以明文导出",
+                    subtitle = "Android Keystore 加密，仅内存同步全引擎，不落盘不导出",
                     checked = secret,
                     onCheckedChange = { secret = it },
                 )
-            }
-            if (secret && initial?.secret == true && app.envSsh.hasEnvSecret(initial.id)) {
-                CrispCard(padding = PaddingValues(0.dp)) {
+                if (mirrorPartner != null) {
+                    Hairline()
+                    SettingsToggleRow(
+                        title = "同时同步 $mirrorPartner",
+                        subtitle = "让 gh CLI、Git、MCP 与所有引擎共享同一份凭证",
+                        checked = syncMirror,
+                        onCheckedChange = { syncMirror = it },
+                    )
+                }
+                if (secret && initial?.secret == true && app.envSsh.hasEnvSecret(initial.id)) {
+                    Hairline()
                     SettingsToggleRow(
                         title = "清除已保存的敏感值",
                         subtitle = "",
@@ -736,7 +1081,11 @@ private fun EnvVarEditorSheet(
                         note = note.trim(),
                     )
                     try {
-                        app.envSsh.upsertEnvVar(entry, secretPlain = if (clearSecret) "" else value.takeIf { secret && it.isNotEmpty() })
+                        app.envSsh.upsertEnvVar(
+                            entry = entry,
+                            secretPlain = if (clearSecret) "" else value.takeIf { secret && it.isNotEmpty() },
+                            mirrorKey = mirrorPartner.takeIf { syncMirror },
+                        )
                         onDismiss()
                     } catch (e: Exception) { error = e.message ?: "保存失败" }
                 })
@@ -747,16 +1096,24 @@ private fun EnvVarEditorSheet(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+@UiComposable
 private fun DotEnvImportDialog(
+    existingVars: List<EnvVarEntry>,
     projectPaths: List<String>,
     defaultScope: String,
+    trustedLocalFiles: List<LocalEnvFileDiscovery>,
     onDismiss: () -> Unit,
     onImport: (raw: String, scopeTag: String, autoSecret: Boolean) -> Unit,
+    onImportLocalFiles: ((scopeTag: String, autoSecret: Boolean) -> Unit)? = null,
 ) {
     var raw by remember { mutableStateOf("") }
     var scopeTag by remember { mutableStateOf(defaultScope) }
     var autoSecret by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    val preview = remember(raw, existingVars, scopeTag, autoSecret) {
+        previewDotEnvImport(raw, existingVars, scopeTag, autoSecret)
+    }
 
     GaliaisAlertDialog(
         onDismissRequest = onDismiss,
@@ -772,9 +1129,18 @@ private fun DotEnvImportDialog(
                         SelectableChip(p.substringAfterLast('/').ifBlank { p }, selected = scopeTag == tag, onClick = { scopeTag = tag })
                     }
                 }
+                if (trustedLocalFiles.isNotEmpty() && onImportLocalFiles != null) {
+                    SolButton(
+                        text = "直接导入本机私有配置（${trustedLocalFiles.joinToString("、") { it.name }}）",
+                        leadingIcon = GaliaisIcons.ShieldCheck,
+                        variant = SolButtonVariant.Tonal,
+                        size = SolSize.Xs,
+                        onClick = { onImportLocalFiles(scopeTag, autoSecret) },
+                    )
+                }
                 GaliaisTextField(
                     value = raw,
-                    onValueChange = { raw = it },
+                    onValueChange = { raw = it; error = null },
                     label = { Text("粘贴 KEY=VALUE 文本") },
                     placeholder = { Text("OPENAI_BASE_URL=https://...\nGITHUB_TOKEN=ghp_xxx") },
                     minLines = 5,
@@ -784,10 +1150,19 @@ private fun DotEnvImportDialog(
                     textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                CrispCard(padding = PaddingValues(0.dp)) {
+                if (preview.error != null) {
+                    Text(preview.error, style = SolTheme.typography.labelSmall, color = G.danger)
+                } else if (preview.total > 0) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TagPill("新增 ${preview.added}", fg = G.success, bg = G.successTint)
+                        if (preview.updated > 0) TagPill("更新 ${preview.updated}", fg = G.accent, bg = G.accentContainer)
+                        if (preview.secretCount > 0) TagPill("自动加密 ${preview.secretCount}", fg = G.warning, bg = G.warningTint)
+                    }
+                }
+                CrispCard(padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
                     SettingsToggleRow(
                         title = "敏感键自动加密",
-                        subtitle = "含 TOKEN / SECRET / KEY / PASSWORD 时自动加密",
+                        subtitle = "含 TOKEN / SECRET / KEY / PASSWORD / DATABASE_URL 时自动加密",
                         checked = autoSecret,
                         onCheckedChange = { autoSecret = it },
                     )
@@ -796,10 +1171,15 @@ private fun DotEnvImportDialog(
             }
         },
         confirmButton = {
-            CompactActionButton(text = "导入", primary = true, onClick = {
-                try { onImport(raw, scopeTag, autoSecret) }
-                catch (e: Exception) { error = e.message ?: "导入失败" }
-            })
+            CompactActionButton(
+                text = if (preview.total > 0) "导入 ${preview.total} 项" else "导入",
+                primary = true,
+                enabled = preview.error == null,
+                onClick = {
+                    try { onImport(raw, scopeTag, autoSecret) }
+                    catch (e: Exception) { error = e.message ?: "导入失败" }
+                },
+            )
         },
         dismissButton = {
             CompactActionButton(text = "取消", ghost = true, onClick = onDismiss)
@@ -807,8 +1187,18 @@ private fun DotEnvImportDialog(
     )
 }
 
+private fun envSourceLabel(source: String): String = when (source) {
+    "global" -> "全局"
+    "project" -> "项目"
+    "local_file" -> "本机文件"
+    "toolchain" -> "工具链"
+    "user" -> "自定义"
+    else -> "系统"
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+@UiComposable
 private fun RuntimeEnvSnapshotSheet(
     app: GaliaisApplication,
     projectPaths: List<String>,
@@ -816,16 +1206,18 @@ private fun RuntimeEnvSnapshotSheet(
     onDismiss: () -> Unit,
 ) {
     var selectedCwd by remember { mutableStateOf(initialCwd) }
-    var entries by remember { mutableStateOf<List<RuntimeEnvEntry>>(emptyList()) }
+    var snapshot by remember { mutableStateOf<RuntimeEnvSnapshotResult?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    var tab by remember { mutableStateOf("env") }
+    var sourceFilter by remember { mutableStateOf("all") }
     var query by remember { mutableStateOf("") }
 
     LaunchedEffect(selectedCwd) {
         loading = true
         error = null
         try {
-            entries = app.envSsh.fetchRuntimeEnvSnapshot(selectedCwd)
+            snapshot = app.envSsh.fetchRuntimeEnvSnapshotDetailed(selectedCwd)
         } catch (e: Exception) {
             error = e.message ?: "读取运行时环境失败"
         } finally {
@@ -833,9 +1225,21 @@ private fun RuntimeEnvSnapshotSheet(
         }
     }
 
-    val filtered = remember(entries, query) {
+    val entries = snapshot?.entries.orEmpty()
+    val pathEntries = snapshot?.pathEntries.orEmpty()
+    val summary = snapshot?.summary
+    val missingPathCount = remember(pathEntries) { pathEntries.count { !it.exists } }
+
+    val filteredEnv = remember(entries, sourceFilter, query) {
         val q = query.trim().lowercase()
-        if (q.isEmpty()) entries else entries.filter { it.key.lowercase().contains(q) || it.value.lowercase().contains(q) }
+        entries.filter { item ->
+            val srcMatch = sourceFilter == "all" || item.source == sourceFilter
+            srcMatch && (q.isEmpty() || item.key.lowercase().contains(q) || item.value.lowercase().contains(q) || item.sourceDetail.lowercase().contains(q))
+        }
+    }
+    val filteredPaths = remember(pathEntries, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) pathEntries else pathEntries.filter { it.dir.lowercase().contains(q) }
     }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
@@ -847,7 +1251,17 @@ private fun RuntimeEnvSnapshotSheet(
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("当前运行环境 · 已脱敏", style = SolTheme.typography.titleMedium, color = G.ink)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("运行时环境诊断 · 已脱敏", style = SolTheme.typography.titleMedium, color = G.ink)
+                summary?.let { s ->
+                    Text(
+                        "共 ${s.total} 项 · 托管 ${s.global + s.project} · 本机 ${s.localFile} · 工具链 ${s.toolchain} · 脱敏 ${s.secretCount}" +
+                            if (missingPathCount > 0) " · PATH 缺失 $missingPathCount" else "",
+                        style = SolTheme.typography.labelSmall,
+                        color = if (missingPathCount > 0) G.warning else G.inkMuted,
+                    )
+                }
+            }
             if (projectPaths.size > 1) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     projectPaths.forEach { p ->
@@ -855,29 +1269,109 @@ private fun RuntimeEnvSnapshotSheet(
                     }
                 }
             }
-            SearchBar(value = query, onValueChange = { query = it }, placeholder = "搜索变量名或值…")
+            SegmentedPillBar(
+                options = listOf(
+                    "env" to "生效变量 · ${entries.size}",
+                    "path" to "PATH 诊断 · ${pathEntries.size}",
+                ),
+                selected = tab,
+                onSelect = { tab = it },
+            )
+            if (tab == "env" && summary != null) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SelectableChip("全部", selected = sourceFilter == "all", onClick = { sourceFilter = "all" })
+                    if (summary.global > 0) SelectableChip("全局 · ${summary.global}", selected = sourceFilter == "global", onClick = { sourceFilter = "global" })
+                    if (summary.project > 0) SelectableChip("项目 · ${summary.project}", selected = sourceFilter == "project", onClick = { sourceFilter = "project" })
+                    if (summary.localFile > 0) SelectableChip("本机文件 · ${summary.localFile}", selected = sourceFilter == "local_file", onClick = { sourceFilter = "local_file" })
+                    if (summary.toolchain > 0) SelectableChip("工具链 · ${summary.toolchain}", selected = sourceFilter == "toolchain", onClick = { sourceFilter = "toolchain" })
+                    if (summary.system > 0) SelectableChip("系统 · ${summary.system}", selected = sourceFilter == "system", onClick = { sourceFilter = "system" })
+                }
+            }
+            SearchBar(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = if (tab == "env") "搜索变量名、值或来源…" else "搜索 PATH 目录…",
+            )
             HeaderProgressSlot(loading)
             error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
             if (loading) {
-                Text("正在读取生效环境变量…", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-            } else if (filtered.isEmpty()) {
-                Text("没有匹配的变量。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 160.dp, max = 440.dp),
-                    contentPadding = PaddingValues(vertical = 2.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    items(filtered, key = { it.key }, contentType = { "runtime-env" }) { item ->
-                        CrispCard(padding = PaddingValues(horizontal = 11.dp, vertical = 8.dp)) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(item.key, style = SolTextRole.Code.style(), fontWeight = FontWeight.SemiBold, color = G.ink, modifier = Modifier.weight(1f))
-                                    if (item.masked) TagPill("已脱敏", fg = G.warning, bg = G.warningTint)
+                Text("正在读取生效环境变量与 PATH…", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            } else if (tab == "env") {
+                if (filteredEnv.isEmpty()) {
+                    Text("没有匹配的变量。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 160.dp, max = 420.dp),
+                        contentPadding = PaddingValues(vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(filteredEnv, key = { it.key }, contentType = { "runtime-env" }) { item ->
+                            val (srcFg, srcBg) = when (item.source) {
+                                "global" -> G.accent to G.accentContainer
+                                "project" -> G.success to G.successTint
+                                "local_file" -> G.warning to G.warningTint
+                                else -> G.inkMuted to G.surfaceSubtle
+                            }
+                            CrispCard(padding = PaddingValues(horizontal = 11.dp, vertical = 8.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        Text(
+                                            item.key,
+                                            style = SolTextRole.Code.style(),
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = G.ink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        TagPill(envSourceLabel(item.source), fg = srcFg, bg = srcBg)
+                                        if (item.overridden) {
+                                            TagPill("覆盖 ${envSourceLabel(item.overriddenFrom)}", fg = G.accent, bg = G.accentContainer)
+                                        }
+                                        if (item.masked) TagPill("已脱敏", fg = G.warning, bg = G.warningTint)
+                                    }
+                                    Text(item.value, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                    if (item.sourceDetail.isNotBlank() && item.source != "system") {
+                                        Text("来源：${item.sourceDetail}", style = SolTheme.typography.labelSmall, color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
-                                Text(item.value, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (filteredPaths.isEmpty()) {
+                    Text("没有匹配的 PATH 目录。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 160.dp, max = 420.dp),
+                        contentPadding = PaddingValues(vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(filteredPaths.indices.toList(), key = { idx -> "${idx}:${filteredPaths[idx].dir}" }, contentType = { "runtime-path" }) { idx ->
+                            val item = filteredPaths[idx]
+                            CrispCard(padding = PaddingValues(horizontal = 11.dp, vertical = 8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("#${idx + 1}", style = SolTextRole.CodeCaption.style(), color = G.inkSubtle)
+                                    Text(
+                                        item.dir,
+                                        style = SolTextRole.Code.style(),
+                                        color = if (item.exists) G.ink else G.danger,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TagPill(envSourceLabel(item.source), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                    TagPill(
+                                        if (item.exists) "存在" else "缺失",
+                                        fg = if (item.exists) G.success else G.danger,
+                                        bg = if (item.exists) G.successTint else G.dangerTint,
+                                    )
+                                }
                             }
                         }
                     }

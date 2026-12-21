@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
@@ -49,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.engine.SshTunnelPreset
 import com.galiais.agent.engine.WorkspaceFiles
@@ -87,17 +89,18 @@ fun SshScreen(
     onOpenTerminalSession: (sessionId: String) -> Unit = {},
     onNavigateAgent: ((String) -> Unit)? = null,
     onOpenComputerUse: (() -> Unit)? = null,
+    onOpenConversation: ((ConversationKey) -> Unit)? = null,
 ) {
-    val runtime by app.runtime.snapshot.collectAsState()
-    val remoteConnState by app.remoteConnections.state.collectAsState()
-    val settings by app.settings.state.collectAsState()
-    val hosts by app.envSsh.sshHosts.collectAsState()
-    val keys by app.envSsh.sshKeys.collectAsState()
-    val savedTunnels by app.envSsh.savedTunnels.collectAsState()
-    val activeTunnels by app.envSsh.activeTunnels.collectAsState()
-    val liveSessions by app.envSsh.nativeTerminals.sessions.collectAsState()
+    val runtime by app.runtime.snapshot.collectAsStateWithLifecycle()
+    val remoteConnState by app.remoteConnections.state.collectAsStateWithLifecycle()
+    val settings by app.settings.state.collectAsStateWithLifecycle()
+    val hosts by app.envSsh.sshHosts.collectAsStateWithLifecycle()
+    val keys by app.envSsh.sshKeys.collectAsStateWithLifecycle()
+    val savedTunnels by app.envSsh.savedTunnels.collectAsStateWithLifecycle()
+    val activeTunnels by app.envSsh.activeTunnels.collectAsStateWithLifecycle()
+    val liveSessions by app.envSsh.nativeTerminals.sessions.collectAsStateWithLifecycle()
     val sessionsByHostId = remember(liveSessions) { liveSessions.groupBy { it.sshHost?.id } }
-    val hostTests by app.envSsh.hostTests.collectAsState()
+    val hostTests by app.envSsh.hostTests.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
     val files = remember { WorkspaceFiles(app.runtime, app.envSsh) }
@@ -114,7 +117,6 @@ fun SshScreen(
     var execHost by remember { mutableStateOf<SshHostConfig?>(null) }
     var sftpHost by remember { mutableStateOf<SshHostConfig?>(null) }
     var creatingTunnel by remember { mutableStateOf(false) }
-    var previewPort by remember { mutableStateOf<Int?>(null) }
     var hostGroupFilter by remember { mutableStateOf("") }
     var hostSearchQuery by rememberSaveable { mutableStateOf("") }
     var showGenerateKey by remember { mutableStateOf(false) }
@@ -157,7 +159,7 @@ fun SshScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
+                        .heightIn(min = 52.dp)
                         .padding(start = 16.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -174,7 +176,7 @@ fun SshScreen(
                         if (runtime.ready) {
                             CompactActionButton("本地终端", icon = GaliaisIcons.Terminal, onClick = { onOpenTerminal(settings.defaultCwd, null) })
                         }
-                        TagPill("环境中心", fg = G.accent, bg = G.accentContainer, onClick = onOpenEnvironmentHub)
+                        TagPill("环境变量与 Git", fg = G.accent, bg = G.accentContainer, onClick = onOpenEnvironmentHub)
                     }
                     IconButton(
                         enabled = !refreshing,
@@ -215,7 +217,7 @@ fun SshScreen(
                                         )
                                     }
                                     GaliaisMenuRow(
-                                        title = "环境中心",
+                                        title = "环境变量与 Git",
                                         icon = GaliaisIcons.Server,
                                         onClick = { showMoreActions = false; onOpenEnvironmentHub() },
                                     )
@@ -370,6 +372,7 @@ fun SshScreen(
                             defaultCwd = settings.defaultCwd,
                             runtimeReady = runtime.ready,
                             onNavigateAgent = onNavigateAgent,
+                            onOpenConversation = onOpenConversation,
                             onOpenComputerUse = onOpenComputerUse,
                         )
                     }
@@ -716,7 +719,7 @@ fun SshScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                                         if (running) {
                                             if (preset.mode == "local") {
-                                                CompactActionButton(text = "预览 :${preset.localPort}", tonal = true, onClick = { previewPort = preset.localPort })
+                                                CompactActionButton(text = "预览 :${preset.localPort}", tonal = true, onClick = { app.openInAppBrowser(port = preset.localPort) })
                                             }
                                             CompactActionButton(if (busy) "停止中" else "停止", enabled = !busy, onClick = {
                                                 busyTunnelIds[preset.id] = true
@@ -866,9 +869,6 @@ fun SshScreen(
     }
     execHost?.let { host ->
         SshQuickExecSheet(app = app, host = host, onDismiss = { execHost = null })
-    }
-    previewPort?.let { port ->
-        LivePreviewSheet(app = app, initialPort = port, onDismiss = { previewPort = null })
     }
     if (showGenerateKey) {
         GenerateSshKeyDialog(

@@ -102,12 +102,14 @@ import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.GaliaisMenuRow
 import com.galiais.agent.ui.GaliaisSlider
 import com.galiais.agent.ui.HeaderProgressSlot
+import com.galiais.agent.ui.InWindowModalHost
 import com.galiais.agent.ui.MenuDivider
 import com.galiais.agent.ui.PrimaryPillButton
 import com.galiais.agent.ui.SecondaryPillButton
 import com.galiais.agent.ui.SelectableChip
 import com.galiais.agent.ui.SyncFullscreenDialogWindow
 import com.galiais.agent.ui.TagPill
+import com.galiais.agent.ui.nextModalLayerOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -216,6 +218,7 @@ fun UniversalFileViewerDialog(
         return
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -225,6 +228,7 @@ fun UniversalFileViewerDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow()
         var viewerMenu by remember { mutableStateOf(false) }
         Surface(color = G.canvas, modifier = Modifier.fillMaxSize()) {
@@ -284,7 +288,7 @@ fun UniversalFileViewerDialog(
                                                 .onFailure { app.conversations.notify("分享失败：${it.message}") }
                                         }
                                     })
-                                    GaliaisMenuRow("用其他应用打开", icon = GaliaisIcons.Link, onClick = {
+                                    GaliaisMenuRow("用其他应用打开", icon = GaliaisIcons.ExternalLink, onClick = {
                                         viewerMenu = false
                                         val source = stagedFile ?: return@GaliaisMenuRow
                                         val name = activeRef.name
@@ -336,6 +340,7 @@ fun UniversalFileViewerDialog(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -476,7 +481,22 @@ private fun ImageGalleryViewer(
                                     BitmapFactory.decodeFile(file.absolutePath, opts)
                                     var sample = 1
                                     while (opts.outWidth / sample > 2560 || opts.outHeight / sample > 2560) sample *= 2
-                                    BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+                                    val raw = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return@runCatching null
+                                    val orient = runCatching { ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+                                    val m = android.graphics.Matrix()
+                                    when (orient) {
+                                        ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+                                        ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+                                        ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+                                        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+                                        ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+                                        ExifInterface.ORIENTATION_TRANSPOSE -> { m.postRotate(90f); m.postScale(-1f, 1f) }
+                                        ExifInterface.ORIENTATION_TRANSVERSE -> { m.postRotate(270f); m.postScale(-1f, 1f) }
+                                        else -> return@runCatching raw
+                                    }
+                                    val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                                    if (rotated !== raw) raw.recycle()
+                                    rotated
                                 }.getOrNull()
                             }
                             value = true to bm

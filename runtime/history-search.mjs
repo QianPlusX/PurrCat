@@ -2,12 +2,21 @@
 // 1) Antigravity: Node 22 内置 node:sqlite 只读查询 conversation_summaries.db FTS5 索引（无表时安全降级 LIKE）
 // 2) Claude Code: 对齐 Claude Desktop transcript-search-worker 的 64 KiB -> 512 KiB 两阶段流式读取 + O_NOFOLLOW 防符号链接劫持
 // 3) Codex: 遍历 ~/.codex/sessions/**/*.jsonl 流式检索并按匹配度与最近更新时间综合排序
+import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {createInterface} from "node:readline";
 import {isSyntheticInterruptMessageText, isSyntheticNonUserMessageText} from "./acp-driver.mjs";
+import {
+  inverseDocumentFrequency,
+  lexicalEvidence,
+  rankScore,
+  saturatedFrequency,
+  termFrequencies,
+  terms,
+} from "./memory-scoring.mjs";
 
 const STAGE1_BYTES = 64 * 1024;
 const STAGE2_BYTES = 512 * 1024;
@@ -15,15 +24,70 @@ const MAX_STREAM_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_FILES_PER_ENGINE = 400;
 const MAX_DISCOVER_FILES = 4000;
 const MAX_SEARCH_FILES_PER_ENGINE = 600;
+const MS_PER_DAY = 86_400_000;
 
-function makeSnippet(text, queryLower) {
+function fastNormalizeLower(text) {
+  const s = String(text || "");
+  if (!s) return "";
+  return /[^\x00-\x7f]/.test(s) ? s.normalize("NFKC").toLowerCase() : s.toLowerCase();
+}
+
+function makeSnippet(text, queryLower, matchedTerms = []) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
-  const idx = clean.toLowerCase().indexOf(queryLower);
+  const cleanNorm = fastNormalizeLower(clean);
+  let idx = queryLower ? cleanNorm.indexOf(queryLower) : -1;
+  let matchLen = queryLower ? queryLower.length : 0;
+  if (idx < 0 && Array.isArray(matchedTerms) && matchedTerms.length > 0) {
+    let earliest = -1;
+    let earliestLen = 0;
+    for (const term of matchedTerms) {
+      const pos = cleanNorm.indexOf(term);
+      if (pos >= 0 && (earliest < 0 || pos < earliest)) {
+        earliest = pos;
+        earliestLen = term.length;
+      }
+    }
+    idx = earliest;
+    matchLen = earliestLen;
+  }
   if (idx < 0) return clean.slice(0, 140);
   const start = Math.max(0, idx - 48);
-  const end = Math.min(clean.length, idx + queryLower.length + 92);
+  const end = Math.min(clean.length, idx + matchLen + 92);
   return `${start > 0 ? "…" : ""}${clean.slice(start, end)}${end < clean.length ? "…" : ""}`;
+}
+
+function computeHistoryScore({
+  queryTerms,
+  termHitsMap,
+  exactCount = 0,
+  docChars = 0,
+  updatedAt = 0,
+  nowMs = Date.now(),
+  idfMap = null,
+  meanDocChars = 1024,
+}) {
+  const matched = [];
+  let lexicalScore = 0;
+  let totalTermHits = 0;
+  for (const tok of queryTerms) {
+    const hits = termHitsMap.get(tok) || 0;
+    if (hits > 0) {
+      matched.push(tok);
+      totalTermHits += hits;
+      const idf = (idfMap instanceof Map && idfMap.has(tok)) ? idfMap.get(tok) : Math.LN2;
+      lexicalScore += idf * saturatedFrequency(hits, docChars, meanDocChars);
+    }
+  }
+  const coverage = queryTerms.size > 0 ? matched.length / queryTerms.size : 0;
+  const lexicalAdmitted = queryTerms.size > 0 && matched.length >= Math.min(2, queryTerms.size) && coverage >= 0.5;
+  if (exactCount <= 0 && !lexicalAdmitted) return null;
+  const exactBonus = exactCount > 0 ? saturatedFrequency(exactCount, docChars, meanDocChars) * 1.5 : 0;
+  const evidenceScore = lexicalScore + exactBonus;
+  const ageDays = updatedAt > 0 ? Math.max(0, (nowMs - updatedAt) / MS_PER_DAY) : 365;
+  const score = rankScore(evidenceScore, {importance: 0.5, ageDays, recencyBoost: 0.15});
+  const matchCount = exactCount > 0 ? exactCount : Math.max(1, totalTermHits);
+  return {score, matchCount, matched, coverage, lexicalAdmitted};
 }
 
 function countOccurrences(haystackLower, needleLower) {
@@ -186,7 +250,7 @@ function extractReadableSegmentsFromJsonlObj(obj) {
   return collected;
 }
 
-async function searchJsonlFileStreaming(filePath, queryLower, maxBytes = MAX_STREAM_FILE_BYTES) {
+async function searchJsonlFileStreaming(filePath, queryLower, queryTerms, queryTermList, maxBytes = MAX_STREAM_FILE_BYTES) {
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
   let fh;
   try {
@@ -203,16 +267,22 @@ async function searchJsonlFileStreaming(filePath, queryLower, maxBytes = MAX_STR
     let cwd = "";
     let title = "";
     let firstUser = "";
-    let matchCount = 0;
-    let snippet = "";
+    let exactCount = 0;
+    let totalTermHits = 0;
+    const termHitsMap = new Map();
+    let exactSnippet = "";
+    let lexicalSnippet = "";
+    let bestLexicalOverlap = 0;
     try {
       for await (const line of rl) {
         lineNo++;
         const trimmed = line.trim();
         if (!trimmed.startsWith("{")) continue;
         const needMeta = lineNo <= 40 && (!sessionId || !cwd || (!title && !firstUser));
-        const hasQuery = trimmed.toLowerCase().includes(queryLower);
-        if (!needMeta && !hasQuery) continue;
+        const lineNorm = fastNormalizeLower(trimmed);
+        const hasExact = Boolean(queryLower && lineNorm.includes(queryLower));
+        const hasAnyTerm = !hasExact && queryTermList.length > 0 && queryTermList.some(t => lineNorm.includes(t));
+        if (!needMeta && !hasExact && !hasAnyTerm) continue;
         let obj;
         try { obj = JSON.parse(trimmed); } catch { continue; }
         if (!sessionId && obj.type === "session_meta" && typeof obj.payload?.id === "string") {
@@ -231,18 +301,37 @@ async function searchJsonlFileStreaming(filePath, queryLower, maxBytes = MAX_STR
             const clean = seg.replace(/\s+/g, " ").trim();
             if (clean && !isCodexSystemWrapperText(clean)) firstUser = clean.slice(0, 72);
           }
-          if (hasQuery && matchCount < 50) {
-            const segLower = seg.toLowerCase();
-            if (segLower.includes(queryLower)) {
-              const c = countOccurrences(segLower, queryLower);
-              if (c > 0) {
-                matchCount = Math.min(50, matchCount + c);
-                if (!snippet) snippet = makeSnippet(seg, queryLower);
+          if (!hasExact && !hasAnyTerm) continue;
+          const segNorm = fastNormalizeLower(seg);
+          if (hasExact && exactCount < 50 && segNorm.includes(queryLower)) {
+            const c = countOccurrences(segNorm, queryLower);
+            if (c > 0) {
+              exactCount = Math.min(50, exactCount + c);
+              if (!exactSnippet) exactSnippet = makeSnippet(seg, queryLower);
+            }
+          }
+          if (queryTerms.size > 0 && totalTermHits < 250) {
+            const segFreqs = termFrequencies(seg);
+            const segMatched = [];
+            for (const tok of queryTerms) {
+              const h = segFreqs.get(tok) || 0;
+              if (h > 0) {
+                segMatched.push(tok);
+                const prev = termHitsMap.get(tok) || 0;
+                const add = Math.min(50 - prev, h);
+                if (add > 0) {
+                  termHitsMap.set(tok, prev + add);
+                  totalTermHits += add;
+                }
               }
+            }
+            if (segMatched.length > bestLexicalOverlap) {
+              bestLexicalOverlap = segMatched.length;
+              lexicalSnippet = makeSnippet(seg, queryLower, segMatched);
             }
           }
         }
-        if (matchCount >= 50 && sessionId && (title || firstUser) && cwd && snippet) {
+        if ((exactCount >= 50 || totalTermHits >= 250) && sessionId && (title || firstUser) && cwd && (exactSnippet || lexicalSnippet)) {
           rl.close();
           stream.destroy();
           break;
@@ -252,13 +341,16 @@ async function searchJsonlFileStreaming(filePath, queryLower, maxBytes = MAX_STR
       rl.close();
       stream.destroy();
     }
+    const matched = exactCount > 0 || termHitsMap.size > 0;
     return {
-      matched: matchCount > 0,
-      matchCount,
+      matched,
+      exactCount,
+      termHitsMap,
+      docChars: Math.min(stat.size, maxBytes),
       sessionId,
       cwd,
       title: title || firstUser,
-      snippet,
+      snippet: exactSnippet || lexicalSnippet,
       mtimeMs: stat.mtimeMs,
       truncated,
     };
@@ -271,41 +363,76 @@ async function searchJsonlFileStreaming(filePath, queryLower, maxBytes = MAX_STR
   }
 }
 
-async function searchJsonlEngine({engine, rootDir, queryLower, limit}) {
+async function searchJsonlEngine({engine, rootDir, queryLower, queryTerms, limit, nowMs = Date.now()}) {
   const {files, totalFiles, scannedFiles, truncated: listTruncated} = await collectFilesSortedByMtime(
     rootDir,
     name => name.endsWith(".jsonl"),
   );
-  const hits = [];
+  const qTerms = queryTerms instanceof Set ? queryTerms : terms(queryLower);
+  const queryTermList = Array.from(qTerms);
+  const candidates = [];
   let anyFileTruncated = false;
   const CONCURRENCY = 8;
   let cursor = 0;
   const worker = async () => {
     while (cursor < files.length) {
       const entry = files[cursor++];
-      const res = await searchJsonlFileStreaming(entry.path, queryLower);
+      const res = await searchJsonlFileStreaming(entry.path, queryLower, qTerms, queryTermList);
       if (!res) continue;
       if (res.truncated) anyFileTruncated = true;
       if (!res.matched) continue;
-      const fileStem = path.basename(entry.path, ".jsonl");
-      const codexUuidMatch = engine === "codex"
-        ? fileStem.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i)
-        : null;
-      const sessionId = res.sessionId || codexUuidMatch?.[1] || fileStem;
-      hits.push({
-        engine,
-        sessionId,
-        title: res.title || sessionId,
-        cwd: res.cwd || "",
-        updatedAt: Math.round(res.mtimeMs),
-        matchCount: res.matchCount,
-        snippet: res.snippet,
-        sourcePath: entry.path,
-      });
+      candidates.push({entry, res});
     }
   };
   await Promise.all(Array.from({length: Math.min(CONCURRENCY, files.length)}, worker));
-  hits.sort((a, b) => (b.matchCount - a.matchCount) || (b.updatedAt - a.updatedAt));
+
+  const docFreq = new Map();
+  let totalDocChars = 0;
+  for (const {res} of candidates) {
+    totalDocChars += res.docChars || 0;
+    for (const tok of res.termHitsMap.keys()) {
+      docFreq.set(tok, (docFreq.get(tok) || 0) + 1);
+    }
+  }
+  const corpusDocs = Math.max(scannedFiles, candidates.length, 1);
+  const idfMap = new Map();
+  for (const tok of qTerms) {
+    idfMap.set(tok, inverseDocumentFrequency(docFreq.get(tok) || 0, corpusDocs));
+  }
+  const meanDocChars = candidates.length > 0 ? Math.max(256, totalDocChars / candidates.length) : 1024;
+
+  const hits = [];
+  for (const {entry, res} of candidates) {
+    const updatedAt = Math.round(res.mtimeMs);
+    const scored = computeHistoryScore({
+      queryTerms: qTerms,
+      termHitsMap: res.termHitsMap,
+      exactCount: res.exactCount,
+      docChars: res.docChars,
+      updatedAt,
+      nowMs,
+      idfMap,
+      meanDocChars,
+    });
+    if (!scored) continue;
+    const fileStem = path.basename(entry.path, ".jsonl");
+    const codexUuidMatch = engine === "codex"
+      ? fileStem.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i)
+      : null;
+    const sessionId = res.sessionId || codexUuidMatch?.[1] || fileStem;
+    hits.push({
+      engine,
+      sessionId,
+      title: res.title || sessionId,
+      cwd: res.cwd || "",
+      updatedAt,
+      matchCount: scored.matchCount,
+      score: scored.score,
+      snippet: res.snippet,
+      sourcePath: entry.path,
+    });
+  }
+  hits.sort((a, b) => (b.score - a.score) || (b.matchCount - a.matchCount) || (b.updatedAt - a.updatedAt));
   return {
     hits: hits.slice(0, limit),
     truncated: listTruncated || anyFileTruncated,
@@ -314,7 +441,7 @@ async function searchJsonlEngine({engine, rootDir, queryLower, limit}) {
   };
 }
 
-async function searchAntigravitySqlite({home, query, queryLower, limit}) {
+async function searchAntigravitySqlite({home, query, queryLower, queryTerms, limit, nowMs = Date.now()}) {
   const dbPath = path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db");
   try {
     const st = fs.lstatSync(dbPath);
@@ -328,98 +455,145 @@ async function searchAntigravitySqlite({home, query, queryLower, limit}) {
   } catch {
     return [];
   }
+  const qTerms = queryTerms instanceof Set ? queryTerms : terms(query);
+  const topTerms = Array.from(qTerms).sort((a, b) => b.length - a.length).slice(0, 6);
   let db;
   try {
     db = new DatabaseSync(dbPath, {readOnly: true});
     const tables = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table'").all();
     const ftsTable = tables.find(t => /fts5/i.test(String(t.sql || "")));
-    const hits = [];
+    const rawById = new Map();
+
+    const recordCandidate = ({id, title, cwd, updatedAt, body}) => {
+      const cleanId = String(id || "").trim();
+      if (!cleanId) return;
+      const bodyStr = String(body || "");
+      const prev = rawById.get(cleanId);
+      if (!prev) {
+        rawById.set(cleanId, {
+          sessionId: cleanId,
+          title: String(title || cleanId),
+          cwd: String(cwd || ""),
+          updatedAt: Number(updatedAt || 0) || 0,
+          body: bodyStr,
+        });
+      } else if (bodyStr.length > prev.body.length) {
+        prev.body = bodyStr;
+        if (!prev.title || prev.title === cleanId) prev.title = String(title || cleanId);
+        if (!prev.cwd && cwd) prev.cwd = String(cwd);
+        if (!prev.updatedAt && updatedAt) prev.updatedAt = Number(updatedAt || 0) || 0;
+      }
+    };
+
     if (ftsTable) {
       const ftsName = String(ftsTable.name).replace(/[^a-zA-Z0-9_]/g, "");
       const safeMatch = `"${String(query).replace(/"/g, '""')}"`;
       try {
-        const rows = db.prepare(`SELECT * FROM ${ftsName} WHERE ${ftsName} MATCH ? LIMIT ?`).all(safeMatch, limit);
+        const rows = db.prepare(`SELECT * FROM ${ftsName} WHERE ${ftsName} MATCH ? LIMIT ?`).all(safeMatch, limit * 2);
         for (const r of rows) {
           const id = String(r.conversation_id || r.id || r.cascade_id || "");
           const title = String(r.title || r.summary || id);
           const body = Object.values(r).filter(v => typeof v === "string").join(" ");
-          hits.push({
-            engine: "antigravity",
-            sessionId: id,
+          recordCandidate({
+            id,
             title,
-            cwd: String(r.workspace || r.cwd || ""),
-            updatedAt: Number(r.updated_at || r.last_modified_time || 0) || 0,
-            matchCount: Math.max(1, countOccurrences(body.toLowerCase(), queryLower)),
-            snippet: makeSnippet(body, queryLower),
+            cwd: r.workspace || r.cwd || "",
+            updatedAt: r.updated_at || r.last_modified_time || 0,
+            body,
           });
         }
       } catch {}
     }
-    if (hits.length === 0) {
-      const byId = new Map();
-      const like = `%${queryLower}%`;
-      // 1) Query FTS5 backing content table (plain SQLite table, works even when node:sqlite lacks fts5 module!)
-      const ftsContentTbl = tables.find(t => String(t.name || "") === "conversations_fts_content");
-      if (ftsContentTbl) {
-        try {
-          const rows = db.prepare(
-            "SELECT c0 AS conversation_id, c4 AS last_modified_time, c10 AS title, c11 AS workspace, c13 AS user_body, c14 AS agent_body " +
-            "FROM conversations_fts_content " +
-            "WHERE LOWER(COALESCE(c10, '')) LIKE ? OR LOWER(COALESCE(c11, '')) LIKE ? OR LOWER(COALESCE(c13, '')) LIKE ? OR LOWER(COALESCE(c14, '')) LIKE ? " +
-            "ORDER BY CAST(COALESCE(c4, 0) AS INTEGER) DESC LIMIT ?",
-          ).all(like, like, like, like, limit * 2);
-          for (const r of rows) {
-            const id = String(r.conversation_id || "").trim();
-            if (!id) continue;
-            const body = [r.title, r.user_body, r.agent_body].filter(Boolean).join("\n");
-            const count = Math.max(1, countOccurrences(body.toLowerCase(), queryLower));
-            const prev = byId.get(id);
-            const updatedAt = Number(r.last_modified_time || 0) || 0;
-            if (!prev || count > prev.matchCount) {
-              byId.set(id, {
-                engine: "antigravity",
-                sessionId: id,
-                title: String(r.title || id),
-                cwd: String(r.workspace || ""),
-                updatedAt,
-                matchCount: prev ? prev.matchCount + count : count,
-                snippet: makeSnippet(body, queryLower),
-              });
-            }
-          }
-        } catch {}
-      }
-      // 2) Also scan conversation_summaries (including preview / workspace_uris / agent_name)
-      const summaryTbl = tables.find(t => /summary|conversation/i.test(String(t.name || "")) && !/fts|parent/i.test(String(t.name || "")));
-      if (summaryTbl) {
-        const tblName = String(summaryTbl.name).replace(/[^a-zA-Z0-9_]/g, "");
-        const cols = db.prepare(`PRAGMA table_info(${tblName})`).all().map(c => String(c.name));
-        const textCols = cols.filter(c => /title|summary|preview|prompt|text|workspace|cwd|name|project/i.test(c));
-        if (textCols.length > 0) {
-          const where = textCols.map(c => `LOWER(COALESCE(${c}, '')) LIKE ?`).join(" OR ");
-          const rows = db.prepare(`SELECT * FROM ${tblName} WHERE ${where} LIMIT ?`).all(...textCols.map(() => like), limit);
-          for (const r of rows) {
-            const id = String(r.conversation_id || r.id || r.cascade_id || "").trim();
-            if (!id) continue;
-            const body = textCols.map(c => String(r[c] || "")).join(" ");
-            const count = Math.max(1, countOccurrences(body.toLowerCase(), queryLower));
-            if (!byId.has(id)) {
-              byId.set(id, {
-                engine: "antigravity",
-                sessionId: id,
-                title: String(r.title || r.summary || id),
-                cwd: String(r.workspace_uris || r.workspace || r.cwd || ""),
-                updatedAt: Number(r.updated_at || r.last_modified_time || 0) || 0,
-                matchCount: count,
-                snippet: makeSnippet(body, queryLower),
-              });
-            }
+
+    const likeNeedles = Array.from(new Set([queryLower, ...topTerms].filter(Boolean))).map(s => `%${s}%`);
+    // 1) Query FTS5 backing content table (plain SQLite table, works even when node:sqlite lacks fts5 module or for CJK bigrams)
+    const ftsContentTbl = tables.find(t => String(t.name || "") === "conversations_fts_content");
+    if (ftsContentTbl && likeNeedles.length > 0) {
+      try {
+        const cols = ["c10", "c11", "c13", "c14"];
+        const whereParts = [];
+        const params = [];
+        for (const needle of likeNeedles) {
+          for (const col of cols) {
+            whereParts.push(`LOWER(COALESCE(${col}, '')) LIKE ?`);
+            params.push(needle);
           }
         }
-      }
-      hits.push(...Array.from(byId.values()).sort((a, b) => (b.matchCount - a.matchCount) || (b.updatedAt - a.updatedAt)).slice(0, limit));
+        const rows = db.prepare(
+          "SELECT c0 AS conversation_id, c4 AS last_modified_time, c10 AS title, c11 AS workspace, c13 AS user_body, c14 AS agent_body " +
+          `FROM conversations_fts_content WHERE ${whereParts.join(" OR ")} ` +
+          "ORDER BY CAST(COALESCE(c4, 0) AS INTEGER) DESC LIMIT ?",
+        ).all(...params, limit * 4);
+        for (const r of rows) {
+          const body = [r.title, r.user_body, r.agent_body].filter(Boolean).join("\n");
+          recordCandidate({
+            id: r.conversation_id,
+            title: r.title,
+            cwd: r.workspace,
+            updatedAt: r.last_modified_time,
+            body,
+          });
+        }
+      } catch {}
     }
-    return hits;
+
+    // 2) Also scan conversation_summaries (including preview / workspace_uris / agent_name)
+    const summaryTbl = tables.find(t => /summary|conversation/i.test(String(t.name || "")) && !/fts|parent/i.test(String(t.name || "")));
+    if (summaryTbl && likeNeedles.length > 0) {
+      const tblName = String(summaryTbl.name).replace(/[^a-zA-Z0-9_]/g, "");
+      const cols = db.prepare(`PRAGMA table_info(${tblName})`).all().map(c => String(c.name));
+      const textCols = cols.filter(c => /title|summary|preview|prompt|text|workspace|cwd|name|project/i.test(c));
+      if (textCols.length > 0) {
+        const whereParts = [];
+        const params = [];
+        for (const needle of likeNeedles) {
+          for (const col of textCols) {
+            whereParts.push(`LOWER(COALESCE(${col}, '')) LIKE ?`);
+            params.push(needle);
+          }
+        }
+        const rows = db.prepare(`SELECT * FROM ${tblName} WHERE ${whereParts.join(" OR ")} LIMIT ?`).all(...params, limit * 4);
+        for (const r of rows) {
+          const body = textCols.map(c => String(r[c] || "")).join(" ");
+          recordCandidate({
+            id: r.conversation_id || r.id || r.cascade_id,
+            title: r.title || r.summary,
+            cwd: r.workspace_uris || r.workspace || r.cwd,
+            updatedAt: r.updated_at || r.last_modified_time,
+            body,
+          });
+        }
+      }
+    }
+
+    const hits = [];
+    for (const cand of rawById.values()) {
+      const bodyNorm = fastNormalizeLower(cand.body);
+      const exactCount = queryLower ? countOccurrences(bodyNorm, queryLower) : 0;
+      const termHitsMap = termFrequencies(cand.body);
+      const scored = computeHistoryScore({
+        queryTerms: qTerms,
+        termHitsMap,
+        exactCount,
+        docChars: cand.body.length,
+        updatedAt: cand.updatedAt,
+        nowMs,
+        meanDocChars: 1024,
+      });
+      if (!scored) continue;
+      hits.push({
+        engine: "antigravity",
+        sessionId: cand.sessionId,
+        title: cand.title,
+        cwd: cand.cwd,
+        updatedAt: cand.updatedAt,
+        matchCount: scored.matchCount,
+        score: scored.score,
+        snippet: makeSnippet(cand.body, queryLower, scored.matched),
+      });
+    }
+    hits.sort((a, b) => (b.score - a.score) || (b.matchCount - a.matchCount) || (b.updatedAt - a.updatedAt));
+    return hits.slice(0, limit);
   } catch {
     return [];
   } finally {
@@ -427,23 +601,112 @@ async function searchAntigravitySqlite({home, query, queryLower, limit}) {
   }
 }
 
-/** 跨三引擎统一全文检索入口（支持限定 engines / limit / 自定义 home 供测试）。 */
+async function searchHubMirrorEngine({engine, rootDir, queryLower, queryTerms, limit, nowMs = Date.now()}) {
+  const discovered = await collectFilesSortedByMtime(rootDir, name => name.endsWith(".json") && !name.startsWith("."), {
+    discoverCap: MAX_DISCOVER_FILES,
+    scanCap: MAX_SEARCH_FILES_PER_ENGINE,
+  });
+  const qTerms = queryTerms instanceof Set ? queryTerms : terms(queryLower);
+  const queryTermList = Array.from(qTerms);
+  const candidates = [];
+  for (const item of discovered.files) {
+    if (candidates.length >= limit * 4) break;
+    try {
+      const raw = await fsp.readFile(item.path, "utf8");
+      const rawNorm = fastNormalizeLower(raw);
+      const hasExact = Boolean(queryLower && rawNorm.includes(queryLower));
+      const hasAnyTerm = !hasExact && queryTermList.length > 0 && queryTermList.some(t => rawNorm.includes(t));
+      if (!hasExact && !hasAnyTerm) continue;
+      const rec = JSON.parse(raw);
+      if (!rec || typeof rec !== "object") continue;
+      const parts = [];
+      if (typeof rec.title === "string") parts.push(rec.title);
+      if (typeof rec.preview === "string") parts.push(rec.preview);
+      for (const msg of (Array.isArray(rec.messages) ? rec.messages : [])) {
+        if (typeof msg?.text === "string" && msg.text) parts.push(msg.text);
+      }
+      const joined = parts.join("\n");
+      const joinedNorm = fastNormalizeLower(joined);
+      const exactCount = queryLower ? countOccurrences(joinedNorm, queryLower) : 0;
+      const termHitsMap = termFrequencies(joined);
+      candidates.push({
+        item,
+        rec,
+        joined,
+        exactCount,
+        termHitsMap,
+      });
+    } catch {}
+  }
+
+  const docFreq = new Map();
+  let totalDocChars = 0;
+  for (const c of candidates) {
+    totalDocChars += c.joined.length;
+    for (const tok of qTerms) {
+      if ((c.termHitsMap.get(tok) || 0) > 0) docFreq.set(tok, (docFreq.get(tok) || 0) + 1);
+    }
+  }
+  const corpusDocs = Math.max(discovered.scannedFiles, candidates.length, 1);
+  const idfMap = new Map();
+  for (const tok of qTerms) {
+    idfMap.set(tok, inverseDocumentFrequency(docFreq.get(tok) || 0, corpusDocs));
+  }
+  const meanDocChars = candidates.length > 0 ? Math.max(256, totalDocChars / candidates.length) : 1024;
+
+  const hits = [];
+  for (const c of candidates) {
+    const updatedAt = Number(c.rec.updatedAt || c.item.mtimeMs || 0) || 0;
+    const scored = computeHistoryScore({
+      queryTerms: qTerms,
+      termHitsMap: c.termHitsMap,
+      exactCount: c.exactCount,
+      docChars: c.joined.length,
+      updatedAt,
+      nowMs,
+      idfMap,
+      meanDocChars,
+    });
+    if (!scored) continue;
+    hits.push({
+      engine,
+      sessionId: String(c.rec.id || path.basename(c.item.path, ".json")),
+      title: String(c.rec.title || c.rec.preview || c.rec.id || path.basename(c.item.path, ".json")).slice(0, 80),
+      cwd: String(c.rec.cwd || ""),
+      updatedAt,
+      matchCount: scored.matchCount,
+      score: scored.score,
+      snippet: makeSnippet(c.joined, queryLower, scored.matched),
+    });
+  }
+  hits.sort((a, b) => (b.score - a.score) || (b.matchCount - a.matchCount) || (b.updatedAt - a.updatedAt));
+  return {
+    hits: hits.slice(0, limit),
+    truncated: discovered.truncated,
+    scannedFiles: discovered.scannedFiles,
+    totalFiles: discovered.totalFiles,
+  };
+}
+
+/** 跨全引擎统一全文检索入口（支持限定 engines / limit / 自定义 home 供测试）。 */
 export async function searchAllEnginesHistory({
   query = "",
-  engines = ["antigravity", "claude", "codex"],
+  engines = ["antigravity", "claude", "codex", "pi", "opencode2", "omp"],
   limit = 30,
   home = process.env.HOME || os.homedir() || "/home/agent",
 } = {}) {
   const trimmed = String(query || "").trim();
   if (!trimmed) return {ok: true, query: "", results: [], counts: {}};
-  const queryLower = trimmed.toLowerCase();
+  const queryLower = fastNormalizeLower(trimmed);
+  const queryTerms = terms(trimmed);
+  const nowMs = Date.now();
   const maxPerEngine = Math.max(5, Math.min(100, Number(limit) || 30));
-  const wanted = new Set(Array.isArray(engines) ? engines.map(e => String(e).toLowerCase()) : ["antigravity", "claude", "codex"]);
+  const wanted = new Set(Array.isArray(engines) ? engines.map(e => normalizeSessionEngine(e)) : ["antigravity", "claude", "codex", "pi", "opencode2", "omp"]);
 
   const tasks = [];
   if (wanted.has("antigravity")) {
     tasks.push(
-      searchAntigravitySqlite({home, query: trimmed, queryLower, limit: maxPerEngine})
+      searchAntigravitySqlite({home, query: trimmed, queryLower, queryTerms, limit: maxPerEngine, nowMs})
         .then(hits => ({hits, truncated: false, scannedFiles: 0, totalFiles: 0})),
     );
   }
@@ -452,7 +715,9 @@ export async function searchAllEnginesHistory({
       engine: "claude",
       rootDir: path.join(home, ".claude", "projects"),
       queryLower,
+      queryTerms,
       limit: maxPerEngine,
+      nowMs,
     }));
   }
   if (wanted.has("codex")) {
@@ -460,29 +725,47 @@ export async function searchAllEnginesHistory({
       engine: "codex",
       rootDir: path.join(home, ".codex", "sessions"),
       queryLower,
+      queryTerms,
       limit: maxPerEngine,
+      nowMs,
     }));
+  }
+  for (const hubEngine of ["pi", "opencode2", "omp"]) {
+    if (wanted.has(hubEngine)) {
+      tasks.push(searchHubMirrorEngine({
+        engine: hubEngine,
+        rootDir: path.join(home, ".galiais", "agent-sessions", hubEngine),
+        queryLower,
+        queryTerms,
+        limit: maxPerEngine,
+        nowMs,
+      }));
+    }
   }
   const chunks = await Promise.all(tasks);
   const merged = chunks.flatMap(c => c.hits);
   const truncated = chunks.some(c => c.truncated);
   const scannedFiles = chunks.reduce((sum, c) => sum + (c.scannedFiles || 0), 0);
   const totalFiles = chunks.reduce((sum, c) => sum + (c.totalFiles || 0), 0);
-  merged.sort((a, b) => (b.matchCount - a.matchCount) || (b.updatedAt - a.updatedAt));
+  merged.sort((a, b) => ((b.score || 0) - (a.score || 0)) || (b.matchCount - a.matchCount) || (b.updatedAt - a.updatedAt));
   const results = merged.slice(0, maxPerEngine);
   const counts = {};
   for (const r of merged) counts[r.engine] = (counts[r.engine] || 0) + 1;
   return {ok: true, query: trimmed, totalMatched: merged.length, truncated, scannedFiles, totalFiles, counts, results};
 }
 
-const SESSION_LINK_RE = /(?:solbraid:\/\/session|sb:\/\/s)\/([a-zA-Z0-9_-]{1,48})\/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)/gi;
+const legacySessionPrefix = new RegExp(legacyName + "://session/", "gi");
+function canonicalSessionLinks(text) {
+  return text.replace(legacySessionPrefix, "galiais://session/");
+}
+const SESSION_LINK_RE = /(?:galiais:\/\/session|sb:\/\/s)\/([a-zA-Z0-9_-]{1,48})\/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)/gi;
 const SAFE_ENGINE_RE = /^[a-z0-9_-]{1,48}$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LEADING_WRAP_RE = /^["'`(<[「『【（《]+/;
 const TRAILING_WRAP_PUNCT_RE = /["'`>\])」』】）》.,;:!?，。；：！？、]+$/;
 
-const ENGINE_TO_SHORT = {antigravity: "agy", claude: "cc", codex: "cx"};
-const SHORT_TO_ENGINE = {agy: "antigravity", cc: "claude", cx: "codex"};
+const ENGINE_TO_SHORT = {antigravity: "agy", claude: "cc", codex: "cx", pi: "pi", opencode2: "oc", omp: "omp"};
+const SHORT_TO_ENGINE = {agy: "antigravity", cc: "claude", cx: "codex", pi: "pi", oc: "opencode2", opencode: "opencode2", omp: "omp"};
 
 export function normalizeSessionEngine(raw) {
   const e = String(raw || "").trim().toLowerCase();
@@ -493,7 +776,7 @@ export function buildSessionLink(engine, sessionId) {
   const e = normalizeSessionEngine(engine);
   const id = String(sessionId || "").trim();
   if (!e || !id) return "";
-  return `solbraid://session/${encodeURIComponent(e)}/${encodeURIComponent(id)}`;
+  return `galiais://session/${encodeURIComponent(e)}/${encodeURIComponent(id)}`;
 }
 
 /** 精简会话短链：`sb://s/agy/df39370c`（UUID 自动取前 8 位，非 UUID 保留完整编码，比长链缩短约 70%）。 */
@@ -512,7 +795,7 @@ export function parseSessionRef(rawRef, fallbackEngine = "") {
   if (!cleaned) return null;
   let engine = fallback;
   let sessionId = cleaned;
-  const linkMatch = cleaned.match(/^(?:solbraid:\/\/session|sb:\/\/s)\/([a-zA-Z0-9_-]{1,48})\/(.+)$/i);
+  const linkMatch = canonicalSessionLinks(cleaned).match(/^(?:galiais:\/\/session|sb:\/\/s)\/([a-zA-Z0-9_-]{1,48})\/(.+)$/i);
   if (linkMatch) {
     engine = normalizeSessionEngine(linkMatch[1]);
     try { sessionId = decodeURIComponent(linkMatch[2]); } catch { sessionId = linkMatch[2]; }
@@ -542,7 +825,7 @@ export function parseSessionRef(rawRef, fallbackEngine = "") {
 export function extractSessionLinks(text) {
   const seen = new Set();
   const out = [];
-  const raw = String(text || "");
+  const raw = canonicalSessionLinks(String(text || ""));
   SESSION_LINK_RE.lastIndex = 0;
   let m;
   while ((m = SESSION_LINK_RE.exec(raw)) !== null) {
@@ -1690,7 +1973,7 @@ export async function readCrossEngineSession({
 } = {}) {
   const parsed = parseSessionRef(ref || sessionId, engine);
   if (!parsed) {
-    return {ok: false, error: "会话引用无效，请输入 solbraid://session/<engine>/<id>、engine:id 或会话 ID"};
+    return {ok: false, error: "会话引用无效，请输入 galiais://session/<engine>/<id>、engine:id 或会话 ID"};
   }
   const targetEngine = parsed.engine;
   const targetId = parsed.sessionId;
@@ -1824,7 +2107,7 @@ export async function readCrossEngineSession({
   if (!resolved) {
     return {
       ok: false,
-      error: `未找到会话 ${parsed.sessionLink || targetId}。请运行 solbraid session list 查看会话链接`,
+      error: `未找到会话 ${parsed.sessionLink || targetId}。请运行 galiais session list 查看会话链接`,
     };
   }
 
@@ -1856,7 +2139,7 @@ export async function readCrossEngineSession({
   let truncatedByBudget = false;
   if (useOffset) {
     for (const item of windowSlice) {
-      const clippedText = item.text.length > perMsgCap ? `${item.text.slice(0, perMsgCap)}\n已截断，原长 || 字符)=> 个字符${item.text.length} 字符)` : item.text;
+      const clippedText = item.text.length > perMsgCap ? `${item.text.slice(0, perMsgCap)}\n...(已截断，原长 ${item.text.length} 字符)` : item.text;
       if (selected.length > 0 && usedChars + clippedText.length > charBudget) {
         truncatedByBudget = true;
         break;
@@ -1867,7 +2150,7 @@ export async function readCrossEngineSession({
   } else {
     for (let i = windowSlice.length - 1; i >= 0; i--) {
       const item = windowSlice[i];
-      const clippedText = item.text.length > perMsgCap ? `${item.text.slice(0, perMsgCap)}\n已截断，原长 || 字符)=> 个字符${item.text.length} 字符)` : item.text;
+      const clippedText = item.text.length > perMsgCap ? `${item.text.slice(0, perMsgCap)}\n...(已截断，原长 ${item.text.length} 字符)` : item.text;
       if (selected.length > 0 && usedChars + clippedText.length > charBudget) {
         truncatedByBudget = true;
         break;

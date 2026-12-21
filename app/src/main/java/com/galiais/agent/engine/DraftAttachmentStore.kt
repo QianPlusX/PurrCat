@@ -17,12 +17,46 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 @Immutable
-data class PendingClaudeDocument(val name: String, val mimeType: String, val data: String, val isPdf: Boolean)
+data class PendingClaudeDocument(
+    val name: String,
+    val mimeType: String,
+    val data: String,
+    val isPdf: Boolean,
+    val isBinary: Boolean = isPdf,
+) {
+    val isText: Boolean get() = !isPdf && !isBinary
+    val byteSize: Int
+        get() = if (isPdf || isBinary) {
+            val trimmed = data.length
+            if (trimmed == 0) 0 else ((trimmed.toLong() * 3L) / 4L - data.takeLast(2).count { it == '=' }).coerceAtLeast(0L).toInt()
+        } else {
+            data.toByteArray(Charsets.UTF_8).size
+        }
+}
 
 data class DraftAttachments(
     val images: List<ImageAttachment> = emptyList(),
     val document: PendingClaudeDocument? = null,
-)
+    val extraDocuments: List<PendingClaudeDocument> = emptyList(),
+) {
+    val documents: List<PendingClaudeDocument>
+        get() = if (document == null && extraDocuments.isEmpty()) emptyList()
+        else buildList(1 + extraDocuments.size) {
+            document?.let(::add)
+            addAll(extraDocuments)
+        }
+
+    companion object {
+        fun of(
+            images: List<ImageAttachment> = emptyList(),
+            documents: List<PendingClaudeDocument> = emptyList(),
+        ): DraftAttachments = DraftAttachments(
+            images = images.toList(),
+            document = documents.firstOrNull(),
+            extraDocuments = if (documents.size > 1) documents.drop(1) else emptyList(),
+        )
+    }
+}
 
 @Immutable
 data class DraftAttachmentSnapshot(val revision: Long, val attachments: DraftAttachments)
@@ -82,10 +116,17 @@ class DraftAttachmentStore(private val baseDir: File) {
         images: List<ImageAttachment>,
         document: PendingClaudeDocument?,
         expectedRevision: Long? = null,
+    ): DraftAttachmentSnapshot = saveFiles(route, images, listOfNotNull(document), expectedRevision)
+
+    fun saveFiles(
+        route: String,
+        images: List<ImageAttachment>,
+        documents: List<PendingClaudeDocument>,
+        expectedRevision: Long? = null,
     ): DraftAttachmentSnapshot = synchronized(lock) {
         val state = ledger(route)
         if (state.retired || (expectedRevision != null && expectedRevision != state.revision.value)) return@synchronized snapshot(route)
-        val draft = DraftAttachments(images.toList(), document)
+        val draft = DraftAttachments.of(images, documents)
         validateDraft(draft)
         commit(route, state, draft)
     }
@@ -96,14 +137,27 @@ class DraftAttachmentStore(private val baseDir: File) {
         images: List<ImageAttachment>,
         document: PendingClaudeDocument?,
         clientMessageId: String = operationId,
+    ): DraftAttachmentSnapshot = beginSendFiles(route, operationId, images, listOfNotNull(document), clientMessageId)
+
+    fun beginSendFiles(
+        route: String,
+        operationId: String,
+        images: List<ImageAttachment>,
+        documents: List<PendingClaudeDocument>,
+        clientMessageId: String = operationId,
     ): DraftAttachmentSnapshot = synchronized(lock) {
         val state = ledger(route)
         check(!state.retired && operationId !in state.inFlight) { "附件发送操作已失效" }
         val current = editable(route, state)
         val sentIds = images.mapTo(hashSetOf()) { it.id }
-        val remaining = DraftAttachments(current.images.filterNot { it.id in sentIds }, current.document.takeUnless { it == document })
-        if (images.isNotEmpty() || document != null) {
-            writeDraft(route, DraftAttachments(images, document), pendingDirectory(route, operationId), operationId, clientMessageId)
+        val remainingDocs = current.documents.toMutableList()
+        documents.forEach { sentDoc ->
+            val idx = remainingDocs.indexOf(sentDoc)
+            if (idx >= 0) remainingDocs.removeAt(idx)
+        }
+        val remaining = DraftAttachments.of(current.images.filterNot { it.id in sentIds }, remainingDocs)
+        if (images.isNotEmpty() || documents.isNotEmpty()) {
+            writeDraft(route, DraftAttachments.of(images, documents), pendingDirectory(route, operationId), operationId, clientMessageId)
         }
         val saved = commit(route, state, remaining)
         state.inFlight[operationId] = saved.revision
@@ -116,11 +170,18 @@ class DraftAttachmentStore(private val baseDir: File) {
         operationId: String,
         failedImages: List<ImageAttachment> = emptyList(),
         failedDoc: PendingClaudeDocument? = null,
+    ): DraftAttachmentSnapshot = completeSendFiles(route, operationId, failedImages, listOfNotNull(failedDoc))
+
+    fun completeSendFiles(
+        route: String,
+        operationId: String,
+        failedImages: List<ImageAttachment> = emptyList(),
+        failedDocs: List<PendingClaudeDocument> = emptyList(),
     ): DraftAttachmentSnapshot = synchronized(lock) {
         val state = ledger(route)
         if (operationId !in state.inFlight) return@synchronized snapshot(route)
-        val result = if (failedImages.isNotEmpty() || failedDoc != null) {
-            val failed = DraftAttachments(failedImages, failedDoc)
+        val result = if (failedImages.isNotEmpty() || failedDocs.isNotEmpty()) {
+            val failed = DraftAttachments.of(failedImages, failedDocs)
             val merged = mergeDrafts(editable(route, state), failed)
             if (!state.persist) state.protectedDraft = mergeDrafts(state.protectedDraft, failed)
             commit(route, state, merged)
@@ -130,7 +191,7 @@ class DraftAttachmentStore(private val baseDir: File) {
         }
         val restored = result.attachments
         if (failedImages.all { old -> restored.images.any { it.id == old.id } } &&
-            (failedDoc == null || failedDoc == restored.document)) {
+            failedDocs.all { old -> old in restored.documents }) {
             deletePending(route, operationId)
         }
         state.inFlight.remove(operationId)
@@ -182,17 +243,21 @@ class DraftAttachmentStore(private val baseDir: File) {
         commit(route, state, DraftAttachments())
     }
 
-    private fun mergeDrafts(newer: DraftAttachments, older: DraftAttachments) = DraftAttachments(
-        (newer.images + older.images).distinctBy { it.id }.take(MAX_IMAGES), newer.document ?: older.document,
-    )
+    private fun mergeDrafts(newer: DraftAttachments, older: DraftAttachments): DraftAttachments {
+        val mergedImages = (newer.images + older.images).distinctBy { it.id }.take(MAX_IMAGES)
+        val mergedDocs = (if (newer.documents.isNotEmpty()) newer.documents else older.documents).take(MAX_FILES)
+        return DraftAttachments.of(mergedImages, mergedDocs)
+    }
 
     private fun commit(route: String, state: RouteDraftLedger, draft: DraftAttachments): DraftAttachmentSnapshot {
         if (!state.retired) {
             if (state.persist) writeDraft(route, draft)
             else if (state.protectedDraft != DraftAttachments()) {
                 val protected = state.protectedDraft
-                val keep = DraftAttachments(draft.images.filter { img -> protected.images.any { it.id == img.id } },
-                    draft.document?.takeIf { it == protected.document })
+                val keep = DraftAttachments.of(
+                    draft.images.filter { img -> protected.images.any { it.id == img.id } },
+                    draft.documents.filter { doc -> doc in protected.documents },
+                )
                 writeDraft(route, keep, recoveryOnly = true)
                 state.protectedDraft = keep
             }
@@ -231,16 +296,16 @@ class DraftAttachmentStore(private val baseDir: File) {
             val op = manifest.optString("operationId").takeIf { it.isNotEmpty() } ?: continue
             if (op in state.inFlight) continue
             val pending = readDraft(record)
-            val expectedImages = manifest.optJSONArray("images") ?: continue
-            check(pending.images.size == expectedImages.length() &&
-                (!manifest.has("document") || pending.document != null)) { "待发附件损坏，请检查附件存储" }
+            val expectedDocCount = (if (manifest.has("document")) 1 else 0) + (manifest.optJSONArray("extraDocuments")?.length() ?: 0)
+            check(pending.images.size == manifest.getJSONArray("images").length() &&
+                pending.documents.size == expectedDocCount) { "待发附件损坏，请检查附件存储" }
             val merged = mergeDrafts(current, pending)
             if (merged != current) {
                 writeDraft(route, merged, recoveryOnly = !state.persist)
                 current = merged
             }
             if (pending.images.all { old -> merged.images.any { it.id == old.id } } &&
-                (pending.document == null || pending.document == merged.document)) deletePending(route, op)
+                pending.documents.all { old -> old in merged.documents }) deletePending(route, op)
         }
         if (!state.persist) state.protectedDraft = current
         return current
@@ -272,32 +337,54 @@ class DraftAttachmentStore(private val baseDir: File) {
                 )
             }.getOrNull()
         }.distinctBy { it.id }
-        val document = manifest.optJSONObject("document")?.let { entry ->
-            runCatching {
-                val isPdf = entry.getBoolean("isPdf")
-                val bytes = payload(entry, if (isPdf) MAX_PDF_BYTES else MAX_TEXT_BYTES)
-                if (isPdf) require(encodedSize(bytes.size) <= MAX_PDF_BYTES)
-                PendingClaudeDocument(
-                    name = entry.getString("name"), mimeType = entry.getString("mimeType"), isPdf = isPdf,
-                    data = if (isPdf) Base64.getEncoder().encodeToString(bytes) else bytes.toString(Charsets.UTF_8),
-                )
-            }.getOrNull()
+        fun readDocEntry(entry: JSONObject): PendingClaudeDocument? = runCatching {
+            val isPdf = entry.optBoolean("isPdf", false)
+            val isBinary = entry.optBoolean("isBinary", isPdf)
+            val limit = when {
+                isPdf -> MAX_PDF_BYTES
+                isBinary -> MAX_BINARY_BYTES
+                else -> MAX_TEXT_BYTES
+            }
+            val bytes = payload(entry, limit)
+            if (isPdf || isBinary) require(encodedSize(bytes.size) <= limit)
+            PendingClaudeDocument(
+                name = entry.getString("name"),
+                mimeType = entry.getString("mimeType"),
+                data = if (isPdf || isBinary) Base64.getEncoder().encodeToString(bytes) else bytes.toString(Charsets.UTF_8),
+                isPdf = isPdf,
+                isBinary = isBinary,
+            )
+        }.getOrNull()
+        val extraEntries = manifest.optJSONArray("extraDocuments")
+        if (extraEntries != null && extraEntries.length() > MAX_FILES) return DraftAttachments()
+        val docs = mutableListOf<PendingClaudeDocument>()
+        manifest.optJSONObject("document")?.let { entry -> readDocEntry(entry)?.let(docs::add) }
+        if (extraEntries != null) {
+            for (i in 0 until extraEntries.length()) {
+                if (docs.size >= MAX_FILES) break
+                readDocEntry(extraEntries.getJSONObject(i))?.let(docs::add)
+            }
         }
-        return DraftAttachments(images, document)
+        return DraftAttachments.of(images, docs)
     }
 
     private fun validateDraft(draft: DraftAttachments) {
         require(draft.images.size <= MAX_IMAGES) { "单条消息最多附带 $MAX_IMAGES 张图片" }
+        val docs = draft.documents
+        require(docs.size <= MAX_FILES) { "单条消息最多附带 $MAX_FILES 个文件" }
         var size = 0L
         draft.images.forEach {
             require(it.base64.length <= MAX_IMAGE_BYTES) { "图片草稿过大" }
             size += it.base64.length
         }
-        draft.document?.let {
-            val limit = if (it.isPdf) MAX_PDF_BYTES else MAX_TEXT_BYTES
-            require(it.data.length <= limit) { "文档草稿过大" }
-            val bytes = if (it.isPdf) it.data.length else it.data.toByteArray(Charsets.UTF_8).size
-            require(bytes <= limit) { "文档草稿过大" }
+        docs.forEach { doc ->
+            val limit = when {
+                doc.isPdf -> MAX_PDF_BYTES
+                doc.isBinary -> MAX_BINARY_BYTES
+                else -> MAX_TEXT_BYTES
+            }
+            val bytes = if (doc.isPdf || doc.isBinary) doc.data.length else doc.data.toByteArray(Charsets.UTF_8).size
+            require(doc.data.length <= limit && bytes <= limit) { "文件草稿过大：${doc.name}" }
             size += bytes
         }
         require(size <= MAX_ROUTE_BYTES) { "附件草稿总大小超限" }
@@ -305,7 +392,8 @@ class DraftAttachmentStore(private val baseDir: File) {
 
     private fun writeDraft(route: String, draft: DraftAttachments, directory: File = directory(route), operationId: String? = null, clientMessageId: String? = null, recoveryOnly: Boolean = false) {
         validateDraft(draft)
-        if (draft.images.isEmpty() && draft.document == null) {
+        val docs = draft.documents
+        if (draft.images.isEmpty() && docs.isEmpty()) {
             clearEditable(directory)
             return
         }
@@ -318,6 +406,20 @@ class DraftAttachmentStore(private val baseDir: File) {
                 written += file
                 return JSONObject().put("fileName", file.name).put("sha256", sha256(bytes))
             }
+            fun encodeDocEntry(doc: PendingClaudeDocument): JSONObject {
+                val binary = doc.isPdf || doc.isBinary
+                val bytes = if (binary) Base64.getMimeDecoder().decode(doc.data) else doc.data.toByteArray(Charsets.UTF_8)
+                val ext = when {
+                    doc.isPdf -> "pdf"
+                    doc.isBinary -> "bin"
+                    else -> "txt"
+                }
+                return writePayload(bytes, ext)
+                    .put("name", doc.name)
+                    .put("mimeType", doc.mimeType)
+                    .put("isPdf", doc.isPdf)
+                    .put("isBinary", binary)
+            }
             val manifest = JSONObject().put("version", 1).put("engineId", route.substringBefore('/'))
                 .put("recoveryOnly", recoveryOnly).put("operationId", operationId).put("clientMessageId", clientMessageId).put("images", JSONArray().apply {
                 draft.images.forEach { image ->
@@ -325,10 +427,11 @@ class DraftAttachmentStore(private val baseDir: File) {
                         .put("id", image.id).put("name", image.name).put("mimeType", image.mimeType).put("bytes", image.bytes))
                 }
             })
-            draft.document?.let { doc ->
-                val bytes = if (doc.isPdf) Base64.getMimeDecoder().decode(doc.data) else doc.data.toByteArray(Charsets.UTF_8)
-                manifest.put("document", writePayload(bytes, if (doc.isPdf) "pdf" else "txt")
-                    .put("name", doc.name).put("mimeType", doc.mimeType).put("isPdf", doc.isPdf))
+            docs.firstOrNull()?.let { first -> manifest.put("document", encodeDocEntry(first)) }
+            if (docs.size > 1) {
+                manifest.put("extraDocuments", JSONArray().apply {
+                    docs.drop(1).forEach { doc -> put(encodeDocEntry(doc)) }
+                })
             }
             // New filenames keep the previous manifest valid until this final atomic rename.
             val manifestText = manifest.toString()
@@ -363,7 +466,7 @@ class DraftAttachmentStore(private val baseDir: File) {
 
     private fun readPayload(directory: File, entry: JSONObject, maxBytes: Int): ByteArray {
         val name = entry.getString("fileName")
-        require(name.matches(Regex("[a-zA-Z0-9_-]+\\.(image|pdf|txt)")))
+        require(name.matches(Regex("[a-zA-Z0-9_-]+\\.(image|pdf|txt|bin)")))
         val file = File(directory, name)
         require(file.canonicalFile.parentFile == directory.canonicalFile && file.isFile)
         val bytes = readBytesBounded(file, maxBytes)
@@ -424,10 +527,15 @@ class DraftAttachmentStore(private val baseDir: File) {
 
         private const val MAX_MANIFEST_BYTES = 256 * 1024
         const val MAX_IMAGES = 9
+        const val MAX_FILES = 6
+        const val MAX_BINARY_RAW_BYTES = 8 * 1024 * 1024
+        const val MAX_TEXT_RAW_BYTES = 512 * 1024
+        const val MAX_PDF_NATIVE_BYTES = 5 * 1024 * 1024
         private const val MAX_IMAGE_BYTES = 4_500_000
         private const val MAX_PDF_BYTES = 7_000_000
+        private const val MAX_BINARY_BYTES = 11_000_000
         private const val MAX_TEXT_BYTES = 512 * 1024
-        private const val MAX_ROUTE_BYTES = 16 * 1024 * 1024
+        const val MAX_ROUTE_BYTES = 16 * 1024 * 1024
         private fun encodedSize(bytes: Int): Long = ((bytes.toLong() + 2) / 3) * 4
         private val revisionCounter = AtomicLong()
         private val lock = Any()

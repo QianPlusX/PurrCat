@@ -8,16 +8,23 @@ import path from "node:path";
 const runner = [
   'const write = require("node:fs").writeSync;',
   'const url = require("node:url").pathToFileURL(process.argv[1]).href;',
+  'const hash = require("node:crypto").createHash("sha256");',
+  'const relative = require("node:path").relative, cwd = process.cwd();',
   'let executed = 0;',
+  'const failedCases = [];',
   'require("node:test").run({files:[], isolation:"none", setup:() => import(url)}).on("data", ({type, data}) => {',
-  '  if (type === "test:pass" && data.file && data.line && !data.skip && !data.todo && data.details.type !== "suite") executed++;',
+  '  if ((type === "test:pass" || type === "test:fail") && data.file && data.line && !data.skip && !data.todo && data.details.type !== "suite") {',
+  '    if (type === "test:pass") executed++;',
+  '    else if (data.details.error?.failureType === "testCodeFailure" && data.details.error.cause?.code === "ERR_ASSERTION" && failedCases.length < 256) failedCases.push(executed+failedCases.length+1);',
+  '    hash.update(JSON.stringify([relative(cwd,data.file),data.line,data.column,data.name]));',
+  '  }',
   '  if (type !== "test:summary" || data.file) return;',
-  '  write(3, JSON.stringify({success:data.success, executed, ...data.counts}));',
+  '  write(3, JSON.stringify({success:data.success, executed, failedCases, cases:hash.digest("hex"), ...data.counts}));',
   '  if (!data.success) process.exitCode = 1;',
   '});',
 ].join("\n");
 
-async function runTests(cwd, testFile) {
+export async function runTests(cwd, testFile) {
   // The user selects a tracked test, never a shell command from the planner.
   // The permission model narrows access, but is not a security sandbox.
   const child = spawn(process.execPath, [
@@ -39,14 +46,19 @@ async function runTests(cwd, testFile) {
   }).finally(() => clearTimeout(timer));
   let summary;
   try { summary = JSON.parse(report); } catch {}
-  if (!summary || !["tests", "passed", "failed", "skipped", "todo", "cancelled", "executed"]
+  if (timedOut || !summary || !Array.isArray(summary.failedCases) ||
+      !["tests", "passed", "failed", "skipped", "todo", "cancelled", "executed"]
       .every(key => Number.isSafeInteger(summary[key]) && summary[key] >= 0)) {
     return {ok: false, exitCode, message: timedOut ? "测试超时，已停止" : "没有收到有效测试报告"};
   }
   const {tests, passed, failed, skipped, todo, cancelled, executed} = summary;
   const ok = exitCode === 0 && summary.success === true && executed > 0 && executed === passed &&
     tests === passed && failed + skipped + todo + cancelled === 0;
+  const reproduced = exitCode === 1 && summary.success === false && failed > 0 && failed === summary.failedCases.length &&
+    summary.failedCases.every((n,i,list) => Number.isSafeInteger(n) && n > (list[i-1] ?? 0) && n <= tests) &&
+    executed === passed && tests === passed + failed && skipped + todo + cancelled === 0;
   return {
+    reproduced, cases: summary.cases, failedCases: summary.failedCases,
     ok, exitCode, tests: executed === 0 && !failed && !skipped && !todo ? 0 : tests,
     passed: executed === 0 ? 0 : passed, failed, skipped: skipped + todo + cancelled,
     message: ok ? "所选测试通过" : !executed && !failed ? "未执行有效测试" : "测试失败或有用例未执行",

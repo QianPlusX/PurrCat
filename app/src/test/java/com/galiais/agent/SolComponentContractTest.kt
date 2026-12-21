@@ -9,7 +9,17 @@ import com.galiais.agent.ui.galiaisColors
 import com.galiais.agent.ui.parseSduiDocument
 import com.galiais.agent.ui.previewSampleSize
 import org.junit.Assert.*
+import androidx.compose.ui.unit.dp
 import org.junit.Test
+import com.galiais.sol.*
+import com.galiais.agent.engine.RuntimeSnapshot
+import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.island.DynamicIslandState
+import com.galiais.agent.island.IslandPhase
+import com.galiais.agent.island.matchesTask
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 
 class SolComponentContractTest {
     @Test fun catalogHasUniqueNamesDocumentedBehaviorAndUnambiguousNodeBindings() {
@@ -148,5 +158,100 @@ class SolComponentContractTest {
         assertEquals("a", graph.getJSONArray("nodes").getJSONObject(0).getString("id"))
         val envelope = parseSduiDocument("""{"type":"document","nodes":[{"type":"input"}]}""")!!
         assertEquals("input", envelope.nodes.single().getString("type"))
+    }
+
+    @Test fun systemActionsUseTheSamePhaseAndOperationAcrossSurfaces() {
+        for (phase in SolPhase.entries) {
+            val runtime = RuntimeSnapshot(phase.wire, "")
+            assertEquals(phase, runtime.surface.phase)
+            assertEquals(phase.action == SolAction.START, runtime.idle)
+            assertEquals(phase.action == SolAction.STOP, runtime.ready)
+            if (runtime.busy) assertEquals(SolAction.WAIT, phase.action)
+        }
+        assertEquals("恢复中", RuntimeSnapshot("backing-up", "", operation = SolOperation.RESTORE).surface.label)
+        assertEquals("备份中", RuntimeSnapshot("backing-up", "", operation = SolOperation.BACKUP).surface.label)
+        assertEquals("删除环境中", RuntimeSnapshot("maintenance", "", operation = SolOperation.DELETE).surface.label)
+        assertEquals("运行中", RuntimeSnapshot("ready", "", operation = SolOperation.DELETE).surface.label)
+        assertEquals("运行异常", RuntimeSnapshot("error", "").surface.label)
+        assertEquals(SolAction.WAIT, RuntimeSnapshot("new-state", "").surface.action)
+        assertEquals(SolAction.WAIT, RuntimeSnapshot("connecting", "").surface.action)
+    }
+
+    @Test fun onlyOneConcurrentRequestWinsAndAnOldFailureCannotUnlockItsSuccessor() {
+        val gate = SolRequestGate()
+        val start = CountDownLatch(1)
+        val accepted = AtomicInteger()
+        val callers = List(24) {
+            kotlin.concurrent.thread {
+                start.await()
+                if (gate.claim(34, 100)) accepted.incrementAndGet()
+            }
+        }
+        start.countDown()
+        callers.forEach { it.join() }
+        assertEquals(1, accepted.get())
+        assertTrue(gate.claim(35, 101))
+        gate.failed(34)
+        assertFalse(gate.claim(35, 102))
+        assertFalse(gate.claim(34, 6000))
+        gate.failed(35)
+        assertTrue(gate.claim(35, 103))
+        assertTrue(gate.claim(35, 5103))
+    }
+
+    @Test fun islandActionCannotMoveToAnotherTurnOrConversation() {
+        val key = ConversationKey(EngineKind.CODEX, "first")
+        val initial = DynamicIslandState(IslandPhase.APPROVAL, key, startedAtMs = 200)
+        assertTrue(initial.matchesTask(initial.copy(title = "new title")))
+        assertFalse(initial.matchesTask(initial.copy(startedAtMs = 201)))
+        assertFalse(initial.matchesTask(initial.copy(conversationKey = key.copy(id = "second"))))
+        assertFalse(initial.matchesTask(initial.copy(phase = IslandPhase.COMPLETED)))
+        assertFalse(initial.matchesTask(initial.copy(isPreview = true)))
+    }
+
+    @Test fun portsKeepAccessibleAlternativesAndRespectTheWorkArea() {
+        assertEquals("3.0.0", SolComponentRegistry.SCHEMA_VERSION)
+        for (c in SolComponentRegistry.all) {
+            assertTrue(c.inputModes.isNotEmpty() && c.fallbackRule.isNotBlank() && c.focusRule.isNotBlank())
+            assertEquals(setOf("android", "windows", "macos", "linux"), c.platformAdapters.keys)
+        }
+        assertEquals(4, SolLayoutSpec.catalogColumns(1280.dp, 1f))
+        assertEquals(5, SolLayoutSpec.catalogColumns(1600.dp, 1f))
+        assertEquals(2, SolLayoutSpec.catalogColumns(1600.dp, 2f))
+        assertEquals(SolFrame(0, 320, 360, 480), SolWorkArea(360, 800).fit(SolFrame(-300, 890, 1125, 480)))
+        assertEquals(SolFallback.BLOCKED, SolCapability.APPROVAL.resolve(SolAccess.AVAILABLE, locked = true))
+        for (access in listOf(SolAccess.UNSUPPORTED, SolAccess.DENIED)) {
+            assertEquals(SolFallback.MANUAL, SolCapability.CLIPBOARD.resolve(access))
+            assertEquals(SolFallback.IN_APP, SolCapability.TRAY.resolve(access))
+            assertEquals(SolFallback.IN_APP, SolCapability.NOTIFICATION.resolve(access))
+            assertEquals(SolFallback.STATIC, SolCapability.SHADER.resolve(access))
+            assertEquals(SolFallback.STATIC, SolCapability.HAPTIC.resolve(access))
+            assertEquals(SolFallback.STATIC, SolCapability.SOUND.resolve(access))
+            assertEquals(SolFallback.REVIEW, SolCapability.APPROVAL.resolve(access))
+        }
+        for (capability in SolCapability.entries) {
+            assertEquals(SolFallback.NATIVE, capability.resolve(SolAccess.AVAILABLE))
+            for (os in SolPlatform.entries) for (access in SolAccess.entries) {
+                val supported = when (capability) {
+                    SolCapability.TRAY -> os != SolPlatform.ANDROID
+                    SolCapability.TILE, SolCapability.ISLAND -> os == SolPlatform.ANDROID
+                    else -> true
+                }
+                val result = if (supported && access == SolAccess.AVAILABLE) SolFallback.NATIVE else capability.fallback
+                assertEquals(result, capability.resolve(access, platform = os))
+                if (capability.requiresUnlock) assertEquals(SolFallback.BLOCKED, capability.resolve(access, true, os))
+            }
+        }
+        assertEquals(SolFallback.BLOCKED, SolCapability.CLIPBOARD.resolve(SolAccess.AVAILABLE, locked = true))
+        for (os in SolPlatform.entries) {
+            assertTrue(os.primaryShortcut(os != SolPlatform.MACOS, os == SolPlatform.MACOS, false))
+            assertFalse(os.primaryShortcut(true, true, false))
+            assertFalse(os.primaryShortcut(true, false, true))
+        }
+        val enabled = listOf(false, true, false, true)
+        assertEquals(1, solMoveIndex(-1, 1, enabled))
+        assertEquals(3, solMoveIndex(1, -1, enabled))
+        assertEquals(1, solMoveIndex(3, 1, enabled))
+        assertEquals(-1, solMoveIndex(-1, 1, listOf(false, false)))
     }
 }

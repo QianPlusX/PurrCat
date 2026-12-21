@@ -62,7 +62,7 @@ function main() {
   ].sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
   const bundled = inputs.filter(entry => !officialSource(entry, manifest));
   const fingerprint = createHash('sha256').update(JSON.stringify(bundled)).digest('hex');
-  const archiveName = 'solbraid-components-arm64-' + fingerprint + '.zip';
+  const archiveName = 'galiais-components-arm64-' + fingerprint + '.zip';
   if (command === '--pack') {
     for (const entry of bundled) checkFile(path.join('downloads', entry.file), entry);
     const dest = path.resolve(outputDir, archiveName);
@@ -78,13 +78,13 @@ function main() {
     return;
   }
 
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'solbraid-components-'));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'galiais-components-'));
   try {
     let base, archive, rebuildInstaller = false;
     if (process.env.COMPONENTS_URL) {
       base = new URL(process.env.COMPONENTS_URL);
       if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
-        throw new Error('SOLBRAID_COMPONENTS_URL 必须是无凭据的 HTTPS 目录地址。');
+        throw new Error('GALIAIS_COMPONENTS_URL 必须是无凭据的 HTTPS 目录地址。');
       }
       if (!base.pathname.endsWith('/')) base.pathname += '/';
     } else if (bundled.length) {
@@ -95,10 +95,14 @@ function main() {
         `repos/{owner}/{repo}/releases/${draftId}/assets?per_page=100`], {encoding: 'utf8'})).flat();
       let asset = assets.find(item => item.name === archiveName && item.state === 'uploaded');
       if (!asset) {
+        const previous = 'solbraid-components-arm64-' + fingerprint + '.zip';
+        asset = assets.find(item => item.name === previous && item.state === 'uploaded');
+      }
+      if (!asset) {
         // Reuse a previous bundle only when every unchanged component still
         // matches the current manifest. The installer is reproducibly rebuilt
         // from pinned Ubuntu packages and must match its expected digest too.
-        asset = assets.filter(item => /^solbraid-components-arm64-[a-f0-9]{64}\.zip$/.test(item.name) && item.state === 'uploaded')
+        asset = assets.filter(item => /^(?:galiais|solbraid)-components-arm64-[a-f0-9]{64}\.zip$/.test(item.name) && item.state === 'uploaded')
           .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
         if (!asset) throw new Error('No component bundle is available to seed the pinned installer rebuild: ' + archiveName);
         rebuildInstaller = true;

@@ -35,8 +35,8 @@ class FsProCapabilitiesTest {
     @Test fun documentIdsRoundTripAndRejectEscapes() {
         val root = tmp.newFolder("root")
         val roots = mapOf("root_workspace" to root)
-        fun decode(id: String) = SolbraidDocumentsProvider.decodeAndResolveFile(id, roots)
-        val id = SolbraidDocumentsProvider.encodeDocumentId("root_workspace", "dir/音乐:a b.txt")
+        fun decode(id: String) = GaliaisDocumentsProvider.decodeAndResolveFile(id, roots)
+        val id = GaliaisDocumentsProvider.encodeDocumentId("root_workspace", "dir/音乐:a b.txt")
         assertEquals(root.resolve("dir/音乐:a b.txt"), decode(id))
         assertEquals(root, decode("root_workspace:"))
         for (path in listOf("../root2", "/abs", "a/../b", "a//b", "a\\b", ".", "\u0000")) {

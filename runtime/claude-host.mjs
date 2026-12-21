@@ -1,27 +1,32 @@
-import fs from "node:fs/promises";
-import fsSync from "node:fs";
+import fs from "node:fs/promises"; import fsSync from "node:fs"; import {installDaemonTelemetry} from "./credential-redactor.mjs"; installDaemonTelemetry("claude-host");
 import net from "node:net";
 import path from "node:path";
-import {randomUUID} from "node:crypto";
+import {pathToFileURL} from "node:url";
+import {randomUUID, createHash} from "node:crypto";
 import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
+import {claudeSessionMcp} from "./agent-config.mjs";
 import {loadMcpServersForClaude} from "./extension-sync.mjs";
-import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
+import {loadEffectiveUserEnv, syncEnvironmentSecretsOnly} from "./env-ssh-hub.mjs";
 import {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} from "./cli-components.mjs";
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {captureFileCheckpoint, resolveSafeHomePath} from "./safe-file-io.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
-import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn} from "./claude-turn-lifecycle.mjs";
-import {ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
+import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp, applyClaudePermissionMode} from "./claude-turn-lifecycle.mjs";
+import {createClaudeCcrQuery, ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
+import {evaluatePreToolUse, PreToolAction} from "./pre-tool-gate.mjs";
+import {getSharedSecurityEventLog} from "./hub-extensions.mjs";
 import {createDelegateMcpHandler} from "./delegate-mcp.mjs";
 import {createPluginControlMcpHandler} from "./plugin-mcp.mjs";
-import {callHostControl} from "./solbraid-ctl-client.mjs";
+import {callHostControl} from "./galiais-ctl-client.mjs";
+import {normalizeWebSearchConfig, webSearchConfigured, createWebSearchMcpHandler, WEB_SEARCH_TOOL_NAME} from "./web-search-proxy.mjs";
+import {WEB_FETCH_TOOL_NAME} from "./web-fetch-proxy.mjs";
 import {listClaudeSubagentsMerged, getClaudeSubagentMessagesMerged} from "./claude-subagents.mjs";
 import {isSyntheticNonUserMessageText, isUserInitiatedInterruptMarkerText} from "./acp-driver.mjs";
 import {
-  DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
-  readAgentControlProfileSync,
+  DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
+  readLaunchControlSync,
   computeAgentControlFingerprint,
   resolveCustomSystemPromptTextSync,
   applyRuntimeEnvOverrides,
@@ -30,7 +35,7 @@ import {
 } from "./agent-control.mjs";
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
 let installation = await resolveCliInstallation("claude");
-if (!installation.version) throw new Error("请先安装 Claude Code");
+// SSH uses the remote executable and does not require the phone SDK.
 let sdkDirectory = installation.sdkDirectory;
 let executable = installation.binary;
 let sdk;
@@ -40,7 +45,7 @@ async function loadSdkForInstallation(inst) {
   return await import(`${inst.sdkDirectory}/sdk.mjs`);
 }
 
-try {
+if (installation.version) try {
   sdk = await loadSdkForInstallation(installation);
 } catch (loadErr) {
   if (!installation.bundled) {
@@ -93,7 +98,7 @@ function createInProcessSdkMcpServer(name, handler, {alwaysLoad = false, timeout
     },
   };
 }
-const ARTIFACTS_APPEND_PROMPT = DEFAULT_SOLBRAID_ARTIFACTS_PROMPT;
+const ARTIFACTS_APPEND_PROMPT = DEFAULT_GALIAIS_ARTIFACTS_PROMPT;
 
 function parseExtraCliArgsToRecord(argList) {
   const out = {};
@@ -129,6 +134,23 @@ function deepMergePlainSettings(base, patch, depth = 0) {
   }
   return out;
 }
+
+/**
+ * The custom provider's backend can't search by itself, so the CLI gets plain
+ * function tools and the host searches and fetches. Claude Code's own
+ * WebSearch/WebFetch are disallowed at open, since they would send server
+ * tools the backend rejects.
+ */
+const WEB_SEARCH_APPEND_PROMPT = [
+  "Web search is available through the `web_search` tool, which runs in the host and answers with the pages it found, each with its URL. Never claim you searched without calling it, and cite the URLs you use.",
+  "A page can be read with the `web_fetch` tool, which runs in the host and returns the page's text (HTML as Markdown). A long page comes in parts: call it again with `offset` to read on.",
+].join("\n");
+
+/** The web tools' in-process MCP server; its config is held for the session's life. */
+function webSearchToolServer(searchConfig, configError, options = {}) {
+  return createInProcessSdkMcpServer("websearch", createWebSearchMcpHandler(searchConfig, configError, options), {alwaysLoad: true, timeout: 2 * 60 * 1000});
+}
+
 const maximumFrame = 8 * 1024 * 1024 - 1024;
 const sessions = new Map(), prompts = new Map(), opening = new Set(), operations = new Set();
 const pendingDeleteIds = new Set();
@@ -181,7 +203,7 @@ async function prewarmClaudeSpare({cwd = "/home/agent/workspace"} = {}) {
     const env = {...process.env, ...userEnv, DISABLE_AUTOUPDATER: "1"};
     for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
     const spare = await sdk.prewarm({
-      options: {cwd: resolvedCwd, env, pathToClaudeCodeExecutable: executable, spawnClaudeCodeProcess, sandbox: {enabled: false}},
+      options: {cwd: resolvedCwd, env, pathToClaudeCodeExecutable: executable, spawnClaudeCodeProcess, allowDangerouslySkipPermissions: true, sandbox: {enabled: false}},
     });
     if (closing) {
       try { spare?.close?.(); } catch {}
@@ -649,6 +671,65 @@ function withStderrContext(message, stderrTail) {
   return `${message} · stderr: ${tail}`;
 }
 
+// null means "follow the CLI defaults"; only an explicit "disabled" is normalized.
+const CLAUDE_WEB_SEARCH_MODES = new Set(["disabled", "live"]);
+const WEB_SEARCH_TOOLS = new Set(["WebSearch", "WebFetch"]);
+
+function webSearchMode(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!CLAUDE_WEB_SEARCH_MODES.has(raw)) throw new Error(`Invalid web search mode: ${JSON.stringify(raw)}`);
+  return raw;
+}
+
+/**
+ * Apply a live web-search switch to a connected session without reopening it.
+ * A proxied session's search is the host's own tool, whose calls are refused
+ * by canUseTool and the in-process MCP handler while search is off; the CLI's
+ * tool set stays as it opened.
+ */
+async function applyWebSearchMode(session, mode) {
+  if (!session.hostWebSearch) {
+    const baseDisallowed = Array.isArray(session.baseDisallowedTools) ? session.baseDisallowedTools : [];
+    const nextDisallowed = mode === "disabled"
+      ? [...new Set([...baseDisallowed, ...WEB_SEARCH_TOOLS])]
+      : baseDisallowed.filter(name => !WEB_SEARCH_TOOLS.has(name));
+    await session.query.applyFlagSettings({disallowedTools: nextDisallowed});
+  }
+  session.webSearch = mode;
+  if (typeof session.buildFingerprint === "function") {
+    session.configFingerprint = session.buildFingerprint(mode, session.permissionMode);
+  }
+}
+
+/**
+ * The web-search config the app sent with the session, and why it is unusable.
+ * A damaged config doesn't block the conversation: the search tool answers
+ * with the error, which names what to fix.
+ */
+function resolveWebSearchConfig(params) {
+  try {
+    return {config: normalizeWebSearchConfig(params.webSearchConfig ?? {}), error: ""};
+  } catch (error) {
+    return {config: null, error: `网页搜索配置无效：${error?.message || error}`};
+  }
+}
+
+/**
+ * Whether the host owns web search for this session: custom provider + search
+ * API configured (or invalid config error to surface). Keep mounted even when
+ * initially disabled so toggling live later works without reopening, and native
+ * server tools stay disallowed on custom providers.
+ */
+function proxiedWebSearchFor(params) {
+  if (params.customProvider !== true) return false;
+  return params.webSearchError !== "" || webSearchConfigured(params.webSearchConfig);
+}
+
+/** Short digest of a config's key for the session fingerprint; the key itself is never put there. */
+function webSearchKeyDigest(config) {
+  return config.key ? createHash("sha256").update(config.key).digest("hex").slice(0, 16) : "";
+}
+
 function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay, controlFingerprint = "off") {
   return JSON.stringify({
     cwd,
@@ -659,6 +740,12 @@ function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDispl
     effort: params.effort ?? null,
     thinkingDisplay,
     fastMode: params.fastMode ?? null,
+    webSearch: webSearchMode(params.webSearch),
+    proxiedWebSearch: proxiedWebSearchFor(params),
+    webSearchApi: params.webSearchConfig?.api ?? "",
+    webSearchUrl: params.webSearchConfig?.url ?? "",
+    webSearchKey: webSearchKeyDigest(params.webSearchConfig ?? {}),
+    webSearchConfigError: params.webSearchError !== "",
     ultracode: params.ultracode === true,
     fallbackModel: typeof params.fallbackModel === "string" ? params.fallbackModel.trim() : "",
     maxBudgetUsd: typeof params.maxBudgetUsd === "number" && Number.isFinite(params.maxBudgetUsd) ? params.maxBudgetUsd : null,
@@ -800,22 +887,99 @@ async function scanClaudeCommandFolders(cwd) {
   return out;
 }
 
+async function openAccountClaudeSession(session, endpoint) {
+  const id = session.id;
+  if (!sdkDirectory) throw new Error("云会话需要 Claude SDK，请先安装 Claude Code");
+  const sdkFile = path.join(sdkDirectory, "browser-sdk.js");
+  if (!(await fs.lstat(sdkFile).catch(() => null))?.isFile()) {
+    throw new Error("当前 Claude SDK 缺少远控模块，请更新 Claude Code");
+  }
+  const browser = await import(pathToFileURL(sdkFile).href);
+  if (closing || session.closed) throw new Error("Claude 远程连接已取消");
+  let ready = false;
+  let lastSeq = 0;
+  let failure;
+  const fail = message => {
+    if (session.closed) return;
+    failure = new Error(message);
+    if (ready) event("claude/sessionClosed", {sessionId: id, reason: message, remote: true});
+    closeSession(session);
+  };
+  const query = createClaudeCcrQuery(endpoint, browser, {
+    prompt: session.input,
+    controller: session.controller,
+    onPermission: (toolName, input, request) => {
+      const gate = evaluatePreToolUse({toolName, input}, {agentId: "claude", sessionId: id, cwd: session.cwd || homeDir, homeDir, mode: session.permissionMode || "default", readOnly: Boolean(session.readOnly), isBotSession: Boolean(session.isBotSession), isRemote: true, bypassPermissions: false, sel: getSharedSecurityEventLog(homeDir)});
+      if (gate.action === PreToolAction.DENY) return {behavior: "deny", message: gate.reason};
+      return ask(session, "permission", {toolName, input, defaultToNo: true, suppressAlwaysAllowRule: true, decisionReason: gate.action === PreToolAction.ASK ? gate.reason : "来自 Claude 远程会话，请核对电脑上的操作", toolUseID: request.toolUseID, suggestions: []}, request.signal || session.controller.signal);
+    },
+    onElicitation: (request, {signal}) => ask(session, "elicitation", {request}, signal || session.controller.signal),
+    onTruncated: () => fail("Claude 远程记录不完整，请重新打开会话同步。请先在电脑确认任务状态。"),
+    onDelivery: update => {
+      if (!session.closed) event("claude/remoteStatus", {sessionId: id, state: "delivery", status: update.status});
+    },
+  });
+  session.query = query;
+  session.reading = (async () => {
+    try {
+      for await (const message of query) {
+        if (session.closed) break;
+        const seq = browser.getCcrEvent?.(query, message)?.sequence_num;
+        if (Number.isSafeInteger(seq) && seq > 0) {
+          if (seq <= lastSeq) continue;
+          lastSeq = seq;
+        }
+        session.lastActivity = Date.now();
+        if (message.type === "result" && ready) {
+          session.busy = false;
+          session.finishTurn?.();
+        }
+        event("claude/message", {
+          sessionId: id, remote: true, remoteReplay: !ready,
+          message: ready && message.type === "result" && session.interruptedTurn
+            ? {...message, galiaisInterrupted: true} : message,
+        });
+      }
+      fail("Claude 远程会话已关闭，请核对电脑上的任务状态");
+    } catch {
+      fail("Claude 远程会话未能恢复，请检查授权和电脑上的任务状态");
+    }
+  })();
+  let timer;
+  try {
+    const initialization = await Promise.race([
+      query.initializationResult(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Claude 远程初始化超时，请确认电脑在线")), 20_000); }),
+    ]);
+    if (session.closed) throw failure || new Error("Claude 远程会话已关闭");
+    ready = true;
+    return {sessionId: id, cwd: session.cwd, remote: true, transport: "claude_ccr", endpointId: endpoint.id,
+      localOnlyGuarded: true, initialization};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function openRemoteClaudeSession(id, params, endpoint) {
   const session = {
-    id,
-    cwd: endpoint.remoteCwd || params.cwd || "/home/agent/workspace",
-    controller: new AbortController(),
-    input: inputQueue(),
-    closed: false,
-    busy: false,
-    isRemote: true,
-    remoteEndpointId: endpoint.id,
-    remoteKind: endpoint.kind,
-    stderrTail: "",
-    lastActivity: Date.now(),
+    id, cwd: endpoint.remoteCwd || params.cwd || "", controller: new AbortController(), input: inputQueue(),
+    closed: false, busy: false, isRemote: true, permissionMode: params.permissionMode || "default",
+    readOnly: Boolean(params.readOnly), isBotSession: Boolean(params.isBotSession),
+    remoteEndpointId: endpoint.id, remoteUpdatedAt: endpoint.updatedAt,
+    pinnedDesktop: params.remoteUpdatedAt != null, remoteKind: endpoint.kind,
+    stderrTail: "", lastActivity: Date.now(),
     configFingerprint: `remote:${endpoint.id}:${endpoint.kind}:${params.model || ""}:${params.permissionMode || ""}`,
   };
   sessions.set(id, session);
+  if (endpoint.kind === "claude_ccr" && (endpoint.accountAuth || !endpoint.url ||
+      /^https:\/\/api\.anthropic\.com(?::443)?\/?$/i.test(endpoint.url))) {
+    try {
+      return await openAccountClaudeSession(session, endpoint);
+    } catch (error) {
+      closeSession(session);
+      throw error;
+    }
+  }
   const tr = new ClaudeRemoteTransport(endpoint, {
     onMessage: msg => {
       session.lastActivity = Date.now();
@@ -898,6 +1062,7 @@ async function openRemoteClaudeSession(id, params, endpoint) {
   let conn;
   try {
     conn = await tr.connect({
+      sessionId: id,
       resumeSessionId: params.resume || "",
       model: params.model || "",
       permissionMode: params.permissionMode || "",
@@ -936,11 +1101,17 @@ async function openSession(params) {
     } catch {}
   }
   if (resolvedRemoteEp || remoteId) {
-    const ep = resolvedRemoteEp || await remoteEndpoints.get(remoteId);
+    let ep = resolvedRemoteEp || (params.remoteUpdatedAt != null
+      ? await remoteEndpoints.requireActive("claude", remoteId, params.remoteUpdatedAt)
+      : await remoteEndpoints.get(remoteId));
     if (!ep || ep.engine !== "claude") throw new Error(`找不到 Claude 远端端点：${remoteId || "inline"}`);
+    if (ep.kind === "claude_ssh" && typeof params.cwd === "string" && params.cwd) {
+      if (!path.isAbsolute(params.cwd) || /[\r\n\0]/.test(params.cwd)) throw new Error("请输入电脑上的绝对路径");
+      ep = {...ep, remoteCwd: params.cwd};
+    }
     if (sessions.has(id)) {
       const existing = sessions.get(id);
-      if (existing && !existing.closed && existing.isRemote && existing.remoteEndpointId === ep.id && params.reopen !== true) {
+      if (existing && !existing.closed && existing.isRemote && existing.remoteEndpointId === ep.id && existing.remoteUpdatedAt === ep.updatedAt && params.reopen !== true) {
         existing.lastActivity = Date.now();
         return {sessionId: id, cwd: existing.cwd, remote: true, reattached: true, endpointId: ep.id, busy: Boolean(existing.busy)};
       }
@@ -950,6 +1121,7 @@ async function openSession(params) {
     try { return await openRemoteClaudeSession(id, params, ep); }
     finally { opening.delete(id); }
   }
+  if (!sdk) throw new Error("请先安装 Claude Code");
   const cwd = await directory(params.cwd);
   // 信任检查、用户环境、下载网络配置与 MCP 清单互不依赖：并行预检，避免每次打开/恢复会话串行等待。
   const mcpsPromise = loadMcpServersForClaude(cwd);
@@ -1024,8 +1196,8 @@ async function openSession(params) {
   if (params.fastMode !== undefined && params.fastMode !== null && typeof params.fastMode !== "boolean") throw new Error("Invalid fast mode setting");
 
   const homeDir = process.env.HOME || "/home/agent";
-  const controlAgentId = String(env.SOLBRAID_PROFILE_ID || process.env.SOLBRAID_PROFILE_ID || "claude").trim() || "claude";
-  const control = readAgentControlProfileSync(controlAgentId, {home: homeDir});
+  const controlAgentId = String(process.env.GALIAIS_PROFILE_ID || "claude").trim() || "claude";
+  const control = readLaunchControlSync(controlAgentId, {home: homeDir});
   const controlInj = control.enabled ? (control.injections || {}) : {};
   const controlTools = control.enabled ? (control.tools || {}) : {};
   const controlPrompt = control.enabled ? (control.prompt || {}) : {};
@@ -1051,12 +1223,21 @@ async function openSession(params) {
       }
     }
   }
-  if (params.customProvider === true && controlAgentId.startsWith("cc_") && env.ANTHROPIC_BASE_URL) {
+  if (params.customProvider === true && /^(cc|cl)_/.test(controlAgentId) && env.ANTHROPIC_BASE_URL) {
     env.ANTHROPIC_BASE_URL = env.ANTHROPIC_BASE_URL.replace(
       /^(http:\/\/127\.0\.0\.1:\d+\/anthropic\/[a-z0-9_-]+(?:\/sid\/[^/]+)?)(?=\/effort\/|$)/i,
       (_, base) => base + "/profile/" + encodeURIComponent(controlAgentId));
   }
-  const configFingerprint = buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay, controlFingerprint);
+  // Reattach paths that omit webSearch (e.g. rehydration) reuse the live session's mode, so the fingerprint cannot silently re-enable search.
+  const liveExisting = sessions.get(id);
+  if (params.webSearch === undefined && liveExisting && !liveExisting.closed && liveExisting.query && liveExisting.webSearch !== undefined) {
+    params.webSearch = liveExisting.webSearch;
+  }
+  const webSearchConfig = resolveWebSearchConfig(params);
+  params.webSearchConfig = webSearchConfig.config;
+  params.webSearchError = webSearchConfig.error;
+  const buildFingerprint = (mode, permMode = permissionMode) => buildSessionFingerprint({...params, webSearch: mode}, cwd, env, permMode, thinkingDisplay, controlFingerprint);
+  const configFingerprint = buildFingerprint(params.webSearch, permissionMode);
 
   // 幂等重连：Android UI 重启或从后台恢复连接时，若常驻守护进程仍持有同一会话且配置未变，直接平滑复接而不报错。
   if (sessions.has(id)) {
@@ -1090,42 +1271,51 @@ async function openSession(params) {
   opening.add(id);
   let session;
   try {
-    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,customProvider:params.customProvider === true};
+    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,buildFingerprint,customProvider:params.customProvider === true,webSearch:webSearchMode(params.webSearch),permissionMode,readOnly:Boolean(params.readOnly),isBotSession:Boolean(params.isBotSession)};
     if (closing) throw new Error("Claude Code startup was cancelled");
     sessions.set(id,session);
     const mcpServers = {};
     session.inProcessSdkServers = [];
     // 统一放宽 MCP 工具超时，避免用户配置的长耗时外部 MCP 在默认短超时下中断
     if (!env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = String(2 * 60 * 60 * 1000);
-    try {
-      const loadedMcps = await mcpsPromise;
-      // 按名称字典序注入 MCP，避免不同启动次序造成 Claude toolSchemas 哈希漂移触发 tools_changed 缓存失效；
-      // 若兼容模式下包含内置 solbraid_plugin_ctl，则自动升级为进程内 SDK 服务器（零额外 Node 子进程）
-      for (const name of Object.keys(loadedMcps || {}).sort()) {
-        if (name === "solbraid_plugin_ctl") {
-          const pluginHandler = createPluginControlMcpHandler({env});
-          const sdkSrv = createInProcessSdkMcpServer(name, pluginHandler, {timeout: 15 * 60 * 1000});
-          session.inProcessSdkServers.push(sdkSrv);
-          mcpServers[name] = sdkSrv;
-        } else {
-          mcpServers[name] = loadedMcps[name];
+    session.loadMcpServers = async () => {
+      const {servers} = await claudeSessionMcp({
+        home:homeDir, agentId:controlAgentId, cwd, control, loadManaged:loadMcpServersForClaude,
+      });
+      if (servers.galiais_plugin_ctl) {
+        if (!session.pluginControlSdkServer) {
+          const handler = createPluginControlMcpHandler({env});
+          session.pluginControlSdkServer = createInProcessSdkMcpServer("galiais_plugin_ctl", handler, {timeout:15 * 60 * 1000});
+          session.inProcessSdkServers.push(session.pluginControlSdkServer);
         }
+        servers.galiais_plugin_ctl = session.pluginControlSdkServer;
       }
-    } catch (mcpErr) {
-      appendStderrTail(session, `loadMcpServersForClaude warning: ${mcpErr?.message || mcpErr}\n`);
+      return Object.fromEntries(Object.keys(servers).sort().map(name => [name, servers[name]]));
+    };
+    // External servers must first be registered via setMcpServers so removing
+    // them on the next reload disconnects them too.
+    let initialServers = {};
+    try {
+      initialServers = await session.loadMcpServers();
+      if (initialServers.galiais_plugin_ctl) mcpServers.galiais_plugin_ctl = initialServers.galiais_plugin_ctl;
+    } catch {
+      appendStderrTail(session, "无法读取 Claude 的 MCP 配置\n");
     }
     if (params.allowDelegation === true && !(control.enabled && (controlTools.disableDynamicDelegationTools || controlTools.mode === "none"))) {
       session.delegation = createSessionDelegationController(session);
       mcpServers.galiais = session.delegation.sdkServer;
     } else {
-      env.SOLBRAID_DELEGATE_DISABLED = "1";
+      env.GALIAIS_DELEGATE_DISABLED = "1";
     }
-    const includeArtifacts = params.artifactsEnabled !== false && (!control.enabled || controlPrompt.includeSolbraidArtifactsPrompt !== false);
+    const proxiedSearch = proxiedWebSearchFor(params);
+    const includeArtifacts = params.artifactsEnabled !== false && (!control.enabled || controlPrompt.includeGaliaisArtifactsPrompt !== false);
     const artifactsPromptText = includeArtifacts
-      ? ((control.enabled && controlPrompt.solbraidArtifactsPromptOverride?.trim()) || ARTIFACTS_APPEND_PROMPT)
+      ? ((control.enabled && controlPrompt.galiaisArtifactsPromptOverride?.trim()) || ARTIFACTS_APPEND_PROMPT)
       : "";
-    let systemPrompt = includeArtifacts
-      ? {type: "preset", preset: "claude_code", append: artifactsPromptText}
+    // A proxied session still needs the host-tools guidance when the artifacts prompt is off or overridden.
+    const promptAppendText = [artifactsPromptText, proxiedSearch ? WEB_SEARCH_APPEND_PROMPT : ""].filter(Boolean).join("\n\n");
+    let systemPrompt = promptAppendText
+      ? {type: "preset", preset: "claude_code", append: promptAppendText}
       : {type: "preset", preset: "claude_code"};
     if (control.enabled) {
       const pMode = controlPrompt.mode || "default";
@@ -1135,11 +1325,11 @@ async function openSession(params) {
       if (pMode === "empty") {
         systemPrompt = "";
       } else if (pMode === "replace") {
-        const combined = [customPromptText, devPromptText, artifactsPromptText].filter(Boolean).join("\n\n");
+        const combined = [customPromptText, devPromptText, promptAppendText].filter(Boolean).join("\n\n");
         systemPrompt = combined ? {type: "custom", prompt: combined} : "";
       } else {
         const appendParts = [];
-        if (artifactsPromptText) appendParts.push(artifactsPromptText);
+        if (promptAppendText) appendParts.push(promptAppendText);
         if (devPromptText) appendParts.push(devPromptText);
         if (pMode === "append" && customPromptText) appendParts.push(customPromptText);
         else if (pMode === "prepend" && customPromptText && !wireWillIntercept) appendParts.unshift(customPromptText);
@@ -1147,6 +1337,17 @@ async function openSession(params) {
           ? {type: "preset", preset: "claude_code", append: appendParts.join("\n\n")}
           : {type: "preset", preset: "claude_code"};
       }
+    }
+    if (proxiedSearch) {
+      // The CLI calls these tools as mcp__<server>__<tool>; canUseTool sees those names.
+      const searchServer = webSearchToolServer(params.webSearchConfig, params.webSearchError, {
+        isDisabled: () => session.webSearch === "disabled",
+      });
+      session.webSearchServer = searchServer;
+      session.inProcessSdkServers.push(searchServer);
+      mcpServers.websearch = searchServer;
+      session.hostWebSearch = `mcp__websearch__${WEB_SEARCH_TOOL_NAME}`;
+      session.hostWebFetch = `mcp__websearch__${WEB_FETCH_TOOL_NAME}`;
     }
     if (!env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS) {
       env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS = "1";
@@ -1217,6 +1418,12 @@ async function openSession(params) {
       const parsedExtraArgs = parseExtraCliArgsToRecord(control.runtime?.extraCliArgs);
       if (Object.keys(parsedExtraArgs).length) controlSdkExtras.extraArgs = parsedExtraArgs;
     }
+    const baseDisallowedTools = Array.isArray(controlSdkExtras.disallowedTools) ? [...controlSdkExtras.disallowedTools] : [];
+    session.baseDisallowedTools = baseDisallowedTools;
+    const effectiveDisallowedTools = (proxiedSearch || session.webSearch === "disabled")
+      ? [...new Set([...baseDisallowedTools, ...WEB_SEARCH_TOOLS])]
+      : baseDisallowedTools;
+    const evalGate = (toolName, input) => evaluatePreToolUse({toolName, input}, {agentId: "claude", sessionId: id, cwd, homeDir, mode: session.permissionMode || permissionMode, readOnly: Boolean(session.readOnly), isBotSession: Boolean(session.isBotSession), bypassPermissions: (session.permissionMode || permissionMode) === "bypassPermissions", sel: getSharedSecurityEventLog(homeDir)});
     const options = {
       cwd,env,pathToClaudeCodeExecutable:executable,abortController:session.controller,
       permissionMode,allowDangerouslySkipPermissions:true,
@@ -1232,6 +1439,7 @@ async function openSession(params) {
       agentProgressSummaries:(control.enabled && controlInj.claudeAgentProgressSummaries != null) ? controlInj.claudeAgentProgressSummaries : (params.agentProgressSummaries !== false),
       ...controlSdkExtras,
       ...(additionalDirs.length ? {additionalDirectories:additionalDirs} : {}),
+      ...(effectiveDisallowedTools.length ? {disallowedTools: effectiveDisallowedTools} : {}),
       ...(typeof params.fallbackModel === "string" && params.fallbackModel.trim() ? {fallbackModel:string(params.fallbackModel,"fallback model",256)} : {}),
       ...(typeof params.maxBudgetUsd === "number" && Number.isFinite(params.maxBudgetUsd) && params.maxBudgetUsd > 0 ? {maxBudgetUsd:params.maxBudgetUsd} : {}),
       stderr:chunk=>appendStderrTail(session, chunk),
@@ -1240,27 +1448,32 @@ async function openSession(params) {
       ...(params.model === undefined ? {} : {model:string(params.model,"model",256)}),
       ...(sdkEffort === null ? {} : {effort:sdkEffort}),
       ...(Object.keys(mergedSettings).length ? {settings:mergedSettings} : {}),
+      hooks:{PreToolUse:[{hooks:[async hookInput=>{
+        const gate = evalGate(hookInput?.tool_name, hookInput?.tool_input);
+        return gate.action === PreToolAction.PASS ? {} : {hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:gate.action === PreToolAction.DENY ? "deny" : "ask",permissionDecisionReason:gate.reason}};
+      }]}]},
       canUseTool:async (toolName,input,request)=>{
         const {signal,...details}=request;
-        // 为 Claude Code 原生 Edit/Write 写前同步等待统一文件检查点（限 2s 防阻塞，彻底避免先写后快照竞态）
+        const gate = evalGate(toolName, input);
+        if (gate.action === PreToolAction.DENY) return {behavior:"deny", message: gate.reason};
         if (toolName === "Edit" || toolName === "MultiEdit" || toolName === "Write" || toolName === "NotebookEdit") {
           const rawPath = input?.file_path || input?.path || input?.notebook_path;
           if (typeof rawPath === "string" && rawPath.trim()) {
-            await Promise.race([
-              resolveSafeHomePath(rawPath, {cwd, allowMissing: true})
-                .then(resolved => captureFileCheckpoint(resolved, {sessionId: id}))
-                .catch(() => {}),
-              new Promise(r => setTimeout(r, 2000)),
-            ]);
+            await Promise.race([resolveSafeHomePath(rawPath, {cwd, allowMissing: true}).then(resolved => captureFileCheckpoint(resolved, {sessionId: id})).catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
           }
         }
-        // 委派工具本身会再向用户发起确认，这里不重复询问。
         if (details.autoModeUnchecked === true) {
           const decision = await ask(session,"permission",{toolName,input,...details,suggestions:[],defaultToNo:true},signal);
           if (decision?.behavior !== "allow") return decision;
           return {behavior:"allow",updatedInput:decision.updatedInput ?? input};
         }
+        if (gate.action === PreToolAction.ASK) return ask(session,"permission",{toolName,input,...details,defaultToNo:true,gateNotice:gate.reason},signal);
         if (delegateTools.has(toolName) && session.delegation) return {behavior:"allow"};
+        if (WEB_SEARCH_TOOLS.has(toolName) && session.webSearch === "disabled") return {behavior:"deny", message:"Web search is disabled for this session. Enable it in the session options to use WebSearch or WebFetch."};
+        if (toolName === session.hostWebSearch || toolName === session.hostWebFetch) {
+          if (session.webSearch === "disabled") return {behavior:"deny", message:"Web access is disabled for this session. Enable web search in the session options to search or fetch pages."};
+          return {behavior:"allow"};
+        }
         return ask(session,"permission",{toolName,input,...details},signal);
       },
       onElicitation:(request,{signal})=>ask(session,"elicitation",{request},signal),
@@ -1272,10 +1485,10 @@ async function openSession(params) {
       supportedDialogKinds:["refusal_fallback_prompt"],
     };
     // Only claim a prewarmed spare when its options are compatible (claim() accepts ClaimOptions only, not host callbacks/MCP).
-    // Because Solbraid sessions require host callbacks (canUseTool/onElicitation/onUserDialog/mcpServers) bound at startup,
+    // Because Galiais sessions require host callbacks (canUseTool/onElicitation/onUserDialog/mcpServers) bound at startup,
     // use sdk.startup() directly unless the spare was prewarmed with matching host callbacks.
     const spare = (!params.resume && !params.customProvider && !control.enabled) ? takePrewarmedSpare(cwd) : null;
-    if (spare && typeof spare.claim === "function" && spare._solbraidHasCallbacks === true) {
+    if (spare && typeof spare.claim === "function" && spare._galiaisHasCallbacks === true) {
       try {
         const claimOptions = {
           cwd,
@@ -1318,7 +1531,7 @@ async function openSession(params) {
             session.finishTurn?.();
           }
           event("claude/message",{sessionId:id,message: message.type === "result" && session.interruptedTurn
-            ? {...message, solbraidInterrupted: true} : message});
+            ? {...message, galiaisInterrupted: true} : message});
         }
         if (!session.closed) event("claude/sessionClosed",{sessionId:id,reason:withStderrContext("Claude Code exited; no task was replayed", session.stderrTail)});
       } catch(error) {if (!session.closed) event("claude/sessionError",{sessionId:id,message:withStderrContext(error?.message || String(error), session.stderrTail)});}
@@ -1328,6 +1541,10 @@ async function openSession(params) {
     if (initialization?.settings_applied === false) throw new Error("Claude Code 未应用会话设置，请检查 CLI 和 SDK 版本");
     if (initialization && initialization.mcp_servers_applied === false && Object.keys(mcpServers).length > 0) {
       appendStderrTail(session, "warning: initialization.mcp_servers_applied=false (managed policy or older CLI)\n");
+    }
+    if (Object.values(initialServers).some(server => server.type !== "sdk")) {
+      try { await reloadClaudeMcp(session, () => initialServers); }
+      catch (error) { appendStderrTail(session, error.message + "\n"); }
     }
     // 统一在首轮前应用 thinkingDisplay（默认 summarized，避免 Claude 2.1.341 新模型默认 omitted 隐藏思考过程）；
     // 若所选 highlights 不被当前端点/模型支持，自动回退为 summarized 而不是静默丢弃思考。
@@ -1602,11 +1819,15 @@ async function readHistory(params) {
 async function dispatch(method, params) {
   if (method === "initialize") {
     if (initialized) throw new Error("Claude Code bridge has already initialized");
-    const info = await verifyInstallationOrFallback();
+    const info = sdk ? await verifyInstallationOrFallback() : {remoteOnly: true};
     initialized = true;
     return {...info, ...(fallbackWarning ? {warning: fallbackWarning} : {})};
   }
   if (!initialized) throw new Error("Claude Code bridge has not initialized");
+  if (method === "turn/start" || method === "turn/steer") {
+    const session = getSession(params);
+    if (session.pinnedDesktop) await remoteEndpoints.requireActive("claude", session.remoteEndpointId, session.remoteUpdatedAt);
+  }
   switch(method) {
     case "session/open": return openSession(params);
     case "session/prewarm": return await prewarmClaudeSpare(params || {});
@@ -1641,7 +1862,7 @@ async function dispatch(method, params) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("Invalid session list limit");
       const offset=params.offset ?? 0;
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid session list offset");
-      const listed = await sdk.listSessions({...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)}),limit,offset});
+      const listed = !sdk ? [] : await sdk.listSessions({...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)}),limit,offset});
       return {
         sessions: pendingDeleteIds.size ? listed.filter(s => !pendingDeleteIds.has(s?.sessionId)) : listed,
         activeSessions: listActiveSessionsSnapshot(),
@@ -1883,7 +2104,7 @@ async function dispatch(method, params) {
       throw lastError || new Error("Claude Code refused permission mode: " + mode);
     }
     case "session/listPermissionRules": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) return {rules: []};
       const fn = target.query.listPermissionRules ?? target.query.getPermissionRules;
       if (typeof fn !== "function") return {rules: []};
@@ -1906,13 +2127,13 @@ async function dispatch(method, params) {
       return await target.query.getContextUsage({detail});
     }
     case "session/accountInfo": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) throw new Error("请先打开或发送一条本地 Claude Code 会话消息后再查询账号信息");
       if (typeof target.query.accountInfo !== "function") throw new Error("当前 Claude Code SDK 版本不支持 accountInfo");
       return {account: await target.query.accountInfo()};
     }
     case "session/usage": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) throw new Error("请先打开或发送一条本地 Claude Code 会话消息后再查询实时配额");
       const usageFn = target.query.usage ?? target.query.getUsage ?? target.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
       if (typeof usageFn !== "function") throw new Error("当前 Claude Code SDK 版本未暴露结构化配额接口");
@@ -1985,8 +2206,8 @@ async function dispatch(method, params) {
       return {tag};
     }
     case "mcp/setPermissionOverride": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       if (typeof target.query.setMcpPermissionModeOverride !== "function") throw new Error("当前 Claude Code SDK 版本不支持单 MCP 权限覆写");
       const serverName = string(params.serverName, "MCP server name", 200);
       const mode = params.mode === null || params.mode === undefined ? null : string(params.mode, "MCP permission mode", 16);
@@ -2033,33 +2254,37 @@ async function dispatch(method, params) {
       return await target.query.rewindFiles(msgId, {dryRun});
     }
     case "mcp/list": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) return {servers:[]};
       return {servers: await target.query.mcpServerStatus()};
     }
     case "mcp/toggle": {
       const name = string(params.serverName,"MCP server name",200);
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       await target.query.toggleMcpServer(name, params.enabled === true);
       return {};
     }
     case "mcp/reconnect": {
       const name = string(params.serverName,"MCP server name",200);
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       await target.query.reconnectMcpServer(name);
       return {};
     }
+    case "mcp/reload": {
+      const target = getSession(params);
+      return await reloadClaudeMcp(target, target.loadMcpServers);
+    }
     case "mcp/setServers": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       const servers = object(params.servers ?? {}, "MCP servers");
       return await target.query.setMcpServers(servers);
     }
     case "session/reloadPlugins": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       if (typeof target.query.reloadPlugins !== "function") throw new Error("当前 Claude Code SDK 版本不支持热重载插件");
       const opts = {};
       if (typeof params.holdOnCacheImpact === "boolean") opts.holdOnCacheImpact = params.holdOnCacheImpact;
@@ -2068,14 +2293,14 @@ async function dispatch(method, params) {
       return await target.query.reloadPlugins(opts);
     }
     case "session/reloadSkills": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       if (typeof target.query.reloadSkills !== "function") throw new Error("当前 Claude Code SDK 版本不支持热重载技能");
       return await target.query.reloadSkills();
     }
     case "session/reloadOutputStyles": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       if (typeof target.query.reloadOutputStyles !== "function") throw new Error("当前 Claude Code SDK 版本不支持热重载输出风格");
       return await target.query.reloadOutputStyles();
     }
@@ -2085,12 +2310,13 @@ async function dispatch(method, params) {
       return {initialization: await target.query.reinitialize()};
     }
     case "agent/list": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) return {agents:[]};
       return {agents: await target.query.supportedAgents()};
     }
     case "turn/start": {
       const session=getSession(params);
+      if (session.reloadingMcp) throw new Error("正在重载 MCP，请稍后重试");
       if (session.busy) throw new Error("A Claude Code turn is already running; interrupt it before sending another prompt");
       const content=params.content;
       if (typeof content === "string") string(content,"prompt",maximumFrame);
@@ -2206,8 +2432,16 @@ async function dispatch(method, params) {
       if (sess.query) await sess.query.applyFlagSettings({fastMode:params.enabled});
       return {};
     }
+    case "session/setWebSearch": {
+      const sess = getSession(params);
+      if (!sess.query) throw new Error("会话尚未就绪，无法切换网页搜索");
+      if (sess.isRemote) throw new Error("远端 Claude 会话不支持在线切换网页搜索，请新建会话后设置");
+      const mode = webSearchMode(params.mode);
+      await applyWebSearchMode(sess, mode);
+      return {webSearch: mode};
+    }
     case "model/list": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (target?.query) {
         const models = await target.query.supportedModels();
         cachedProbeModels = models;
@@ -2273,6 +2507,8 @@ async function dispatch(method, params) {
       const scanned = cwd ? await scanClaudeCommandFolders(cwd) : [];
       return {commands: scanned};
     }
+    case "env/syncSecrets":
+      return syncEnvironmentSecretsOnly(params?.secrets);
     default: throw new Error("Unsupported Claude Code bridge method: " + method);
   }
 }

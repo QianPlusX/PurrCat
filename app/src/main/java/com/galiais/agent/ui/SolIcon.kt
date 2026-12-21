@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.paint
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -20,6 +21,7 @@ import androidx.compose.ui.unit.dp
 
 /** 在绘制时读取主题，菜单、标签和插件节点可继续缓存原图标。 */
 @Composable
+@UiComposable
 internal fun SolIcon(
     imageVector: ImageVector,
     contentDescription: String?,
@@ -31,6 +33,7 @@ internal fun SolIcon(
 
 /** 按资源的布局方向绘制矢量，并继承当前内容色。 */
 @Composable
+@UiComposable
 fun Icon(
     imageVector: ImageVector,
     contentDescription: String?,
@@ -46,6 +49,7 @@ fun Icon(
 }
 
 @Composable
+@UiComposable
 fun Icon(
     painter: Painter,
     contentDescription: String?,

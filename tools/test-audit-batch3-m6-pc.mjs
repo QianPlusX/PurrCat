@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {WriteStream} from "node:fs";
-import {createPcAgentApp} from "../pc-agent/solbraid-pc-agent.mjs";
+import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
 import {createUsbPhoneWatcher} from "../pc-agent/usb-watcher.mjs";
 import {handleFilesAction} from "../pc-agent/backends/common.mjs";
 import {processAction} from "../pc-agent/backends/linux.mjs";
@@ -79,7 +79,7 @@ test("signed USB write with a lost response is never executed twice", async t =>
   let sent;
   const proxy = http.createServer(async (req, res) => {
     if (req.url === "/usb-hello") {
-      res.end(JSON.stringify({magic: "SOLBRAID_USB_V1", ok: true, pairId, port: proxy.address().port}));
+      res.end(JSON.stringify({magic: "GALIAIS_USB_V1", ok: true, pairId, port: proxy.address().port}));
       return;
     }
     const chunks = [];
@@ -97,12 +97,12 @@ test("signed USB write with a lost response is never executed twice", async t =>
       const result = JSON.parse(envelope.payload);
       delete result.data.opIdInstance;
       envelope.payload = JSON.stringify(result);
-      envelope.signature = createHmac("sha256", token).update("response." + req.headers["x-solbraid-nonce"] + ".200." + envelope.payload).digest("hex");
+      envelope.signature = createHmac("sha256", token).update("response." + req.headers["x-galiais-nonce"] + ".200." + envelope.payload).digest("hex");
     }
     res.end(JSON.stringify(envelope));
   });
   function signProxyHeaders(headers) {
-    return Object.fromEntries(Object.entries(headers).filter(([key]) => key.startsWith("x-solbraid-")));
+    return Object.fromEntries(Object.entries(headers).filter(([key]) => key.startsWith("x-galiais-")));
   }
   const usb = await listen(t, proxy);
   const hub = createComputerUseHub({home});

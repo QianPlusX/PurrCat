@@ -101,7 +101,7 @@
 | OKLCH 成对语义 CSS 变量 | shadcn/ui | `G: GaliaisColors` + `D: GaliaisDesign` + `resolveToneColors(tone, variant)` |
 | CVA 变体矩阵 | shadcn/ui | `SolButtonVariant × SolSize × SolTone` + `SolSurfaceRole` 强类型枚举 |
 | 动效四问 + 共享曲线 + Reduced Motion | beUI / Rare UI / Base UI | `LocalReducedMotion` + `SolMotionTokens` + `GaliaisMotion` + VSync `AmbientAnimationClock` |
-| 触觉/听觉微反馈语言 | beUI | `SolbraidHaptics`（`confirm` / `reject` / `segmentTick` / `threshold` / `clockTick` / `streamTick`） |
+| 触觉/听觉微反馈语言 | beUI | `GaliaisHaptics`（`confirm` / `reject` / `segmentTick` / `threshold` / `clockTick` / `streamTick`） |
 | AI 特效节制法则 | Libraries.dev | `SolAiEffectPolicy`（`<2s` 静默 / `≥2s` 指示器 / `>3s` 流光边 / 禁叠双特效） |
 | AI 20 原语 & 多 Agent 编排 | Beautiful UI / affectUI / Cilo | `SolAiComponents`（`SolBorderBeam` / `SolThinkingIndicator` / `SolToolChip` / `SolTaskRow` / `SolApprovalFrame` / `SolCitationStrip`） |
 | 机器可读 Registry & Agent 发现 | shadcn / beUI / Cilo | `SolComponentRegistry` + `docs/design/component-registry.json`（含 SDUI 节点映射） |

@@ -73,6 +73,7 @@ import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.SubagentInspectTarget
 import com.galiais.agent.engine.TimelineItem
+import com.galiais.agent.engine.formatAsyncQuestionAnswer
 import com.galiais.agent.ui.ds.solPressScale
 import com.galiais.agent.ui.ds.solVerticalScrollFade
 import com.galiais.agent.engine.extractArtifactsFromItems
@@ -186,6 +187,13 @@ class ChatTimelineActions(
  * 复用内容和状态相同的轮次，只为变化的轮次保留新的条目快照。
  */
 class TurnBlockIncrementalCache {
+    private fun TimelineItem.AgentMessage.replyText(): String? {
+        pendingQuestionReply?.let { return it }
+        if (questionAnswers.isNullOrEmpty()) return null
+        // A stale answer saved for an older version of a question must not hide a real message.
+        return try { formatAsyncQuestionAnswer(questions, questionAnswers) } catch (_: IllegalArgumentException) { null }
+    }
+
     private data class CachedTurn(
         val id: String,
         val user: TimelineItem.UserMessage?,
@@ -229,19 +237,36 @@ class TurnBlockIncrementalCache {
         val cap = maxOf(previous.size, 8)
         val nextCache = HashMap<String, CachedTurn>(cap)
         val out = ArrayList<TurnBlock>(cap)
+        // A restored card can arrive after the reply. Only index cards in this visible slice.
+        val replyTexts by lazy(LazyThreadSafetyMode.NONE) {
+            visibleItems.mapNotNullTo(hashSetOf()) { (it as? TimelineItem.AgentMessage)?.replyText() }
+        }
         var cursor = 0
         while (cursor < visibleItems.size) {
             checkCancelled()
             val idx = out.size
-            val user = visibleItems[cursor] as? TimelineItem.UserMessage
-            if (user != null) cursor++
+            val boundary = visibleItems[cursor] as? TimelineItem.UserMessage
+            if (boundary != null) cursor++
+            // New replies have a dedicated client ID. Older history only permits adjacent matching.
+            val user = boundary?.takeUnless { message ->
+                if (message.submissionUnknown || message.executionPlan != null || message.imageCount != 0 ||
+                    message.images.isNotEmpty() || message.documents.isNotEmpty() || message.text.isBlank()) return@takeUnless false
+                if (message.id.startsWith("steer-answer-") || message.id.startsWith("local-answer-")) {
+                    message.text in replyTexts
+                } else {
+                    val prevBlock = out.lastOrNull()
+                    val prevQuestions = prevBlock?.questionMessages.orEmpty() +
+                        prevBlock?.traceItems.orEmpty().filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isNotEmpty() }
+                    prevQuestions.any { it.replyText() == message.text }
+                }
+            }
             val start = cursor
             while (cursor < visibleItems.size && visibleItems[cursor] !is TimelineItem.UserMessage) cursor++
             val inProgress = running && cursor == visibleItems.size
-            val durMs = user?.durationMs
-                ?: user?.turnId?.let { turnDurations[it] }
-                ?: user?.id?.let { turnDurations[it] }
-            val stableId = user?.id
+            val durMs = boundary?.durationMs
+                ?: boundary?.turnId?.let { turnDurations[it] }
+                ?: boundary?.id?.let { turnDurations[it] }
+            val stableId = boundary?.id
                 ?: visibleItems.getOrNull(start)?.id?.let { "turn-head-$it" }
                 ?: "turn-head-$idx"
             val prev = previous[stableId]
@@ -266,6 +291,20 @@ class TurnBlockIncrementalCache {
     }
 }
 
+private fun isChronologicalTraceWork(item: TimelineItem, excludedFinalId: String? = null): Boolean = when (item) {
+    is TimelineItem.CommandRun,
+    is TimelineItem.FileEdit,
+    is TimelineItem.ToolCall,
+    is TimelineItem.Delegation,
+    is TimelineItem.Reasoning,
+    is TimelineItem.Plan -> true
+    is TimelineItem.AgentMessage -> item.id != excludedFinalId && item.questions.isEmpty() && (item.text.isNotBlank() || item.streaming)
+    else -> false
+}
+
+private fun hasTraceWorkAfter(cleaned: List<TimelineItem>, idx: Int, excludedFinalId: String? = null): Boolean =
+    cleaned.drop(idx + 1).any { isChronologicalTraceWork(it, excludedFinalId) }
+
 private fun buildSingleTurnBlock(
     stableId: String,
     user: TimelineItem.UserMessage?,
@@ -282,15 +321,15 @@ private fun buildSingleTurnBlock(
     val finalCandidate: TimelineItem.AgentMessage? = run {
         val msgs = cleaned.filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isEmpty() }
         val explicitFinal = msgs.lastOrNull { it.phase == "final_answer" && (it.text.isNotBlank() || it.streaming) }
-        if (explicitFinal != null) explicitFinal
-        else {
+        if (explicitFinal != null) {
+            val explicitIdx = cleaned.indexOfLast { it.id == explicitFinal.id }
+            if (!inProgress || !hasTraceWorkAfter(cleaned, explicitIdx, explicitFinal.id)) explicitFinal else null
+        } else {
             val lastMsg = msgs.lastOrNull { it.text.isNotBlank() || it.streaming }
             if (lastMsg == null) null
             else {
                 val lastMsgIdx = cleaned.indexOfLast { it.id == lastMsg.id }
-                val hasWorkAfter = cleaned.drop(lastMsgIdx + 1).any {
-                    it is TimelineItem.CommandRun || it is TimelineItem.FileEdit || it is TimelineItem.ToolCall || it is TimelineItem.Delegation
-                }
+                val hasWorkAfter = hasTraceWorkAfter(cleaned, lastMsgIdx, lastMsg.id)
                 if (!hasWorkAfter && lastMsg.phase != "commentary") lastMsg
                 else null
             }
@@ -300,26 +339,34 @@ private fun buildSingleTurnBlock(
     // 仅将真正位于轮次末端的致命报错提升到 trailingNotices（底部红色告警卡）；
     // 轮次执行过程中产生的后台任务通知、单次权限/Hook 拦截或后续仍有继续执行步骤的通知一律留在 traceItems 原始时间位，
     // 防止长任务期间底部堆积成片红框、顺序倒置或把最终成功的轮次误标为失败。
-    val trailingNotices = run {
-        // 从尾部一次反向扫描：只有位于末尾（其后没有任何执行/思考/正文工作项）的错误 Notice 才提升到底部告警卡，避免 O(N²)。
-        val out = ArrayList<TimelineItem.Notice>()
-        var workAfter = false
-        for (idx in cleaned.indices.reversed()) {
-            val item = cleaned[idx]
-            when {
-                item is TimelineItem.Notice && item.error && !isMidTurnTraceNotice(item) -> if (!workAfter) out += item
-                item is TimelineItem.CommandRun || item is TimelineItem.FileEdit ||
-                    item is TimelineItem.ToolCall || item is TimelineItem.Delegation ||
-                    item is TimelineItem.Reasoning ||
-                    (item is TimelineItem.AgentMessage && (item.text.isNotBlank() || item.streaming)) -> workAfter = true
-            }
-        }
-        out.reverse()
-        out
+    val trailingNotices = cleaned.withIndex().mapNotNull { (idx, item) ->
+        if (item !is TimelineItem.Notice || !item.error || isMidTurnTraceNotice(item)) return@mapNotNull null
+        if (hasTraceWorkAfter(cleaned, idx)) null else item
     }
-    val planItems = cleaned.filterIsInstance<TimelineItem.Plan>().filter { it.text.isNotBlank() || it.streaming }
-    val visualTools = cleaned.filter(::isVisualToolCallWithArtifact).filterIsInstance<TimelineItem.ToolCall>()
-    val questionMessages = cleaned.filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isNotEmpty() }
+    // 计划产物 / 可视化组件 / 已回答的异步提问遵循与 InteractionReceipt 相同的严格时间序规则：
+    // 执行中（除非是正等待用户审阅的末尾计划或未回答提问）以及后续仍有思考/工具/编辑/计划步骤时，
+    // 一律留在 traceItems 原始创建位，绝不提至整个轨迹底部长期霸屏或倒置顺序。
+    val planItems = cleaned.withIndex().mapNotNull { (idx, item) ->
+        if (item !is TimelineItem.Plan || (item.text.isBlank() && !item.streaming)) return@mapNotNull null
+        if (hasTraceWorkAfter(cleaned, idx, finalCandidate?.id)) return@mapNotNull null
+        if (inProgress && !item.requestFeedback) return@mapNotNull null
+        item
+    }
+    val visualTools = if (inProgress) {
+        emptyList()
+    } else {
+        cleaned.withIndex().mapNotNull { (idx, item) ->
+            if (!isVisualToolCallWithArtifact(item)) return@mapNotNull null
+            if (hasTraceWorkAfter(cleaned, idx, finalCandidate?.id)) return@mapNotNull null
+            item as TimelineItem.ToolCall
+        }
+    }
+    val questionMessages = cleaned.withIndex().mapNotNull { (idx, item) ->
+        if (item !is TimelineItem.AgentMessage || item.questions.isEmpty()) return@mapNotNull null
+        val answered = !item.questionAnswers.isNullOrEmpty() || item.pendingQuestionReply != null
+        if (!answered) return@mapNotNull item
+        if (inProgress || hasTraceWorkAfter(cleaned, idx, finalCandidate?.id)) null else item
+    }
     val nonTraceIds = buildSet {
         questionMessages.forEach { add(it.id) }
         finalCandidate?.id?.let(::add)
@@ -482,83 +529,23 @@ fun LazyListScope.turnBlockItems(
             )
         }
         if (traceExpanded) {
-            val cap = expandedContentMaxHeight
-            if (cap != null) {
-                // 受限模式：整段执行记录收进定高滚动容器，展开后不再把整页对话顶出屏幕。
-                item(key = "trace-body-${block.id}", contentType = "turn_trace_body") {
-                    val traceScroll = rememberScrollState()
-                    // 展开后停在底部（最新一步）；内容增长时若已贴底继续贴底。
-                    // 同时把“是否在底部”上报：手动滑到其它位置即暂停整页跟随，滑回底部自动恢复。
-                    LaunchedEffect(traceScroll) {
-                        var pinned = false
-                        snapshotFlow { traceScroll.maxValue to traceScroll.value }
-                            .collect { (max, value) ->
-                                if (max <= 0) return@collect
-                                val atBottom = value >= max - 1
-                                if (!pinned) {
-                                    pinned = true
-                                    traceScroll.scrollTo(max)
-                                    onTraceFollowChange?.invoke(true)
-                                } else {
-                                    if (atBottom) traceScroll.scrollTo(max)
-                                    onTraceFollowChange?.invoke(atBottom)
-                                }
-                            }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = cap),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = cap)
-                                // 还能滑动时上下各压一层「不透明→透明」的覆盖渐变，提示上下还有内容；
-                                // 滚到顶部/底部时强度归零，覆盖自动隐藏。
-                                .solVerticalScrollFade(
-                                    state = traceScroll,
-                                    topFadeHeight = 20.dp,
-                                    bottomFadeHeight = 24.dp,
-                                    rampDistance = 20.dp,
-                                    overlay = G.surface,
-                                )
-                                .verticalScroll(traceScroll),
-                            verticalArrangement = Arrangement.spacedBy(ChatTimelineItemSpacing),
-                        ) {
-                            block.traceItems.forEach { traceItem ->
-                                key(traceItem.id) {
-                                    TraceItemRow(
-                                        item = traceItem,
-                                        cwd = cwd,
-                                        expandThinking = expandByDefault,
-                                        onOpenConversation = actions.onOpenConversation,
-                                        onCancelDelegation = actions.onCancelDelegation,
-                                        onOpenArtifact = actions.onOpenArtifact,
-                                        onInspectSubagent = actions.onInspectSubagent,
-                                        turnRunning = block.inProgress,
-                                        awaitingApproval = awaitingApproval,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Tools are independent lazy items: long executions must not compose every row at once.
-                items(block.traceItems, key = { "trace-${block.id}-${it.id}" }, contentType = { "trace-${it.javaClass.simpleName}" }) { traceItem ->
-                    TraceItemRow(
-                        item = traceItem,
-                        cwd = cwd,
-                        expandThinking = expandByDefault,
-                        onOpenConversation = actions.onOpenConversation,
-                        onCancelDelegation = actions.onCancelDelegation,
-                        onOpenArtifact = actions.onOpenArtifact,
-                        onInspectSubagent = actions.onInspectSubagent,
-                        turnRunning = block.inProgress,
-                        awaitingApproval = awaitingApproval,
-                    )
-                }
+            val latestTracePlanId = block.latestTracePlanId()
+            // Tools are independent lazy items: long executions must not compose every row at once.
+            items(block.traceItems, key = { "trace-${block.id}-${it.id}" }, contentType = { "trace-${it.javaClass.simpleName}" }) { traceItem ->
+                TraceItemRow(
+                    item = traceItem,
+                    cwd = cwd,
+                    expandThinking = expandByDefault,
+                    onOpenConversation = actions.onOpenConversation,
+                    onCancelDelegation = actions.onCancelDelegation,
+                    onOpenArtifact = actions.onOpenArtifact,
+                    onInspectSubagent = actions.onInspectSubagent,
+                    onApprovePlan = if (enablePlanActions && !block.inProgress) actions.onApprovePlan else null,
+                    onRevisePlan = if (enablePlanActions && !block.inProgress) actions.onRevisePlan else null,
+                    isLatestPlan = traceItem is TimelineItem.Plan && traceItem.id == latestTracePlanId,
+                    turnRunning = block.inProgress,
+                    awaitingApproval = awaitingApproval,
+                )
             }
         }
     }
@@ -640,20 +627,6 @@ fun LazyListScope.turnBlockItems(
                             onOpenArtifact = actions.onOpenArtifact,
                             globalOffset = chunkOffset,
                         )
-                        if (!msg.streaming) {
-                            val pluginFooter = LocalPluginMessageFooter.current
-                            if (pluginFooter != null && pluginFooter.first.isNotEmpty() && msg.text.isNotBlank()) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(top = D.space(6.dp)),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    pluginFooter.first.forEach { slot ->
-                                        CompactActionButton(text = slot.badge.ifBlank { slot.label.ifBlank { slot.id } }, tonal = true, onClick = { pluginFooter.second(slot, msg) })
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -728,122 +701,6 @@ fun LazyListScope.turnBlockItems(
     }
 }
 
-/** Codex 风格单轮渲染：用户气泡 → 可折叠执行轨迹（用时 X分Y秒 >）→ 最终回复 → 轮末文件变更汇总卡 → 底部轻量操作栏。 */
-@Composable
-fun TurnBlockView(
-    block: TurnBlock,
-    activeTurnStartedAt: Long?,
-    expandByDefault: Boolean,
-    cwd: String? = null,
-    editingUserMessageId: String? = null,
-    onOpenConversation: (ConversationKey) -> Unit,
-    onCancelDelegation: (String) -> Unit,
-    onQuote: ((String) -> Unit)?,
-    onEditResend: ((TimelineItem.UserMessage) -> Unit)? = null,
-    onRegenerate: ((TimelineItem.UserMessage) -> Unit)? = null,
-    onUndoTurn: ((TimelineItem.UserMessage) -> Unit)?,
-    onRewindFiles: ((TimelineItem.UserMessage) -> Unit)? = null,
-    onInspectDiffs: (List<FileDiff>) -> Unit,
-    onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
-    onApprovePlan: ((TimelineItem.Plan) -> Unit)? = null,
-    onRevisePlan: ((TimelineItem.Plan, String) -> Unit)? = null,
-) {
-    val editableUser = block.userMessage?.takeIf { !it.id.startsWith("steer-") }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(ChatTimelineItemSpacing)) {
-        block.userMessage?.let { user ->
-            val canEdit = editableUser != null
-            val canRetry = canEdit && (user.text.isNotBlank() || user.imageCount > 0 || user.images.isNotEmpty())
-            UserMessageBubble(
-                item = user,
-                onQuote = onQuote,
-                onEditResend = if (canEdit && onEditResend != null) ({ onEditResend(user) }) else null,
-                onRegenerate = if (canRetry && onRegenerate != null) ({ onRegenerate(user) }) else null,
-                onRevert = if (canEdit && onUndoTurn != null) ({ onUndoTurn(user) }) else null,
-                isEditing = editingUserMessageId == user.id,
-            )
-        }
-
-        if (block.traceItems.isNotEmpty() || block.inProgress) {
-            CodexTurnTrace(
-                block = block,
-                activeTurnStartedAt = activeTurnStartedAt,
-                expandByDefault = expandByDefault,
-                cwd = cwd,
-                onOpenConversation = onOpenConversation,
-                onCancelDelegation = onCancelDelegation,
-                onOpenArtifact = onOpenArtifact,
-            )
-        }
-
-        block.userMessage?.takeIf { it.executionPlan != null }?.let { ExecutionPlanOutputView(it) }
-
-        block.receipts.forEach { receipt ->
-            InteractionReceiptCard(receipt)
-        }
-
-        block.planItems.forEachIndexed { idx, plan ->
-            val isLatestPlan = idx == block.planItems.lastIndex
-            val actionable = !block.inProgress && (isLatestPlan || plan.requestFeedback || plan.status == ItemStatus.RUNNING)
-            PlanArtifactCard(
-                item = plan,
-                onOpenArtifact = onOpenArtifact,
-                onApprovePlan = if (actionable && onApprovePlan != null) ({ onApprovePlan(plan) }) else null,
-                onRevisePlan = if (actionable && onRevisePlan != null) ({ fb -> onRevisePlan(plan, fb) }) else null,
-            )
-        }
-
-        block.visualToolCalls.forEach { tc ->
-            val widget = remember(tc.id, tc.input) { extractArtifactsFromItems(listOf(tc)).firstOrNull() }
-            if (widget != null) {
-                InlineVisualArtifactCard(artifact = widget, onOpenStudio = onOpenArtifact)
-            }
-        }
-
-        block.finalMessage?.let { msg ->
-            AgentMessageView(item = msg, onQuote = onQuote, showFooterActions = false, onOpenArtifact = onOpenArtifact)
-        }
-
-        block.trailingNotices.forEach { notice ->
-            TimelineItemView(
-                item = notice,
-                onOpenConversation = onOpenConversation,
-                onCancelDelegation = onCancelDelegation,
-            )
-        }
-
-        if (block.editedFiles.isNotEmpty() && !block.inProgress) {
-            EditedFilesSummaryCard(
-                files = block.editedFiles,
-                cwd = cwd,
-                onUndo = editableUser?.let { u -> (onRewindFiles ?: onUndoTurn)?.let { cb -> ({ cb(u) }) } },
-                onViewAll = { onInspectDiffs(block.editedFiles.flatMap { it.diffs }) },
-                onViewFile = { file -> onInspectDiffs(file.diffs) },
-            )
-        }
-
-        val answerText = block.finalMessage?.takeIf { !it.streaming && it.text.isNotBlank() }?.text
-        val canEditUser = editableUser != null && onEditResend != null
-        val regenUser = editableUser?.takeIf {
-            it.text.isNotBlank() || it.imageCount > 0 || it.images.isNotEmpty()
-        }
-        val canRegenUser = regenUser != null && onRegenerate != null
-        val turnFailed = block.trailingNotices.any { it.error }
-        val hasFooterTrigger = answerText != null || canEditUser || canRegenUser
-        if (!block.inProgress && hasFooterTrigger) {
-            TurnFooterActionBar(
-                copyText = answerText,
-                onQuote = if (answerText != null && onQuote != null) ({
-                    val snippet = answerText.lineSequence().firstOrNull { it.isNotBlank() }?.take(120) ?: answerText.take(120)
-                    onQuote("> $snippet\n\n")
-                }) else null,
-                onEditResend = editableUser?.let { u -> onEditResend?.let { cb -> ({ cb(u) }) } },
-                onRegenerate = regenUser?.let { u -> onRegenerate?.let { cb -> ({ cb(u) }) } },
-                emphasizeRetry = turnFailed,
-            )
-        }
-    }
-}
-
 @Composable
 private fun ExecutionPlanOutputView(user: TimelineItem.UserMessage) {
     val output = user.executionPlan ?: return
@@ -881,38 +738,19 @@ private fun LiveTraceHeaderText(
     )
 }
 
-/** Codex 风格可折叠执行轨迹：完成后默认折叠为「用时 X分Y秒 >」，尊重用户手动展开/折叠意图且每秒计时零父级重组。 */
-@Composable
-private fun CodexTurnTrace(
-    block: TurnBlock,
-    activeTurnStartedAt: Long?,
-    expandByDefault: Boolean,
-    cwd: String?,
-    focusText: String? = null,
-    onOpenConversation: (ConversationKey) -> Unit,
-    onCancelDelegation: (String) -> Unit,
-    onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
-    onInspectSubagent: ((SubagentInspectTarget?) -> Unit)? = null,
-) {
-    var userOverride by rememberSaveable(block.id) { mutableStateOf<Boolean?>(null) }
-    val open = userOverride ?: block.traceExpandedByDefault(expandByDefault)
-    Column(Modifier.fillMaxWidth()) {
-        CodexTurnTraceHeader(block, activeTurnStartedAt, focusText, open) { userOverride = !open }
-        AnimatedExpandable(expanded = open && block.traceItems.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(ChatTimelineItemSpacing)) {
-                block.traceItems.forEach { item ->
-                    key(item.id) {
-                        TraceItemRow(item, cwd, expandByDefault, onOpenConversation, onCancelDelegation, onOpenArtifact, onInspectSubagent,
-                            turnRunning = block.inProgress)
-                    }
-                }
-            }
-        }
-    }
-}
+internal fun TurnBlock.hasPendingTracePlan(): Boolean =
+    traceItems.any { it is TimelineItem.Plan && (it.requestFeedback || it.status == ItemStatus.RUNNING) }
+
+internal fun TurnBlock.latestTracePlanId(): String? =
+    if (planItems.isEmpty()) traceItems.lastOrNull { it is TimelineItem.Plan }?.id else null
+
+internal fun TurnBlock.isTracePlanActionable(plan: TimelineItem.Plan, enablePlanActions: Boolean): Boolean =
+    enablePlanActions && !inProgress && (
+        plan.id == latestTracePlanId() || plan.requestFeedback || plan.status == ItemStatus.RUNNING
+    )
 
 internal fun TurnBlock.traceExpandedByDefault(expandByDefault: Boolean): Boolean =
-    inProgress || expandByDefault || finalMessage == null
+    inProgress || expandByDefault || finalMessage == null || hasPendingTracePlan()
 
 internal fun formatTurnTraceStaticLabel(traceItems: List<TimelineItem>, durationMs: Long?): String {
     var reasoningCount = 0
@@ -996,6 +834,9 @@ private fun TraceItemRow(
     onCancelDelegation: (String) -> Unit,
     onOpenArtifact: ((ChatArtifact) -> Unit)?,
     onInspectSubagent: ((SubagentInspectTarget?) -> Unit)?,
+    onApprovePlan: ((TimelineItem.Plan) -> Unit)? = null,
+    onRevisePlan: ((TimelineItem.Plan, String) -> Unit)? = null,
+    isLatestPlan: Boolean = false,
     turnRunning: Boolean,
     awaitingApproval: Boolean = false,
 ) {
@@ -1012,8 +853,25 @@ private fun TraceItemRow(
             is TimelineItem.ToolCall -> if (item.name in VISUAL_TOOL_NAMES && !item.isFailedExecution()) {
                 TimelineItemView(item, onOpenConversation, onCancelDelegation, onOpenArtifact = onOpenArtifact, onInspectSubagent = onInspectSubagent)
             } else CompactToolRow(item, cwd, onOpenArtifact, onInspectSubagent)
-            is TimelineItem.AgentMessage -> if (item.text.isNotBlank()) {
+            is TimelineItem.AgentMessage -> if (item.questions.isNotEmpty()) {
+                AsyncQuestionCard(item)
+            } else if (item.text.isNotBlank()) {
                 Markdown(item.text, sourceItemId = item.id, streaming = item.streaming, onOpenArtifact = onOpenArtifact)
+            }
+            is TimelineItem.Plan -> {
+                val actionable = isLatestPlan || item.requestFeedback || item.status == ItemStatus.RUNNING
+                val approveCb = remember(actionable, item, onApprovePlan) {
+                    if (actionable && onApprovePlan != null) ({ onApprovePlan.invoke(item) }) else null
+                }
+                val reviseCb = remember(actionable, item, onRevisePlan) {
+                    if (actionable && onRevisePlan != null) ({ fb: String -> onRevisePlan.invoke(item, fb) }) else null
+                }
+                PlanArtifactCard(
+                    item = item,
+                    onOpenArtifact = onOpenArtifact,
+                    onApprovePlan = approveCb,
+                    onRevisePlan = reviseCb,
+                )
             }
             is TimelineItem.Reasoning -> ThinkingBlock(
                 if (turnRunning) item else item.copy(streaming = false),
@@ -1502,7 +1360,7 @@ private fun TurnFooterActionBar(
     emphasizeRetry: Boolean = false,
 ) {
     val clipboard = LocalClipboard.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
@@ -1619,7 +1477,7 @@ private fun TurnFooterActionBar(
 
         val pluginFooter = LocalPluginMessageFooter.current
         if (!copyText.isNullOrBlank() && pluginFooter != null) {
-            pluginFooter.first.take(2).forEach { slot ->
+            pluginFooter.first.take(3).forEach { slot ->
                 Row(
                     modifier = Modifier
                         .height(32.dp)

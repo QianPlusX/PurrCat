@@ -22,7 +22,6 @@ import com.galiais.agent.ui.MarkdownGuards
 import com.galiais.agent.ui.MathNode
 import com.galiais.agent.ui.MathTexParser
 import com.galiais.agent.ui.NativeSvgSupport
-import com.galiais.agent.ui.ProgressiveBlurShaders
 import com.galiais.agent.ui.StreamSmoothingConfig
 import com.galiais.agent.ui.StreamingMarkdownSplitMemo
 import com.galiais.agent.ui.SyntaxHighlight
@@ -42,7 +41,7 @@ import org.junit.Test
 /**
  * 对标 ChatGPT / Claude 旗舰体验升级（P0 / P1 / P2）全套纯逻辑单元测试：
  * 覆盖提问置顶动态留白计算、Markdown 解析防爆熔断与流式块记忆器、原生 SVG 静态判定、
- * 原生 LaTeX AST 排版解析以及 AGSL 渐进模糊着色器源码契约。
+ * 原生 LaTeX AST 排版解析以及 AGSL 输入框阴影着色器源码契约。
  */
 class FlagshipUxBenchmarkTest {
 
@@ -164,13 +163,14 @@ class FlagshipUxBenchmarkTest {
     }
 
     @Test
-    fun progressiveBlurAgslShadersUseFloatPrecisionAndRequiredUniforms() {
-        assertTrue(ProgressiveBlurShaders.HORIZONTAL_AGSL.contains("uniform shader content;"))
-        assertTrue(ProgressiveBlurShaders.HORIZONTAL_AGSL.contains("float4 acc"))
-        assertTrue(ProgressiveBlurShaders.HORIZONTAL_AGSL.contains("float wL = gaussian"))
-        assertTrue(ProgressiveBlurShaders.VERTICAL_TINT_AGSL.contains("uniform float4 tintColor;"))
-        assertTrue(ProgressiveBlurShaders.VERTICAL_TINT_AGSL.contains("uniform float grainStrength;"))
-        assertTrue(ProgressiveBlurShaders.VERTICAL_TINT_AGSL.contains("1.0 - clamp(blurred.a, 0.0, 1.0)"))
+    fun composerShadowUsesOnlyGeometryWithNoMessageTexture() {
+        val shader = AnalyticalShadowShaders.OUTER_SHADOW_AGSL
+        assertFalse(shader.contains("uniform shader"))
+        assertTrue(shader.contains("uniform float4 uBoxBounds;"))
+        assertTrue(shader.contains("uniform float4 uMaskBounds;"))
+        assertTrue(Regex("""uniform\s+float\s+uBlurRadius;""").containsMatchIn(shader))
+        assertTrue(shader.contains("uniform float4 uShadowColor;"))
+        assertTrue(shader.contains("1.0 - hardMask"))
         assertTrue(AnalyticalShadowShaders.OUTER_SHADOW_AGSL.contains("fastErf"))
         assertTrue(AnalyticalShadowShaders.OUTER_SHADOW_AGSL.contains("sdRoundBox"))
         assertTrue(AnalyticalShadowShaders.OUTER_SHADOW_AGSL.contains("hardMask"))
@@ -228,7 +228,7 @@ class FlagshipUxBenchmarkTest {
 
     @Test
     fun conversationSnapshotCacheChunksRoundTripsAndDeduplicatesByFingerprint() {
-        val tempDir = Files.createTempDirectory("solbraid-snap-test").toFile()
+        val tempDir = Files.createTempDirectory("galiais-snap-test").toFile()
         try {
             val cache = ConversationSnapshotCache(rootDir = tempDir, chunkSizeBytes = 256)
             val key = ConversationKey(EngineKind.CLAUDE, "conv-snap-1")
@@ -385,7 +385,7 @@ class FlagshipUxBenchmarkTest {
 
     @Test
     fun snapshotCacheDetectsSameLengthDiffAndMiddleTextMutations() {
-        val tempDir = Files.createTempDirectory("solbraid-snap-fp-test").toFile()
+        val tempDir = Files.createTempDirectory("galiais-snap-fp-test").toFile()
         try {
             val cache = ConversationSnapshotCache(rootDir = tempDir, chunkSizeBytes = 512)
             val key = ConversationKey(EngineKind.CODEX, "fp-conv-1")

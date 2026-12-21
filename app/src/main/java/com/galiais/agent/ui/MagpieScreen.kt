@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.setMagpieAutoStart
 import com.galiais.agent.engine.magpie.MAGPIE_WEB_PORT
 import com.galiais.agent.engine.magpie.MagpiePhase
 import com.galiais.agent.engine.magpie.MagpieState

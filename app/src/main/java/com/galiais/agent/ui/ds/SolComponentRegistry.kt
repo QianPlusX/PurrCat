@@ -44,7 +44,27 @@ data class SolComponentSpec(
     val inspiredBy: List<String> = emptyList(),
     val dependencies: List<String> = emptyList(),
 ) {
+    val scope: String get() = if (port() == SolPort.COPY || port() == SolPort.EFFECT ||
+        layer == SolComponentLayer.TEMPLATES) "S0" else "app"
+    val inputModes: List<String> get() = if (port().interactive)
+        listOf("touch", "pen", "mouse", "keyboard", "assistive") else listOf("presentation")
+    val focusRule get() = port().focus
+    val fallbackRule get() = port().fallback
+    val platformAdapters: Map<String, String> get() {
+        val renderer = when (id) {
+            "sol-copy-action" -> "web-clipboard"
+            "sol-tokens" -> "css"
+            else -> "web-reference"
+        }
+        return mapOf("android" to "compose", "windows" to renderer, "linux" to renderer, "macos" to renderer)
+    }
+
     fun toJson(): JSONObject = JSONObject()
+        .put("scope", scope)
+        .put("inputModes", JSONArray(inputModes))
+        .put("focusRule", focusRule)
+        .put("fallbackRule", fallbackRule)
+        .put("platformAdapters", JSONObject(platformAdapters))
         .put("id", id)
         .put("name", name)
         .put("layer", layer.code)
@@ -64,7 +84,7 @@ data class SolComponentSpec(
 }
 
 object SolComponentRegistry {
-    const val SCHEMA_VERSION: String = "2.1.0"
+    const val SCHEMA_VERSION: String = "3.0.0"
     const val PACKAGE_NAME: String = "com.galiais.agent.ui.ds"
 
     val all: List<SolComponentSpec> = listOf(
@@ -1112,6 +1132,10 @@ object SolComponentRegistry {
                 addAll(spec.slots)
                 addAll(spec.sduiNodeTypes)
                 addAll(spec.inspiredBy)
+                addAll(spec.inputModes)
+                addAll(spec.platformAdapters.keys)
+                add(spec.focusRule)
+                add(spec.fallbackRule)
             }.joinToString(" ").lowercase()
         }
     }
@@ -1143,7 +1167,7 @@ object SolComponentRegistry {
     fun toJsonCatalog(): JSONObject = JSONObject()
         .put("schemaVersion", SCHEMA_VERSION)
         .put("package", PACKAGE_NAME)
-        .put("spec", "docs/design/SOLBRAID_UI_SPEC.md")
+        .put("spec", "docs/design/GALIAIS_UI_SPEC.md")
         .put("benchmark", "docs/design/UI_ECOSYSTEM_BENCHMARK.md")
         .put("count", all.size)
         .put("components", JSONArray(all.map { it.toJson() }))

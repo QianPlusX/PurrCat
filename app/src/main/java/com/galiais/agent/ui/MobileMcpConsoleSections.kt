@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -61,7 +60,7 @@ internal fun MobileMcpTabSection(
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val store = app.mobileServers.aclStore
-    var portInput by remember(cfg.port) { mutableStateOf(cfg.port.toString()) }
+    var portInput by androidx.compose.runtime.saveable.rememberSaveable(cfg.port) { mutableStateOf(cfg.port.toString()) }
     var showAddRule by remember { mutableStateOf(false) }
     var showAddToken by remember { mutableStateOf(false) }
     var revealedToken by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -89,6 +88,7 @@ internal fun MobileMcpTabSection(
 
     // 1. 服务状态与监听配置
     CrispCard(
+        modifier = Modifier.settingsAnchor(SettingsTarget.MCP),
         background = if (snap.mcpRunning) G.accentContainer.copy(alpha = 0.22f) else G.surface,
         borderColor = if (snap.mcpRunning) G.accent.copy(alpha = 0.45f) else G.border,
     ) {
@@ -128,7 +128,7 @@ internal fun MobileMcpTabSection(
                                 val mcpJson = JSONObject().put(
                                     "mcpServers",
                                     JSONObject().put(
-                                        "solbraid-mobile",
+                                        "galiais-mobile",
                                         JSONObject()
                                             .put("type", "http")
                                             .put("url", primaryUrl)
@@ -169,11 +169,12 @@ internal fun MobileMcpTabSection(
             }
             SettingsToggleRow(
                 title = "允许局域网设备访问",
-                subtitle = "开启后监听 0.0.0.0。关闭后仅监听 127.0.0.1，限本机和 ADB 端口转发访问",
+                subtitle = "开启监听 0.0.0.0；关闭仅监听 127.0.0.1（限本机与 ADB 转发）",
                 checked = cfg.bindLan,
                 onCheckedChange = { store.saveConfig(cfg.copy(bindLan = it)) },
             )
             SettingsToggleRow(
+                modifier = Modifier.settingsAnchor(SettingsTarget.MCP_BALL),
                 title = "后台保活悬浮球",
                 subtitle = "服务运行时显示紧凑拖拽浮球防止系统冻结",
                 checked = cfg.keepAliveBall,
@@ -194,7 +195,7 @@ internal fun MobileMcpTabSection(
     }
 
     // 2. 首条命中路径 ACL 规则
-    SectionLabel("路径规则按首条匹配项生效")
+    SectionLabel("路径规则按首条匹配项生效", Modifier.settingsAnchor(SettingsTarget.MCP_PATH))
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("默认读写 Home：${cfg.homeDir}", style = SolTextRole.CodeCaption.style(), color = G.accent)
@@ -300,7 +301,7 @@ internal fun MobileMcpTabSection(
                     Surface(Modifier.fillMaxWidth(), shape = D.shape(8.dp), color = G.surfaceSubtle) {
                         Text(raw, style = SolTextRole.CodeCaption.style(), color = G.accent, modifier = Modifier.padding(10.dp))
                     }
-                    Text("请立即复制保存，关闭后本机仅保留 SHA-256 摘要，无法再次查看明文。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                    Text("请立即复制保存，关闭后仅保留 SHA-256 摘要，不可再查明文。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                 }
             },
             confirmButton = {
@@ -329,12 +330,12 @@ private fun McpTokensAndToolsCards(
 ) {
     val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
-    SectionLabel("多客户端认证 Token")
+    SectionLabel("多客户端认证 Token", Modifier.settingsAnchor(SettingsTarget.MCP_AUTH))
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SettingsToggleRow(
                 title = "启用 Bearer Token 认证",
-                subtitle = "强烈建议开启，每个 PC/IDE 客户端独立签发、随时吊销",
+                subtitle = "按客户端独立签发，可随时吊销",
                 checked = cfg.authEnabled,
                 onCheckedChange = onToggleAuth,
             )
@@ -354,7 +355,7 @@ private fun McpTokensAndToolsCards(
         }
     }
 
-    SectionLabel("MCP 工具开放范围")
+    SectionLabel("MCP 工具开放范围", Modifier.settingsAnchor(SettingsTarget.MCP_TOOLS))
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -383,7 +384,7 @@ private fun McpTokensAndToolsCards(
         }
     }
 
-    SectionLabel("实时调用审计日志 · ${auditLogs.size}")
+    SectionLabel("实时调用审计日志 · ${auditLogs.size}", Modifier.settingsAnchor(SettingsTarget.MCP_AUDIT))
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

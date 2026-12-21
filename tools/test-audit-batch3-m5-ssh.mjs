@@ -7,7 +7,7 @@ import {syncBuiltinESMExports} from "node:module";
 import {fileURLToPath} from "node:url";
 
 if (!process.argv.includes("--fixture")) {
-  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-m5-ssh-"));
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-m5-ssh-"));
   try {
     childProcess.execFileSync(process.execPath, [fileURLToPath(import.meta.url), "--fixture"], {
       env: {...process.env, HOME: fixture}, stdio: "inherit",

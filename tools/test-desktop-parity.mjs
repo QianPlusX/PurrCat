@@ -6,10 +6,10 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
+import {createAgyStreamDriverClass} from "../runtime/agy-stream-driver.mjs";
 
 import {
   HmacPolicyStore,
@@ -22,9 +22,11 @@ import {
 import {AxBaselineStore} from "../runtime/ui-tree-diff.mjs";
 import {reviewToolAction} from "../runtime/ai-reviewer.mjs";
 import {
+  createClaudeCcrQuery,
   ClaudeRemoteTransport,
   CodexRemoteTransport,
   RemoteEndpointStore,
+  testRemoteEndpoint,
   buildAntigravityRemoteSpawnSpec,
   buildHardenedSshArgs,
   computeDesktopHostShortFingerprint,
@@ -48,9 +50,10 @@ import {
   stripSoftErrorPrefix,
 } from "../runtime/acp-driver.mjs";
 import {parsePlanSteps} from "../runtime/plan-progress.mjs";
+import {createProcessStallGuard} from "../runtime/liveness-oracle.mjs";
 
 /** 最小 RFC 6455 测试 WebSocket 服务端（零外部依赖），用于实测 CodexRemoteTransport codex_ws 往返。 */
-function startEchoWebSocketServer() {
+function startEchoWebSocketServer(resultFor = msg => ({echoMethod: msg.method}), socketPath = null) {
   return new Promise((resolve, reject) => {
     let lastAuthHeader = "";
     const server = http.createServer();
@@ -82,7 +85,7 @@ function startEchoWebSocketServer() {
           if (opcode === 0x8) { socket.end(); return; }
           if (opcode === 0x1) {
             const msg = JSON.parse(payload.toString("utf8"));
-            const reply = Buffer.from(JSON.stringify({jsonrpc: "2.0", id: msg.id, result: {echoMethod: msg.method}}));
+            const reply = Buffer.from(JSON.stringify({jsonrpc: "2.0", id: msg.id, result: resultFor(msg)}));
             const hdr = reply.length < 126
               ? Buffer.from([0x81, reply.length])
               : Buffer.from([0x81, 126, (reply.length >> 8) & 0xff, reply.length & 0xff]);
@@ -92,16 +95,161 @@ function startEchoWebSocketServer() {
       });
     });
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(socketPath || {port: 0, host: "127.0.0.1"}, () => {
       const addr = server.address();
       resolve({server, port: addr.port, getLastAuthHeader: () => lastAuthHeader});
     });
   });
 }
 
-export async function testDesktopParity() {
-  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "solbraid-desktop-parity-"));
+// Exercise the actual RPC handlers with no installed phone CLI or real account.
+async function desktopSessionRoundTrip(tmp) {
+  const home = await fsp.mkdtemp(path.join(tmp, "phone-"));
+  const bin = path.join(home, "bin");
+  await fsp.mkdir(bin);
+  await fsp.mkdir(path.join(home, "workspace"));
+  const env = {HOME: home, USERPROFILE: home, PATH: bin + path.delimiter + process.env.PATH,
+    GALIAIS_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock"), GALIAIS_MUX_DIR: path.join(home, "mux")};
+  const children = [];
+  const runtime = file => fileURLToPath(new URL("../runtime/" + file + ".mjs", import.meta.url));
+  function launch(file, ...args) {
+    const proc = spawn(process.execPath, [runtime(file), ...args], {env, stdio: ["pipe", "pipe", "pipe"]});
+    const closed = new Promise(resolve => proc.once("close", resolve));
+    children.push(async () => { if (proc.exitCode === null) proc.kill("SIGTERM"); await closed; });
+    let stderr = "";
+    proc.stderr.on("data", bytes => { stderr = (stderr + bytes).slice(-1000); });
+    return rpc(file, proc.stdout, proc.stdin, () => stderr);
+  }
+  function rpc(file, input, output, diagnostics = () => "") {
+    let seq = 0;
+    const pending = new Map(), events = [];
+    createInterface({input}).on("line", line => {
+      const frame = JSON.parse(line);
+      if (frame.method) events.push(frame);
+      pending.get(frame.id)?.(frame);
+    });
+    const call = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++seq;
+      const timer = setTimeout(() => reject(new Error(file + " " + method + " timeout " + diagnostics())), 8000);
+      pending.set(id, frame => {
+        clearTimeout(timer);
+        pending.delete(id);
+        if (frame.error) reject(new Error(frame.error.message));
+        else resolve(frame.result);
+      });
+      output.write(JSON.stringify({id, method, params}) + "\n");
+    });
+    return {call, events};
+  }
+  const requests = [];
+  const codex = await startEchoWebSocketServer(msg => {
+    requests.push(msg);
+    if (msg.method === "thread/start") return {thread: {id: "thread-fixture", cwd: msg.params.cwd}};
+    if (msg.method === "turn/start") return {turn: {id: "turn-fixture"}};
+    return {userAgent: "codex/fixture"};
+  });
+  const cwd = "/only-on-desktop/project";
+  assert.equal(fs.existsSync(cwd), false);
+  const fixture = function () {
+    const command = process.argv.at(-1);
+    if (!command.includes("/only-on-desktop/project")) process.exit(2);
+    const emit = data => console.log(JSON.stringify(data));
+    require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+      const req = JSON.parse(line);
+      if (command.includes("claude")) {
+        if (req.message?.content === "hello") emit({type: "result", subtype: "success", result: "remote-ok"});
+        return;
+      }
+      const result = {};
+      if (req.method === "initialize") {
+        if (req.params.clientCapabilities.fs || req.params.clientCapabilities.terminal) process.exit(3);
+        result.protocolVersion = 1;
+        result.agentCapabilities = {loadSession: true};
+      }
+      if (req.method === "session/new") {
+        if (req.params.cwd !== "/only-on-desktop/project" || req.params.mcpServers.length) process.exit(4);
+        result.sessionId = "remote-agy";
+        result.models = {currentModelId: "desktop-model", availableModels: [{modelId: "desktop-model", name: "Desktop"}]};
+      }
+      if (req.method === "session/prompt") {
+        if (req.params.sessionId !== "remote-agy") process.exit(5);
+        emit({jsonrpc: "2.0", method: "session/update", params: {sessionId: "remote-agy",
+          update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: "remote-ok"}}}});
+        result.stopReason = "end_turn";
+      }
+      if (req.id != null) emit({jsonrpc: "2.0", id: req.id, result});
+    });
+  };
+  await fsp.writeFile(path.join(bin, "ssh"), "#!" + process.execPath + "\n(" + fixture + ")();\n", {mode: 0o700});
   try {
+    const {call: hub, events} = launch("agent-hub");
+    await hub("initialize");
+    await hub("hub/configure", {manifests: [{id: "antigravity", name: "Antigravity", protocol: "acp", launch: {args: ["acp"]}}]});
+    async function select(kind, extra) {
+      const {endpoint} = await hub("remote/upsert", {kind, name: "fixture", ...extra});
+      await hub("remote/setActive", {engine: endpoint.engine, endpointId: endpoint.id});
+      return {remoteEndpointId: endpoint.id, remoteUpdatedAt: endpoint.updatedAt};
+    }
+    const route = await select("codex_ws", {url: "ws://127.0.0.1:" + codex.port});
+    launch("guest-mux", "--daemon", "codex");
+    const socketPath = path.join(env.GALIAIS_MUX_DIR, "codex.sock");
+    for (let i = 0; i < 200 && !fs.existsSync(socketPath); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    const socket = net.connect(socketPath);
+    await new Promise((resolve, reject) => socket.once("connect", resolve).once("error", reject));
+    children.push(() => socket.destroy());
+    const {call: codexRpc} = rpc("codex", socket, socket);
+    const init = await codexRpc("initialize", {clientInfo: {name: "test", version: "1"}});
+    const galiaisDesktop = {id: route.remoteEndpointId, updatedAt: route.remoteUpdatedAt};
+    assert.deepEqual(init.galiaisDesktop, galiaisDesktop);
+    await assert.rejects(codexRpc("thread/start", {cwd, galiaisDesktop: null}), /改变/);
+    await assert.rejects(codexRpc("thread/start", {cwd, galiaisDesktop: {...galiaisDesktop, updatedAt: 0}}), /改变/);
+    const {thread} = await codexRpc("thread/start", {cwd, galiaisDesktop});
+    assert.deepEqual(requests.filter(msg => msg.method === "thread/start").map(msg => msg.params), [{cwd}]);
+    assert.equal(thread.cwd, cwd);
+    assert.equal((await codexRpc("turn/start", {galiaisDesktop, threadId: thread.id, input: [{type: "text", text: "hello"}]})).turn.id, "turn-fixture");
+    assert.ok(requests.some(msg => msg.params?.threadId === thread.id));
+
+    const ssh = await select("claude_ssh", {sshHost: "127.0.0.1", sshPort: 1});
+    const claude = launch("claude-host");
+    await claude.call("initialize");
+    const opened = await claude.call("session/open", {...ssh, cwd, trustProject: true});
+    assert.equal(opened.endpointId, ssh.remoteEndpointId);
+    assert.equal(opened.remote, true);
+    await claude.call("turn/start", {sessionId: opened.sessionId, content: "hello"});
+    for (let i = 0; i < 100 && !claude.events.some(e => e.params?.message?.result === "remote-ok"); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(claude.events.some(e => e.params?.message?.result === "remote-ok"));
+    await hub("remote/setActive", {engine: "claude", endpointId: ""});
+    await assert.rejects(claude.call("turn/start", {sessionId: opened.sessionId, content: "wrong-host"}), /变更/);
+    await claude.call("session/close", {sessionId: opened.sessionId});
+    await hub("remote/setActive", {engine: "claude", endpointId: ssh.remoteEndpointId});
+    await assert.rejects(claude.call("session/open", {...ssh, remoteUpdatedAt: 0, cwd, trustProject: true}), /变更/);
+
+    const target = await select("antigravity_ssh", {sshHost: "127.0.0.1", sshPort: 1});
+    const req = {agentId: "antigravity", ...target, cwd, transport: "acp"};
+    await assert.rejects(hub("sessions/create", {...req, transport: "stream-json"}), /SSH/);
+    const {session} = await hub("sessions/create", req);
+    assert.equal(session.launchOpts.remoteEndpointId, target.remoteEndpointId);
+    assert.equal(session.remoteSessionId, "remote-agy");
+    assert.equal(session.accountKey, undefined);
+    assert.equal((await hub("sessions/load", {agentId: req.agentId, sessionId: session.id})).session.launchOpts.remoteEndpointId, target.remoteEndpointId);
+    const turn = {agentId: "antigravity", sessionId: session.id, text: "hello"};
+    await hub("sessions/prompt", turn);
+    assert.ok(JSON.stringify(events).includes("remote-ok"));
+    await hub("remote/setActive", {engine: "antigravity", endpointId: ""});
+    await assert.rejects(hub("sessions/prompt", turn), /变更/);
+    await assert.rejects(hub("sessions/create", req), /变更/);
+  } finally {
+    for (const close of children.reverse()) await close();
+    codex.server.close();
+  }
+}
+
+export async function testDesktopParity() {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "galiais-desktop-parity-"));
+  try {
+    if (process.platform === "linux") await desktopSessionRoundTrip(tmp);
     // 1. Security Policy: appTiers + HMAC tamper detection + localOnly + socket validation
     assert.equal(evaluateAppTier({appName: "1Password", platform: "desktop"}).tier, "hard_deny");
     assert.equal(evaluateAppTier({isPassword: true, platform: "desktop"}).allowed, false);
@@ -109,9 +257,9 @@ export async function testDesktopParity() {
     assert.equal(evaluateAppTier({appName: "VS Code", platform: "desktop"}).tier, "allow");
     assert.equal(evaluateAppTier({packageName: "com.x8bit.bitwarden", platform: "mobile"}).allowed, false);
     assert.throws(() => assertNoSecretInArgv(["--token=secret123"]));
-    assert.equal(isLocalOnlyToolName("solbraid_pc_shell"), true);
+    assert.equal(isLocalOnlyToolName("galiais_pc_shell"), true);
     assert.equal(isLocalOnlyToolName("read_file"), false);
-    const filteredMcp = stripLocalOnlyToolsForRemote({solbraid_plugin_ctl: {cmd: "x"}, github: {cmd: "y"}});
+    const filteredMcp = stripLocalOnlyToolsForRemote({galiais_plugin_ctl: {cmd: "x"}, github: {cmd: "y"}});
     assert.deepEqual(Object.keys(filteredMcp), ["github"]);
 
     const hmacFile = path.join(tmp, "policy.json");
@@ -154,6 +302,37 @@ export async function testDesktopParity() {
       daemonTr.close();
       sockSrv.close();
       assert.equal(receivedDaemon[0]?.result?.via, "daemon");
+
+      // Codex 0.177 publishes a link to a private, hashed WebSocket in the system temp directory.
+      const dir = await fsp.mkdtemp("/tmp/pc-");
+      const previousTemp = process.env.TMPDIR;
+      let daemon;
+      try {
+        process.env.TMPDIR = dir;
+        const control = path.join(sockDir, "app-server-control.sock");
+        const privateDir = path.join(dir, "codex-daemon-" + process.getuid());
+        const hashed = path.join(privateDir, crypto.createHash("sha256").update(control).digest("hex"));
+        await fsp.mkdir(privateDir, {mode: 0o700});
+        daemon = await startEchoWebSocketServer(() => ({userAgent: "codex/test"}), hashed);
+        await fsp.chmod(hashed, 0o600);
+        await fsp.symlink(hashed, control);
+        assert.equal(validateSocketSecurity(control).ok, false);
+        const endpoint = {kind: "codex_daemon", socketPath: control};
+        assert.equal((await testRemoteEndpoint(endpoint)).transport, "codex_daemon");
+        const wrongPath = path.join(sockDir, "other.sock");
+        await fsp.symlink(hashed, wrongPath);
+        await assert.rejects(testRemoteEndpoint({...endpoint, socketPath: wrongPath}), /安全校验/);
+        await fsp.chmod(hashed, 0o666);
+        await assert.rejects(testRemoteEndpoint(endpoint), /安全校验/);
+        await fsp.chmod(hashed, 0o600);
+        await fsp.chmod(privateDir, 0o755);
+        await assert.rejects(testRemoteEndpoint(endpoint), /安全校验/);
+      } finally {
+        if (previousTemp === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = previousTemp;
+        daemon?.server.close();
+        await fsp.rm(dir, {recursive: true});
+      }
     }
 
     // 2. AX/UI Tree Incremental Diff + Password Redaction
@@ -211,7 +390,7 @@ export async function testDesktopParity() {
     const agySpec = buildAntigravityRemoteSpawnSpec({sshHost: "devbox.local", remoteCwd: "/srv/app", localOnlyGuard: true});
     assert.equal(agySpec.command, "ssh");
     assert.equal(agySpec.localOnlyGuard, true);
-    assert.deepEqual(Object.keys(agySpec.filterMcpServers({solbraid_plugin_ctl: {}, docs: {}})), ["docs"]);
+    assert.deepEqual(Object.keys(agySpec.filterMcpServers({galiais_plugin_ctl: {}, docs: {}})), ["docs"]);
 
     const {server: wsServer, port: wsPort, getLastAuthHeader} = await startEchoWebSocketServer();
     try {
@@ -226,9 +405,101 @@ export async function testDesktopParity() {
       assert.equal(getLastAuthHeader(), "Bearer cap-secret-99");
       assert.equal(wsGot[0]?.id, 99);
       assert.equal(wsGot[0]?.result?.echoMethod, "thread/list");
+      const echo = {kind: "codex_ws", url: `ws://127.0.0.1:${wsPort}`};
+      await assert.rejects(testRemoteEndpoint(echo), /初始化/);
+      const snapshot = await epStore.list();
+      await assert.rejects(epStore.upsert({...echo, verifyBeforeSave: true}), /初始化/);
+      assert.deepEqual(await epStore.list(), snapshot);
     } finally {
       wsServer.close();
     }
+
+    // Rejected WS upgrade (HTTP 401) must fail cleanly without recursive ws.close() stack overflow.
+    const rejectServer = http.createServer((_req, res) => { res.writeHead(401); res.end("unauthorized"); });
+    await new Promise(r => rejectServer.listen(0, "127.0.0.1", r));
+    try {
+      const rejectPort = rejectServer.address().port;
+      await assert.rejects(testRemoteEndpoint({kind: "codex_ws", url: `ws://127.0.0.1:${rejectPort}`, bearerToken: "bad"}), /WebSocket/);
+    } finally {
+      rejectServer.close();
+    }
+
+    const handshakes = [];
+    const codex = await startEchoWebSocketServer(msg => {
+      handshakes.push(msg);
+      return {userAgent: "codex/fixture"};
+    });
+    try {
+      const url = `ws://127.0.0.1:${codex.port}/a%2Fb/?channel=x%26y&auth=pair%2Bkey&channel=z&flag`;
+      const probe = await testRemoteEndpoint({kind: "codex_ws", url});
+      assert.equal(probe.ok, true);
+      for (const payload of [url, JSON.stringify({kind: "codex_ws", url})]) {
+        const parsed = parseRemoteQrPayload(payload).endpoint;
+        assert.equal(parsed.url, url.replace("auth=pair%2Bkey&", ""));
+        assert.equal(parsed.bearerToken, "pair+key");
+        assert.ok(!parsed.name.includes("pair"));
+      }
+      assert.equal(codex.getLastAuthHeader(), "Bearer pair+key");
+      assert.equal(handshakes[0].method, "initialize");
+      assert.equal(handshakes[0].params.clientInfo.name, "purrcat");
+      assert.ok(!JSON.stringify(probe).includes("pair"));
+      const {endpoint} = await epStore.upsert({kind: "codex_ws", url, name: "PC"});
+      assert.ok(endpoint.hasToken);
+      assert.equal(endpoint.url, url.replace("auth=pair%2Bkey&", ""));
+      assert.ok(!JSON.stringify(await epStore.list()).includes("pair%2Bkey"));
+      await epStore.setActive("codex", endpoint.id);
+      await assert.rejects(epStore.upsert({id: endpoint.id, kind: "claude_ssh", sshHost: "pc"}));
+      await assert.rejects(epStore.upsert({id: endpoint.id, kind: "codex_ws", url: "ws://other.invalid"}));
+      assert.equal((await epStore.get(endpoint.id)).url, endpoint.url);
+      await assert.rejects(epStore.remove(endpoint.id, {requireInactive: true}));
+      await assert.rejects(epStore.setActive("codex", null, {expectedActiveId: "stale"}));
+      assert.equal((await epStore.list()).activeByEngine.codex, endpoint.id);
+      await epStore.setActive("codex", null);
+      await assert.rejects(epStore.upsert({id: endpoint.id, kind: "codex_ws", url: "ws://other.invalid"}));
+      await assert.rejects(epStore.setActive("codex", endpoint.id, {expectedUpdatedAt: endpoint.updatedAt - 1}));
+      assert.equal((await epStore.list()).activeByEngine.codex, undefined);
+    } finally { codex.server.close(); }
+    if (process.platform !== "win32") {
+      const oldPath = process.env.PATH;
+      const bin = await fsp.mkdtemp(path.join(tmp, "ssh-fixture-"));
+      // Only run the fixed commands generated below against disposable fixture CLIs.
+      await fsp.writeFile(path.join(bin, "ssh"), '#!/bin/sh\nfor last do :; done\nexec sh -c "$last"\n', {mode: 0o700});
+      try {
+        process.env.PATH = bin + path.delimiter + oldPath;
+        // A phone wrapper must use the same UUID when resuming on the SSH host.
+        await fsp.writeFile(path.join(bin, "claude"), '#!/bin/sh\nprintf \'{"args":"%s"}\\n\' "$*"\n', {mode: 0o700});
+        const wrapper = crypto.randomUUID();
+        for (const [flag, options] of [["--session-id", {sessionId: wrapper}], ["--resume", {resumeSessionId: wrapper}]]) {
+          let args = "";
+          let closed;
+          const finished = new Promise(resolve => { closed = resolve; });
+          const ssh = new ClaudeRemoteTransport({kind: "claude_ssh", sshHost: "fixture", remoteCwd: tmp}, {
+            onMessage: message => { args = message.args; }, onClose: closed,
+          });
+          await ssh.connect(options);
+          await finished;
+          assert.ok(args.includes(flag + " " + wrapper), "Claude SSH must preserve the remote session ID");
+        }
+        for (const [kind, binary] of [["claude_ssh", "claude"], ["antigravity_ssh", "agy"]]) {
+          const target = {kind, sshHost: "fixture", remoteCwd: tmp};
+          await fsp.writeFile(path.join(bin, binary), "#!/bin/sh\necho fixture-1.0\n", {mode: 0o700});
+          assert.equal((await testRemoteEndpoint(target)).ok, true);
+          await assert.rejects(testRemoteEndpoint({...target, remoteCwd: path.join(tmp, "absent")}));
+          await fsp.writeFile(path.join(bin, binary), "#!/bin/sh\nexit 1\n", {mode: 0o700});
+          await assert.rejects(testRemoteEndpoint(target));
+        }
+      } finally { process.env.PATH = oldPath; }
+    }
+    const originalFetch = globalThis.fetch;
+    try {
+      const target = {kind: "claude_ccr", sessionId: "cse_desktop01", bearerToken: "fixture"};
+      for (const info of [null, {}, {id: "cse_other"}, {id: target.sessionId, status: "archived"}]) {
+        globalThis.fetch = async () => ({ok: true, json: async () => info});
+        await assert.rejects(testRemoteEndpoint(target));
+      }
+      globalThis.fetch = async () => ({ok: true, json: async () => ({id: target.sessionId, worker_status: "idle"})});
+      assert.equal((await testRemoteEndpoint(target)).ok, true);
+    } finally { globalThis.fetch = originalFetch; }
 
     // 4b. Claude CCR SSE payload unwrapping + official { events: [{ payload }] } POST
     let capturedCcrPost = null;
@@ -284,11 +555,33 @@ export async function testDesktopParity() {
         assert.equal(capturedCcrPost?.headers?.authorization, "Bearer oauth-ccr-tok");
         assert.equal(capturedCcrPost?.headers?.["anthropic-version"], "2023-06-01");
         assert.equal(capturedCcrPost?.body?.events?.[0]?.payload?.type, "user");
+        assert.equal(capturedCcrPost.body.session_id, "cse_demo999");
       } finally {
         globalThis.fetch = origFetch;
       }
     } finally {
       ccrServer.close();
+    }
+
+    // The SDK receives the remote ID and approved input, never the phone session's grant policy.
+    {
+      const endpoint = {kind: "claude_ccr", sessionId: "cse_remote", bearerToken: "test-only"};
+      const browser = {query: options => options};
+      const local = {type: "user", session_id: "phone", message: {role: "user", content: "hello"}};
+      const options = {prompt: [local], controller: new AbortController(), onPermission: async () =>
+        ({behavior: "allow", updatedInput: {a: 2}, updatedPermissions: [{type: "setMode"}]})};
+      const query = createClaudeCcrQuery(endpoint, browser, options);
+      assert.equal(query.sse.headers["anthropic-client-platform"], "android");
+      assert.equal(query.sse.sessionId, endpoint.sessionId);
+      assert.equal(query.sse.streamUrl, "https://api.anthropic.com/v1/code/sessions/cse_remote/events/stream");
+      assert.equal(query.sse.sendUrl, "https://api.anthropic.com/v1/code/sessions/cse_remote/events");
+      assert.equal((await query.prompt.next()).value.session_id, endpoint.sessionId);
+      assert.equal(local.session_id, "phone");
+      assert.deepEqual(await query.canUseTool("Read", {a: 1}, {}), {behavior: "allow", updatedInput: {a: 2}});
+      const denied = createClaudeCcrQuery(endpoint, browser, {...options, onPermission: async () => null});
+      assert.equal((await denied.canUseTool("Read", {}, {})).behavior, "deny");
+      assert.throws(() => createClaudeCcrQuery({...endpoint, url: "https://other.invalid"}, browser, options));
+      assert.throws(() => createClaudeCcrQuery({...endpoint, sessionId: "bad"}, browser, options));
     }
 
     // 4c. Desktop Discovery (Claude + Codex + Antigravity same-account discovery) & QR Payload Parser
@@ -318,8 +611,11 @@ export async function testDesktopParity() {
       if (String(url).includes("/wham/remote/control/environments")) {
         return {ok: true, status: 200, text: async () => JSON.stringify({environments: [{environment_id: "env-1", server_name: "Studio-Mac", status: "online", websocket_url: "wss://relay.local:4500"}]})};
       }
-      if (String(url).includes(":listInstances")) {
-        return {ok: true, status: 200, text: async () => JSON.stringify({instances: [{uuid: "inst-1", status: "ONLINE", metadata: {instanceName: "Workstation"}}]})};
+      if (String(url).includes("ApiService/ListInstances")) {
+        return {ok: true, status: 200, text: async () => JSON.stringify({instances: [
+          {uuid: "inst-1", status: "INSTANCE_STATUS_CONNECTED", metadata: {name: "Workstation"}},
+          {uuid: "inst-2", status: "INSTANCE_STATUS_DISCONNECTED", metadata: {name: "Laptop"}},
+        ]})};
       }
       return {ok: false, status: 404, text: async () => ""};
     };
@@ -330,6 +626,18 @@ export async function testDesktopParity() {
     assert.equal(disc.engines.codex.items[0]?.connectable, true);
     assert.equal(disc.engines.codex.items[0]?.wsUrl, "wss://relay.local:4500");
     assert.equal(disc.engines.antigravity.items[0]?.title, "Workstation");
+    assert.equal(disc.engines.antigravity.items[0]?.status, "online");
+    assert.equal(disc.engines.antigravity.items[0]?.webUrl, "https://antigravity.google.com/r/inst-1");
+    assert.equal(disc.engines.antigravity.items[1]?.status, "offline");
+
+    // Antigravity official /r/ and /remote/ QR URLs must be recognized; traversal must be rejected.
+    const agyR = parseRemoteQrPayload("https://antigravity.google.com/r/inst-1");
+    assert.equal(agyR.action, "open_web");
+    assert.equal(agyR.engine, "antigravity");
+    const agyRemote = parseRemoteQrPayload("https://antigravity.google.com/remote/agents/abc");
+    assert.equal(agyRemote.action, "open_web");
+    assert.equal(agyRemote.engine, "antigravity");
+    assert.throws(() => parseRemoteQrPayload("https://antigravity.google.com/r/../secret"));
 
     // Antigravity public cloudcode-pa returning 404 must degrade silently (no raw HTTP 404 error shown)
     const discAgy404 = await discoverDesktopTargets({
@@ -339,6 +647,50 @@ export async function testDesktopParity() {
     assert.equal(discAgy404.engines.antigravity.ok, true);
     assert.equal(discAgy404.engines.antigravity.error, "");
     assert.equal(discAgy404.engines.antigravity.items.length, 0);
+
+    const environmentCalls = [];
+    const devices = await discoverDesktopTargets({home: discHome, fetchImpl: async (url, opts) => {
+      if (!url.includes("/remote/control/environments")) return {status: 404, ok: false, text: async () => ""};
+      const cursor = new URL(url).searchParams.get("cursor");
+      environmentCalls.push([cursor, opts.headers["ChatGPT-Account-Id"]]);
+      const page = cursor ? {items: [
+        {env_id: "desk", display_name: "Duplicate"},
+        {env_id: "laptop", host_name: "Linux", online: false, websocket_url: "wss://example.invalid"},
+      ]} : {items: [
+        {env_id: "desk", display_name: "Studio", host_name: "Mac", busy: true, online: true},
+        {online: true, name: "Invalid"},
+      ], cursor: "next+page/2"};
+      return {ok: true, status: 200, text: async () => JSON.stringify(page)};
+    }});
+    assert.deepEqual(devices.engines.codex.items.map(i => [i.id, i.title, i.status, i.connectable]), [
+      ["desk", "Studio", "busy", false], ["laptop", "Linux", "offline", false],
+    ]);
+    assert.deepEqual(environmentCalls, [[null, "acct-9"], ["next+page/2", "acct-9"]]);
+    const pair = parseRemoteQrPayload(JSON.stringify({pairingCode: "cli.abc_123", manualPairingCode: "ABCD-EFGH",
+      environmentId: "env_test", expiresAt: Math.floor(Date.now() / 1000) + 15}));
+    assert.equal(pair.action, "open_web");
+    assert.equal(pair.webUrl, "https://chatgpt.com/codex/pair?pairing_code=cli.abc_123");
+    assert.ok(!pair.label.includes("cli.abc_123") && !pair.detail.includes("cli.abc_123"));
+    assert.throws(() => parseRemoteQrPayload('{"pairingCode":"old","expiresAt":1}'));
+    assert.throws(() => parseRemoteQrPayload("https://chatgpt.com/codex/pair?pairing_code=a&pairing_code=b"));
+    assert.throws(() => parseRemoteQrPayload("https://chatgpt.com/codex/pair?pairing_code=a&redirect=https://example.com"));
+
+    // Differentiate a forbidden workspace from an expired session, and use access-token expiry.
+    const idExpired = Buffer.from(JSON.stringify({exp: 10, email: "profile@test.example"})).toString("base64url");
+    const accessValid = Buffer.from(JSON.stringify({exp: 4102444800})).toString("base64url");
+    await fsp.writeFile(path.join(discHome, ".codex", "auth.json"), JSON.stringify({
+      tokens: {access_token: `hdr.${accessValid}.sig`, id_token: `hdr.${idExpired}.sig`},
+    }));
+    await fsp.rename(path.join(discHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      path.join(discHome, ".gemini", "antigravity-cli", "auth.json"));
+    const forbidden = await discoverDesktopTargets({home: discHome, fetchImpl: async () =>
+      ({ok: false, status: 403, text: async () => ""})});
+    assert.equal(forbidden.engines.codex.expired, false);
+    assert.equal(forbidden.engines.antigravity.loggedIn, true);
+    assert.ok(!forbidden.engines.claude.error.includes("失效"));
+    const revoked = await discoverDesktopTargets({home: discHome, fetchImpl: async () =>
+      ({ok: false, status: 401, text: async () => ""})});
+    for (const engine of Object.values(revoked.engines)) assert.equal(engine.expired, true);
 
     const qClaude = parseRemoteQrPayload("https://claude.ai/code/cse_scan123456");
     assert.equal(qClaude.endpoint.kind, "claude_ccr");
@@ -386,17 +738,11 @@ export async function testDesktopParity() {
 
     // 6. Antigravity Persistent Bidirectional --input-format stream-json multi-turn PID reuse
     if (process.platform !== "win32") {
-      const hubSource = await fsp.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
-      const start = hubSource.indexOf("function inferModelContextWindow(");
-      const end = hubSource.indexOf("\nasync function queryAgyCatalog(", start);
-      const Driver = vm.runInNewContext(hubSource.slice(start, end) + "\nAgyStreamJsonDriver", {
-        fs: fsp, path, process, HOME: tmp, spawn, createInterface,
-        setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs,
-        acpStallClock: () => ({monotonicMs: 0}),
-        extractStepUpdateDelta, parseAgyInternalRetryLine,
-        isSoftAgentErrorReply, isSoftNetworkReply, stripSoftErrorPrefix, extractHttpStatusFromSoftError, splitTrailingSoftAgentError,
-        agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,
-        resolveAgyConcreteModel: m => m, hubDelegateTokenMap: new Map(), writeAgyCustomSettings: async () => null,
+      const Driver = createAgyStreamDriverClass({
+        home: tmp,
+        resolveAgyConcreteModel: m => m,
+        hubDelegateTokenMap: new Map(),
+        writeAgyCustomSettings: async () => null,
       });
       const fakeBin = path.join(tmp, "agy-persistent-fixture");
       await fsp.writeFile(fakeBin, `#!/usr/bin/env node

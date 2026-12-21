@@ -12,6 +12,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 常驻 Root 文件引擎守护进程（基于 `su --mount-master -s /system/bin/sh` 单长连接）：
@@ -153,7 +154,11 @@ internal class RootFsDaemon(
         return out.stdout.substring(1, out.stdout.lastIndex).ifEmpty { null }
     }
 
-    private fun ensureConnectedLocked() {
+    private fun ensureConnectedLocked(
+        handshakeTimeoutMs: Long = HANDSHAKE_TIMEOUT_MS,
+        activeKill: AtomicReference<(() -> Unit)?>? = null,
+        interrupted: AtomicBoolean? = null,
+    ) {
         val cur = process
         if (cur != null && cur.isAlive && writer != null && reader != null) return
         closeLocked()
@@ -169,20 +174,40 @@ internal class RootFsDaemon(
             .start()
         val w = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
         val r = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
-        // 使用 RootShell 同款能力与挂载命名空间校验握手，确保确实拿到 uid=0
-        w.write(RootShell.metadataCommand(key))
-        w.write("\n")
-        w.flush()
+        val handshakeTimedOut = AtomicBoolean(false)
+        val killInit = {
+            runCatching { proc.destroyForcibly() }
+            runCatching { r.close() }
+            runCatching { w.close() }
+            Unit
+        }
+        activeKill?.set(killInit)
+        if (interrupted?.get() == true) killInit()
+        val handshakeTimer = if (handshakeTimeoutMs > 0L) {
+            watchdog.schedule({
+                handshakeTimedOut.set(true)
+                killInit()
+            }, handshakeTimeoutMs, TimeUnit.MILLISECONDS)
+        } else null
         val packet = try {
+            // 使用 RootShell 同款能力与挂载命名空间校验握手，确保确实拿到 uid=0
+            w.write(RootShell.metadataCommand(key))
+            w.write("\n")
+            w.flush()
             RootShell.readHandshake(r, key)
         } catch (e: Exception) {
-            runCatching { proc.destroyForcibly() }
+            killInit()
+            if (handshakeTimedOut.get()) {
+                throw IllegalStateException("Root 常驻通道握手超时，请检查 Root 授权", e)
+            }
             throw e
+        } finally {
+            handshakeTimer?.cancel(false)
         }
         try {
             RootShell.validate(packet)
         } catch (e: Exception) {
-            runCatching { proc.destroyForcibly() }
+            killInit()
             throw e
         }
         process = proc
@@ -191,24 +216,29 @@ internal class RootFsDaemon(
         reader = r
     }
 
+    private fun killPgidSync(pgid: Long?) {
+        if (pgid == null || pgid <= 1L) return
+        runCatching {
+            val p = RootShell.process("kill -KILL -- -$pgid 2>/dev/null || true").start()
+            p.waitFor(2, TimeUnit.SECONDS)
+            runCatching { p.destroyForcibly() }
+        }
+    }
+
     private fun killPgidAsync(pgid: Long?) {
         if (pgid == null || pgid <= 1L) return
         Thread({
-            runCatching {
-                val p = RootShell.process("kill -KILL -- -$pgid 2>/dev/null || true").start()
-                p.waitFor(3, TimeUnit.SECONDS)
-                runCatching { p.destroyForcibly() }
-            }
+            killPgidSync(pgid)
         }, "RootFsDaemon-Reap").apply { isDaemon = true; start() }
     }
 
-    private fun closeLocked() {
+    private fun closeLocked(syncReap: Boolean = false) {
         val pgid = shellPgid
         shellPgid = null
         runCatching { writer?.close() }
         runCatching { reader?.close() }
         runCatching { process?.destroyForcibly() }
-        killPgidAsync(pgid)
+        if (syncReap) killPgidSync(pgid) else killPgidAsync(pgid)
         writer = null
         reader = null
         process = null
@@ -216,72 +246,113 @@ internal class RootFsDaemon(
 
     fun close() = synchronized(lock) { closeLocked() }
 
-    /** 在常驻 su 会话中同步执行一条命令并返回完整 stdout 与退出码；支持超时强杀自愈、输出上限保护与断连重连。 */
+    /** 在常驻 su 会话中同步执行一条命令并返回完整 stdout 与退出码；支持急停中断、超时强杀自愈、输出上限保护与断连重连。 */
     fun exec(
         script: String,
         retryOnDisconnect: Boolean = true,
         timeoutMs: Long = DEFAULT_CMD_TIMEOUT_MS,
         beforeExecute: () -> Unit = {},
+        handle: CommandHandle? = null,
     ): ExecOutput = synchronized(lock) {
         val lastAttempt = if (retryOnDisconnect) 1 else 0
-        for (attempt in 0..lastAttempt) {
-            var timer: java.util.concurrent.ScheduledFuture<*>? = null
-            val timedOut = AtomicBoolean(false)
-            try {
-                beforeExecute()
-                ensureConnectedLocked()
-                val curProc = process!!
-                val curPgid = shellPgid
-                val w = writer!!
-                val r = reader!!
-                val sentinel = "__GALIAIS_RFS_${UUID.randomUUID().toString().replace("-", "")}__"
-                beforeExecute()
-                if (timeoutMs > 0L) {
-                    timer = watchdog.schedule({
-                        timedOut.set(true)
+        val activeKill = AtomicReference<(() -> Unit)?>(null)
+        val interrupted = AtomicBoolean(false)
+        val onInterrupt = {
+            if (interrupted.compareAndSet(false, true)) {
+                activeKill.get()?.invoke()
+            }
+            Unit
+        }
+        handle?.checkActive()
+        handle?.attach(onInterrupt)
+        try {
+            for (attempt in 0..lastAttempt) {
+                var timer: java.util.concurrent.ScheduledFuture<*>? = null
+                val timedOut = AtomicBoolean(false)
+                var dispatched = false
+                try {
+                    handle?.checkActive()
+                    beforeExecute()
+                    ensureConnectedLocked(
+                        handshakeTimeoutMs = if (timeoutMs > 0L) minOf(HANDSHAKE_TIMEOUT_MS, maxOf(3_000L, timeoutMs)) else HANDSHAKE_TIMEOUT_MS,
+                        activeKill = activeKill,
+                        interrupted = interrupted,
+                    )
+                    val curProc = process!!
+                    val curPgid = shellPgid
+                    val w = writer!!
+                    val r = reader!!
+                    val killSession = {
                         // 同时强杀进程组并关闭管道，防止孙进程继承写端导致 r.readLine() 永久死锁在 synchronized(lock) 内
                         killPgidAsync(curPgid)
                         runCatching { curProc.destroyForcibly() }
                         runCatching { r.close() }
                         runCatching { w.close() }
-                    }, timeoutMs, TimeUnit.MILLISECONDS)
-                }
-                w.write("(\n")
-                w.write(script)
-                w.write("\n) 2>&1\n")
-                w.write("__rfs_rc=\$?\nprintf '\\n%s:%s\\n' '$sentinel' \"\$__rfs_rc\"\n")
-                w.flush()
-                val sb = StringBuilder()
-                var truncated = false
-                var rc = -1
-                while (true) {
-                    val line = r.readLine() ?: throw IllegalStateException(
-                        if (timedOut.get()) "Root 文件命令在 ${timeoutMs / 1000} 秒后超时，已重置连接"
-                        else "Root 文件服务连接意外断开",
-                    )
-                    if (line.startsWith("$sentinel:")) {
-                        rc = line.substringAfter(':').trim().toIntOrNull() ?: 1
-                        break
+                        Unit
                     }
-                    if (!truncated) {
-                        if (sb.length + line.length + 1 <= MAX_OUTPUT_CHARS) {
-                            if (sb.isNotEmpty()) sb.append('\n')
-                            sb.append(line)
-                        } else {
-                            truncated = true
+                    activeKill.set(killSession)
+                    if (interrupted.get()) {
+                        killSession()
+                        handle?.checkActive()
+                    }
+                    val sentinel = "__GALIAIS_RFS_${UUID.randomUUID().toString().replace("-", "")}__"
+                    handle?.checkActive()
+                    beforeExecute()
+                    if (timeoutMs > 0L) {
+                        timer = watchdog.schedule({
+                            timedOut.set(true)
+                            killSession()
+                        }, timeoutMs, TimeUnit.MILLISECONDS)
+                    }
+                    dispatched = true
+                    w.write("(\n")
+                    w.write(script)
+                    w.write("\n) 2>&1\n")
+                    w.write("__rfs_rc=\$?\nprintf '\\n%s:%s\\n' '$sentinel' \"\$__rfs_rc\"\n")
+                    w.flush()
+                    val sb = StringBuilder()
+                    var truncated = false
+                    var rc = -1
+                    while (true) {
+                        val line = r.readLine() ?: throw IllegalStateException(
+                            when {
+                                interrupted.get() -> "Root 操控已中断"
+                                timedOut.get() -> "Root 命令在 ${timeoutMs / 1000} 秒后超时，已重置连接"
+                                else -> "Root 常驻服务连接意外断开"
+                            },
+                        )
+                        if (line.startsWith("$sentinel:")) {
+                            rc = line.substringAfter(':').trim().toIntOrNull() ?: 1
+                            break
+                        }
+                        if (!truncated) {
+                            if (sb.length + line.length + 1 <= MAX_OUTPUT_CHARS) {
+                                if (sb.isNotEmpty()) sb.append('\n')
+                                sb.append(line)
+                            } else {
+                                truncated = true
+                            }
                         }
                     }
+                    handle?.checkActive()
+                    return ExecOutput(rc, sb.toString())
+                } catch (e: Exception) {
+                    closeLocked(syncReap = interrupted.get())
+                    if (interrupted.get()) {
+                        handle?.checkActive()
+                        throw java.util.concurrent.CancellationException("Root 操控已中断")
+                    }
+                    if (timedOut.get()) throw IllegalStateException("Root 命令在 ${timeoutMs / 1000} 秒后超时，已重置连接", e)
+                    if (attempt == lastAttempt || (dispatched && !retryOnDisconnect)) throw e
+                } finally {
+                    timer?.cancel(false)
+                    activeKill.set(null)
                 }
-                return ExecOutput(rc, sb.toString())
-            } catch (e: Exception) {
-                closeLocked()
-                if (timedOut.get()) throw IllegalStateException("Root 文件命令在 ${timeoutMs / 1000} 秒后超时，已重置连接", e)
-                if (attempt == lastAttempt) throw e
-            } finally {
-                timer?.cancel(false)
             }
+            error("Root 命令执行失败")
+        } finally {
+            handle?.detach()
         }
-        error("Root 命令执行失败")
     }
 
     /** 毫秒级列出任意 Root 目录（使用 find -exec stat {} + 批量系统调用，百项目录 ~20ms，支持空格/中文/软链断链与 SELinux）。 */
@@ -538,7 +609,7 @@ internal class RootFsDaemon(
             __leaf=${'$'}{__target##*/}
             cd -P -- "${'$'}__parent" || exit 1
             __target=./${'$'}__leaf
-            __work_path=${'$'}(mktemp -d -- ./.solbraid-edit.XXXXXXXX) || exit 1
+            __work_path=${'$'}(mktemp -d -- ./.galiais-edit.XXXXXXXX) || exit 1
             (
               trap 'rm -f -- "${'$'}__work/body" "${'$'}__work/backup"; rmdir -- "${'$'}__work_path" 2>/dev/null || true' EXIT
               __work=/proc/self/fd/7
@@ -930,6 +1001,7 @@ internal class RootFsDaemon(
             fi
         """.trimIndent()
 
+        private const val HANDSHAKE_TIMEOUT_MS = 12_000L
         private const val DEFAULT_CMD_TIMEOUT_MS = 45_000L
         private const val MAX_OUTPUT_CHARS = 4 * 1024 * 1024
         private val PROTECTED_PREFIXES = setOf("/system", "/vendor", "/product", "/odm", "/system_ext", "/apex", "/proc", "/sys", "/dev")

@@ -22,7 +22,7 @@ export async function testConversationImages() {
     assert.equal(body.contents[0].parts[0].text, prompt, "Do not mutate retry input");
     assert.equal(expanded.contents[0].parts.filter(p => p.inlineData).length, 2);
     assert.equal(expanded.contents[0].parts.find(p => p.inlineData).inlineData.data, source.base64);
-    assert.ok(expanded.contents[0].parts.filter(p => p.text).every(p => !p.text.includes("solbraid-image:")));
+    assert.ok(expanded.contents[0].parts.filter(p => p.text).every(p => !p.text.includes("galiais-image:")));
     assert.equal(expanded.contents[1].parts[0].text, prompt, "Never interpret assistant text as image references");
     assert.deepEqual(await expandSessionImageReferences(expanded, root), expanded, "Retries must not duplicate images");
     await assert.rejects(persistSessionImages(root, [{mimeType: "text/html", base64: source.base64}]));

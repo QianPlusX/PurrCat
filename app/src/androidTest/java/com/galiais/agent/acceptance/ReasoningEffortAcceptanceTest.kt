@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.view.KeyEvent
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
@@ -27,7 +26,7 @@ import java.io.ByteArrayOutputStream
 /** Uses the production Codex adapter and records outbound requests without calling a model provider. */
 @RunWith(AndroidJUnit4::class)
 class ReasoningEffortAcceptanceTest {
-    @get:Rule(order = 0) val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule(order = 0) val compose = mainScreenComposeRule()
     @get:Rule(order = 1) val evidence = object : TestWatcher() {
         override fun failed(error: Throwable, description: Description) {
             runCatching { screenshot("${description.methodName}-failure") }

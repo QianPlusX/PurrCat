@@ -42,7 +42,6 @@ import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.GaliaisMenuRow
 import com.galiais.agent.ui.GaliaisTextField
 import com.galiais.agent.ui.GitOverviewSheet
-import com.galiais.agent.ui.LivePreviewSheet
 import com.galiais.agent.ui.QrScannerDialog
 import com.galiais.agent.ui.QuickTransferQrDialog
 import com.galiais.agent.ui.galiaisTextFieldColors
@@ -112,8 +111,11 @@ internal fun FilesProOverlayHost(
     if (state.showGit) {
         GitOverviewSheet(files = legacyFiles, cwd = currentPath, onNotify = app.conversations::notify, onDismiss = { state.showGit = false; onReload() })
     }
-    if (state.showPreview) {
-        LivePreviewSheet(app = app, onDismiss = { state.showPreview = false })
+    LaunchedEffect(state.showPreview) {
+        if (state.showPreview) {
+            state.showPreview = false
+            app.openInAppBrowser()
+        }
     }
     if (state.creatingFile) {
         CreateFileDialog(
@@ -200,8 +202,7 @@ internal fun FilesProOverlayHost(
                 scope.launch {
                     try {
                         val res = withContext(Dispatchers.IO) {
-                            val target = File(dirs.first(), "received_${System.currentTimeMillis()}.bin")
-                            app.mobileServers.webServer.receiveQuickTransferFromUrl(url.trim(), target)
+                            app.mobileServers.webServer.receiveQuickTransferToDirectory(url.trim(), dirs.first())
                         }
                         app.conversations.notify("已接收 ${res.file.name} · ${formatFileSize(res.size)}")
                         onReload()
@@ -231,7 +232,7 @@ internal suspend fun triggerQuickShareFile(
         }
     }
     if (servers.webServer.port == 0) {
-        app.conversations.notify("局域网快传服务启动超时，请在 设置 → 移动服务器 中检查")
+        app.conversations.notify("局域网快传启动超时，请在「设置 → Web 与 MCP 服务」中检查")
         return
     }
     runCatching {
@@ -415,7 +416,7 @@ private fun ProSingleInputDialog(
         onDismissRequest = onDismiss,
         title = title,
         text = {
-            GaliaisTextField(value = value, onValueChange = { value = it }, label = { Text(label) }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth().imePadding())
+            GaliaisTextField(value = value, onValueChange = { value = it }, label = { Text(label) }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
         },
         confirmButton = { CompactActionButton(text = confirmLabel, primary = true, enabled = value.isNotBlank(), onClick = { val v = value.trim(); onDismiss(); onConfirm(v) }) },
         dismissButton = { CompactActionButton(text = "取消", ghost = true, onClick = onDismiss) },

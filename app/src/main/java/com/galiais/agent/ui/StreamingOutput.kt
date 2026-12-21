@@ -533,9 +533,9 @@ internal fun splitStreamingMarkdownBlocks(text: String, targetFrozenBlockChars: 
     return StreamingMarkdownSplit(frozen, tail)
 }
 
-internal const val STREAM_PENDING_FILE_LINK_URL = "solbraid-pending://file-link"
-internal const val STREAM_PENDING_WEB_LINK_URL = "solbraid-pending://web-link"
-internal const val STREAM_PENDING_IMAGE_URL = "solbraid-pending://image"
+internal const val STREAM_PENDING_FILE_LINK_URL = "galiais-pending://file-link"
+internal const val STREAM_PENDING_WEB_LINK_URL = "galiais-pending://web-link"
+internal const val STREAM_PENDING_IMAGE_URL = "galiais-pending://image"
 
 private enum class LinkDestStatus { COMPLETE, INCOMPLETE, INVALID }
 
@@ -1162,7 +1162,7 @@ internal fun rememberPacedStreamingText(
     val latestSpeed by rememberUpdatedState(speed)
     val latestSkipMarkdownDestinations by rememberUpdatedState(skipMarkdownDestinations)
     val latestStreamingHaptics by rememberUpdatedState(enableHaptics && RPrefs.streamingHaptics)
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
 
     val initialRevealed = remember(sourceId, globalOffset) {
         initialStreamReveal(fullText, streaming, StreamRevealProgressRegistry.maxRevealed(sourceId), globalOffset)
@@ -1262,7 +1262,7 @@ private data class RevealSpan(
     val startNanos: Long,
 )
 
-private const val STREAM_CURSOR_INLINE_ID = "solbraid_stream_cursor"
+private const val STREAM_CURSOR_INLINE_ID = "galiais_stream_cursor"
 private const val STREAM_INITIAL_FADE_MAX_CHARS = 16
 
 /**

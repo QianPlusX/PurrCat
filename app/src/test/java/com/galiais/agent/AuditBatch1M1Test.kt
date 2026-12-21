@@ -23,7 +23,11 @@ class AuditBatch1M1Test {
     @Test fun ordinaryLaunchChecksKernelCredentialsBeforeExec() {
         val script = File(repo, "runtime/run-linux.sh").readText()
         assertFalse(script.contains("/bin/setpriv"))
-        assertTrue(script.contains("cmd package path com.galiais.agent"))
+        assertFalse(script.contains("cmd package path com.galiais.agent"))
+        val identity = script.indexOf(". \"\$script_dir/host-identity.sh\"")
+        val apkLookup = script.indexOf("/system/bin/cmd package path --user \"\$user_id\" \"\$PKG\"")
+        assertTrue(identity >= 0 && apkLookup > identity)
+        assertTrue(script.indexOf("payload=\"\$(dirname \"\$apk\")/lib/\$abi/libpayload_rootfs.so\"") > apkLookup)
         val operations = listOf("syscall(\$prctl", "chroot(\$root)", "syscall(\$setgroups",
             "syscall(\$setresgid", "syscall(\$setresuid", "die \"credential mismatch\"", "exec {\$ARGV[0]}")
         val offsets = operations.map { script.indexOf(it) }
@@ -47,7 +51,7 @@ class AuditBatch1M1Test {
         """.trimIndent()
         fun checkLaunch(user: String, uid: String, expectedOutput: String) {
             val builder = ProcessBuilder("sh", "-c", script).redirectErrorStream(true)
-            builder.environment()["SOLBRAID_TARGET_USER"] = user
+            builder.environment()["GALIAIS_TARGET_USER"] = user
             builder.environment()["GALIAIS_ENV_UID"] = uid
             val proc = builder.start()
             val output = proc.inputStream.bufferedReader().use { it.readText().trim() }

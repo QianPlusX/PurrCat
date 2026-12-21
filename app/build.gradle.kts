@@ -16,6 +16,7 @@ abstract class RuntimeAssetsTask : DefaultTask() {
     @get:InputFile abstract val generator: RegularFileProperty
     @get:InputFile abstract val helper: RegularFileProperty
     @get:InputDirectory abstract val runtime: DirectoryProperty
+    @get:Input abstract val abis: Property<String>
     @get:InputDirectory abstract val pcAgentNative: DirectoryProperty
     @get:InputFile abstract val officialPlan: RegularFileProperty
     @get:InputFiles abstract val terminalArchives: ConfigurableFileCollection
@@ -25,16 +26,17 @@ abstract class RuntimeAssetsTask : DefaultTask() {
     @TaskAction fun generate() {
         val nodeCmd = if (System.getProperty("os.name").lowercase().contains("win")) "node.exe" else "node"
         operations.exec {
-            commandLine(nodeCmd, generator.get().asFile, runtime.get().asFile, officialPlan.get().asFile.parentFile, outputDirectory.get().asFile)
+            commandLine(nodeCmd, generator.get().asFile, runtime.get().asFile, officialPlan.get().asFile.parentFile, outputDirectory.get().asFile, abis.get())
         }
     }
 }
 
 /** 将离线 Ubuntu 24.04 根系统与共享工具 按 ABI 打包进分包 APK 的 jniLibs。 */
-val requestedAbis = (findProperty("solbraidAbis") as? String)
+val requestedAbis = (findProperty("galiaisAbis") as? String)
     ?.split(",")
     ?.map { it.trim() }
     ?.filter { it.isNotEmpty() }
+    ?.distinct()
     ?.takeIf { it.isNotEmpty() }
     ?: listOf("arm64-v8a", "x86_64")
 
@@ -95,6 +97,7 @@ val prepareRuntimeAssets by tasks.registering(RuntimeAssetsTask::class) {
     generator.set(rootProject.layout.projectDirectory.file("tools/runtime-assets.cjs"))
     helper.set(rootProject.layout.projectDirectory.file("tools/component-manifest.cjs"))
     runtime.set(rootProject.layout.projectDirectory.dir("runtime"))
+    abis.set(requestedAbis.joinToString(","))
     pcAgentNative.set(rootProject.layout.projectDirectory.dir("pc-agent-native"))
     officialPlan.set(rootProject.layout.projectDirectory.file("downloads/runtime/$planArchive"))
     terminalArchives.from((componentConfig["terminal"] as? List<*>)?.map { raw ->
@@ -125,10 +128,10 @@ val prepareOfflineBundle by tasks.registering(OfflineBundleTask::class) {
     outputDirectory.set(layout.buildDirectory.dir("generated/offlineJniLibs"))
 }
 
-val deviceAcceptance = providers.gradleProperty("solbraidDeviceAcceptance").orNull == "true"
-val designTools = deviceAcceptance || providers.gradleProperty("solbraidDesignTools").orNull == "true"
-val debuggable = providers.gradleProperty("solbraidDebuggable").orNull == "true"
-val debugR8 = providers.gradleProperty("solbraidR8").orNull?.toBooleanStrictOrNull()
+val deviceAcceptance = providers.gradleProperty("galiaisDeviceAcceptance").orNull == "true"
+val designTools = deviceAcceptance || providers.gradleProperty("galiaisDesignTools").orNull == "true"
+val debuggable = providers.gradleProperty("galiaisDebuggable").orNull == "true"
+val debugR8 = providers.gradleProperty("galiaisR8").orNull?.toBooleanStrictOrNull()
     ?: (!designTools && !debuggable)
 
 android {
@@ -139,14 +142,15 @@ android {
         minSdk = 28
         targetSdk = 35
         val appName = rootProject.name
+        manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel"
         buildConfigField("String", "APP_NAME", groovy.json.JsonOutput.toJson(appName))
         resValue("string", "app_name", appName)
         resValue("string", "runtime_tile_label", "$appName 环境")
         resValue("string", "mobile_control_label", "$appName 手机操控")
         resValue("string", "notification_listener_label", "$appName 通知读取与回复")
         buildConfigField("boolean", "DESIGN_TOOLS", "false")
-        versionCode = 17
-        versionName = "1.0.7"
+        versionCode = 20
+        versionName = "1.1.0"
         testInstrumentationRunner = "com.galiais.agent.acceptance.DeviceAcceptanceRunner"
         val engines = componentConfig["engines"] as Map<*, *>
         for (id in listOf("codex", "claude", "antigravity")) {
@@ -193,12 +197,14 @@ android {
             buildConfigField("boolean", "DESIGN_TOOLS", designTools.toString())
             if (deviceAcceptance) {
                 applicationIdSuffix = ".acceptance"
+                manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel.acceptance"
             } else if (designTools) {
                 applicationIdSuffix = ".design"
+                manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel.design"
             }
             // 普通安装包按实际调用裁剪。开发调试和设备验收默认保留完整代码。
-            val selfBuildAot = providers.gradleProperty("solbraidAot").orNull?.toBooleanStrictOrNull()
-                ?: (providers.gradleProperty("solbraidSigningProperties").orNull?.isNotBlank() == true && !debuggable)
+            val selfBuildAot = providers.gradleProperty("galiaisAot").orNull?.toBooleanStrictOrNull()
+                ?: (providers.gradleProperty("galiaisSigningProperties").orNull?.isNotBlank() == true && !debuggable)
             if (selfBuildAot || debugR8) isDebuggable = false
             if (debugR8) {
                 isMinifyEnabled = true
@@ -215,7 +221,7 @@ android {
     }
     lint {
         // 本机自构建开启 AOT/R8 时会设置 isDebuggable=false，关闭自动 lintVital 避免本地打包额外耗时 1~2 分钟；
-        // 发布/CI 仍可显式执行 ./gradlew :app:lintVitalRelease 或 :app:lint。
+        // 发布/CI 仍可显式执行 ./gradlew :app:lintRelease 或 :app:lint。
         checkReleaseBuilds = false
     }
     // Also cover the default debug keystore and locally configured self-builds.
@@ -224,9 +230,9 @@ android {
         enableV2Signing = true
         enableV3Signing = true
     }
-    // Debug 与正式 Release 签名解耦：
-    // - Debug 继续使用 signing.properties（与现有开发测试环境非破坏兼容）；
-    // - Release 强制要求独立高强度正式证书（release-signing.properties / SOLBRAID_RELEASE_SIGNING_PROPERTIES），严禁使用 androiddebugkey 或默认密码 android。
+    // 默认统一使用正式发布签名证书（release-signing.properties / GALIAIS_RELEASE_SIGNING_PROPERTIES）：
+    // - Debug 优先复用正式发布签名（无正式签名时再回退 signing.properties / self-build-signing.properties）；
+    // - Release 强制要求独立高强度正式证书，严禁使用 androiddebugkey 或默认密码 android。
     fun loadSigningSpec(signingFile: File, rejectDebugKey: Boolean): Map<String, Any> {
         val values = Properties().apply { signingFile.reader(Charsets.UTF_8).use { load(it) } }
         fun requiredValue(name: String): String = values.getProperty(name)?.takeIf { it.isNotBlank() }
@@ -252,20 +258,24 @@ android {
         return mapOf("storeFile" to keyFile, "storePassword" to storePass, "keyAlias" to alias, "keyPassword" to keyPass)
     }
 
-    val explicitSigningProp = providers.gradleProperty("solbraidSigningProperties").orNull?.takeIf { it.isNotBlank() }
+    val userHome = providers.systemProperty("user.home").orNull
+    val explicitSigningProp = providers.gradleProperty("galiaisSigningProperties").orNull?.takeIf { it.isNotBlank() }
     val resolvedDebugSigningFile: File? = when {
         explicitSigningProp != null -> rootProject.file(explicitSigningProp).also {
             require(it.isFile) { "未找到自构建签名配置文件：$explicitSigningProp" }
         }
         else -> listOfNotNull(
-            System.getenv("SOLBRAID_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
+            providers.environmentVariable("GALIAIS_SIGNING_PROPERTIES").orNull?.takeIf { it.isNotBlank() }?.let(::File),
+            providers.environmentVariable("GALIAIS_RELEASE_SIGNING_PROPERTIES").orNull?.takeIf { it.isNotBlank() }?.let(::File),
+            rootProject.file("release-signing.properties"),
+            userHome?.let { File(it, ".galiais/release-signing.properties") },
             rootProject.file("signing.properties"),
-            File(System.getProperty("user.home"), ".galiais/self-build-signing.properties"),
+            userHome?.let { File(it, ".galiais/self-build-signing.properties") },
         ).firstOrNull { it.isFile }
     }
     resolvedDebugSigningFile?.let { signingFile ->
         val spec = loadSigningSpec(signingFile, rejectDebugKey = false)
-        val debugSign = signingConfigs.create("solbraidDebug") {
+        val debugSign = signingConfigs.create("galiaisDebug") {
             storeFile = spec["storeFile"] as File
             storePassword = spec["storePassword"] as String
             keyAlias = spec["keyAlias"] as String
@@ -274,15 +284,15 @@ android {
         buildTypes.getByName("debug").signingConfig = debugSign
     }
 
-    val explicitReleaseProp = providers.gradleProperty("solbraidReleaseSigningProperties").orNull?.takeIf { it.isNotBlank() }
+    val explicitReleaseProp = providers.gradleProperty("galiaisReleaseSigningProperties").orNull?.takeIf { it.isNotBlank() }
     val dedicatedReleaseSigningFile: File? = when {
         explicitReleaseProp != null -> rootProject.file(explicitReleaseProp).also {
             require(it.isFile) { "未找到正式发布签名配置文件：$explicitReleaseProp" }
         }
         else -> listOfNotNull(
-            System.getenv("SOLBRAID_RELEASE_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
+            providers.environmentVariable("GALIAIS_RELEASE_SIGNING_PROPERTIES").orNull?.takeIf { it.isNotBlank() }?.let(::File),
             rootProject.file("release-signing.properties"),
-            File(System.getProperty("user.home"), ".galiais/release-signing.properties"),
+            userHome?.let { File(it, ".galiais/release-signing.properties") },
         ).firstOrNull { it.isFile }
     }
     val buildingRelease = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
@@ -290,7 +300,7 @@ android {
         ?: if (buildingRelease) explicitSigningProp?.let { rootProject.file(it) }?.takeIf { it.isFile } else null
     if (resolvedReleaseSigningFile != null) {
         val spec = loadSigningSpec(resolvedReleaseSigningFile, rejectDebugKey = true)
-        val releaseSign = signingConfigs.create("solbraidRelease") {
+        val releaseSign = signingConfigs.create("galiaisRelease") {
             storeFile = spec["storeFile"] as File
             storePassword = spec["storePassword"] as String
             keyAlias = spec["keyAlias"] as String
@@ -298,7 +308,7 @@ android {
         }
         buildTypes.getByName("release").signingConfig = releaseSign
     } else if (buildingRelease) {
-        error("正式 Release 构建缺少独立签名配置 release-signing.properties（或环境变量 SOLBRAID_RELEASE_SIGNING_PROPERTIES）")
+        error("正式 Release 构建缺少独立签名配置 release-signing.properties（或环境变量 GALIAIS_RELEASE_SIGNING_PROPERTIES）")
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
@@ -310,22 +320,20 @@ android {
 tasks.matching { it.name == "compileReleaseKotlin" }.configureEach {
     mustRunAfter("compileDebugKotlin", "compileDebugUnitTestKotlin")
 }
+// 避免 Release R8 与单元测试争抢 CPU/Swap 导致计时测试抖动，测试失败也能在 R8 前快速中止。
+tasks.matching { it.name == "minifyReleaseWithR8" }.configureEach {
+    mustRunAfter("testReleaseUnitTest")
+}
 
 // Contract tests also read files that do not appear on the test classpath.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    // 多核本机并行执行单元测试类（上限 2 个 worker，避免挤压 ARM64 内存与 Swap）。
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 2)
     inputs.files(
         rootProject.file("app/build.gradle.kts"),
-        rootProject.file("runtime/components.json"),
-        rootProject.file("runtime/claude-host.mjs"),
-        rootProject.file("runtime/chroot-keepalive.sh"),
-        rootProject.file("runtime/run-linux.sh"),
-        rootProject.file("runtime/run-proot.sh"),
-        rootProject.file("runtime/self-build-apk.sh"),
-        rootProject.file("runtime/self-update-watchdog.sh"),
         rootProject.file("tools/verify-runtime-package.cjs"),
-        rootProject.file("docs/design/component-registry.json"),
-        rootProject.file("docs/design/SOLBRAID_UI_SPEC.md"),
-        rootProject.file("docs/design/UI_ECOSYSTEM_BENCHMARK.md"),
+        fileTree(rootProject.file("runtime")),
+        fileTree(rootProject.file("docs/design")),
         fileTree("src") {
             include("main/java/**/*.kt", "androidTest/java/**/*.kt")
             include("main/AndroidManifest.xml", "main/assets/themes/*.jpg")
@@ -350,6 +358,8 @@ androidComponents.onVariants { variant ->
 }
 
 dependencies {
+    implementation(project(":sol-core"))
+    implementation(project(":panel-protocol"))
     val composeBom = platform("androidx.compose:compose-bom:2026.06.01")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")

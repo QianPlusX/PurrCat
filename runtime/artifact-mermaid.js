@@ -1,4 +1,4 @@
-// Solbraid Complete Offline Mermaid-to-SVG Renderer
+// Galiais Complete Offline Mermaid-to-SVG Renderer
 // Supports: Flowchart/Graph (with Subgraphs, styles, CJK width), Sequence (alt/loop/opt/Note),
 // Class Diagram, ER Diagram, State Diagram, Gantt Chart, Mindmap, Pie, XYChart.
 (function (global) {
@@ -1068,5 +1068,5 @@
     return renderFlowchart(src, dark);
   }
 
-  global.SolbraidMermaid = {render, sanitizeGeneratedSvg, sanitizeCssColor};
+  global.GaliaisMermaid = {render, sanitizeGeneratedSvg, sanitizeCssColor};
 })(window);

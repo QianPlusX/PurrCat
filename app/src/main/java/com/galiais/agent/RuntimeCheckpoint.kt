@@ -34,6 +34,7 @@ internal class RuntimeCheckpoint(private val context: Context, private val mode:
     private val manifestName = "package-manifest.json"
     private val candidate by lazy { ZipFile(context.applicationInfo.sourceDir).use(::packageIdentity) }
     private val healthy get() = prefs.getString("healthy", null)
+    internal val hasHealthyBaseline get() = healthy != null
     val changed get() = healthy != null && healthy != candidate
     val useBaseline get() = changed && prefs.getString("rejected", null) == candidate
 

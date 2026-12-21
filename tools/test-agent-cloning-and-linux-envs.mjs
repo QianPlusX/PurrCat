@@ -6,16 +6,18 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {readLaunchControlSync, readAgentControlProfileSync, buildCodexLaunchArgs, applyCodexRpcOverrides} from "../runtime/agent-control.mjs";
+import {createAgentConfigStore} from "../runtime/agent-config.mjs";
 import * as profileMgr from "../runtime/profile-manager.mjs";
 import * as distroOps from "../runtime/distro-ops.mjs";
 import * as ociPull from "../runtime/oci-pull.mjs";
 import {syncProfileExtensions} from "../runtime/extension-sync.mjs";
 import {getAgentCredentialFiles} from "../runtime/account-pool.mjs";
 
-const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-clone-test-"));
+const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-clone-test-"));
 const baseHome = path.join(tmpRoot, "home");
 const profilesRoot = path.join(tmpRoot, "profiles");
-process.env.SOLBRAID_PROFILES_ROOT = profilesRoot;
+process.env.GALIAIS_PROFILES_ROOT = profilesRoot;
 
 let passed = 0;
 async function test(name, fn) {
@@ -47,7 +49,7 @@ try {
     cwd: "/home/agent/workspace",
     updatedAt: Date.now(),
     messages: [
-      {id: "u1", role: "user", text: "请帮我设计多 Linux 环境管理方案", ts: 1000},
+      {id: "u1", role: "user", text: "请帮我设计Linux 管理方案", ts: 1000},
       {id: "a1", role: "assistant", text: "建议采用 Root chroot + PRoot 统一抽象与短 ID 目录。", ts: 2000},
     ],
   };
@@ -151,7 +153,66 @@ try {
       profilesRoot,
     });
     assert.equal(bridgeCopy.actualMode, "context_bridge");
-    assert.ok(bridgeCopy.bridgePrompt.includes("多 Linux 环境管理方案"));
+    assert.ok(bridgeCopy.bridgePrompt.includes("Linux 管理方案"));
+  });
+
+  await test("会话复制只检查所用引擎，拒绝被替换的会话目录", async () => {
+    const args = {sourceBaseEngineId:"antigravity", sourceSessionId:srcAgySid,
+      targetBaseEngineId:"codex", targetProfileId:"cx_iso01", mode:"context_bridge", baseHome, profilesRoot};
+    const alias = path.join(baseHome, ".claude/projects");
+    const sessions = path.join(baseHome, ".galiais/agent-sessions/antigravity");
+    const withAlias = async (dir, fn) => {
+      await fs.rename(dir, dir + "-original");
+      try {
+        await fs.symlink(dir + "-original", dir);
+        await fn();
+      } finally { await fs.unlink(dir); await fs.rename(dir + "-original",dir); }
+    };
+    await withAlias(alias, async () => {
+      assert.equal((await profileMgr.copySessionAcrossProfiles(args)).actualMode, "context_bridge");
+    });
+    await withAlias(sessions, () => assert.rejects(profileMgr.copySessionAcrossProfiles(args)));
+  });
+
+  if (process.platform === "linux") await test("PRoot 只为主环境挂载分身，独立环境保留已选共享目录", async () => {
+    const {execFileSync} = await import("node:child_process");
+    const {fileURLToPath} = await import("node:url");
+    const base = path.join(tmpRoot,"launcher");
+    const nlib = path.join(base,"nlib");
+    const child = path.join(base,"lx/lxtest");
+    const main = path.join(base,"linux-proot");
+    for (const dir of [nlib,child,main,path.join(base,"proot-guest"),path.join(base,"proot-archives")]) {
+      await fs.mkdir(dir,{recursive:true});
+    }
+    for (const root of [main,child]) await fs.writeFile(path.join(root,".galiais-ready"),"1");
+    for (const file of ["libproot.so","libproot-loader.so","libbin_node.so"]) {
+      await fs.writeFile(path.join(nlib,file), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",{mode:0o700});
+    }
+    const run = (id, root, extra = {}) => execFileSync("sh",
+      [fileURLToPath(new URL("../runtime/run-proot.sh",import.meta.url)), "/bin/true"], {
+        env:{PATH:process.env.PATH,HOME:baseHome,GALIAIS_APP_FILES:base,GALIAIS_APP_CACHE:base,
+          GALIAIS_NATIVE_LIB:nlib,GALIAIS_ENV_ROOT:root,GALIAIS_ENV_ID:id,GALIAIS_PROOT_NO_SECCOMP:"1",...extra},
+        encoding:"utf8",stdio:["ignore","pipe","pipe"],
+      }).split("\n");
+    const list = path.join(base,"lx-mounts-lxtest.list");
+    await fs.writeFile(list,baseHome + "|/mnt/code|rw\n");
+    const args = run("lxtest",child);
+    assert.ok(args.includes(baseHome + ":/mnt/code"));
+    const profiles = path.join(base,"ap") + ":/opt/galiais-profiles";
+    assert.ok(!args.includes(profiles));
+    assert.ok(run("default",main).includes(profiles));
+    assert.ok(!run("lxtest",child,{GALIAIS_PACKAGE_ADMIN:"1"}).includes(baseHome + ":/mnt/code"));
+    await fs.writeFile(list,baseHome + "|/opt/galiais-profiles|rw\n");
+    assert.throws(() => run("lxtest", child));
+    assert.throws(() => run("lxother",child));
+    await fs.writeFile(list,baseHome + "|/mnt/code|rw\n");
+    const wrapper = path.join(child,"opt/galiais-codex/usr/lib/chatgpt/resources/galiais");
+    const sentinel = path.join(base,"sentinel");
+    await fs.writeFile(sentinel,"untouched");
+    await fs.unlink(wrapper);
+    await fs.symlink(sentinel,wrapper);
+    assert.throws(() => run("lxtest",child));
+    assert.equal(await fs.readFile(sentinel,"utf8"),"untouched");
   });
 
   await test("5. OCI 镜像解析与多架构选择", async () => {
@@ -299,7 +360,7 @@ try {
 
     // 导出备份并向全新空目录恢复
     const backup = store.exportPoolBackup("antigravity");
-    assert.equal(backup.schema, "solbraid.accounts.backup.v1");
+    assert.equal(backup.schema, "galiais.accounts.backup.v1");
     assert.equal(backup.totalSlots, 2);
     const freshHome = path.join(tmpRoot, "acct-fresh");
     const freshStore = new AccountPoolStore({home: freshHome});
@@ -318,6 +379,143 @@ try {
     const codexImp = store.importPoolBackup("sk-test-1234567890abcdef", {agentId: "codex", alias: "OpenAI Key"});
     assert.equal(codexImp.ok, true);
     assert.equal(store.reconcileAgent("codex").accounts[0].authMode, "apiKey");
+  });
+
+  const clone = (profileId, options = {}, sourceProfileId) => profileMgr.cloneAgentProfile({
+    baseEngineId: "codex", profileId, options, sourceProfileId, baseHome, profilesRoot,
+  });
+  await test("拒绝丢失、错配或越界的克隆来源，失败不留目录", async () => {
+    for (const source of ["cx_missing", "ag_iso03", "pi"]) {
+      await assert.rejects(clone("cx_new", {}, source));
+      await assert.rejects(fs.access(path.join(profilesRoot, "cx_new")), {code: "ENOENT"});
+    }
+    await assert.rejects(clone("pi_wrong"));
+    await assert.rejects(profileMgr.deleteAgentProfile({profileId: "unrelated", profilesRoot}));
+    const skills = path.join(baseHome, ".codex", "skills");
+    await fs.mkdir(skills);
+    await fs.symlink(path.join(baseHome, ".claude"), path.join(skills, "external"));
+    await assert.rejects(clone("cx_links"));
+    await assert.rejects(fs.access(path.join(profilesRoot, "cx_links")), {code: "ENOENT"});
+    await fs.unlink(path.join(skills, "external"));
+    const managed = path.join(baseHome, ".galiais/extensions/skills/demo");
+    await fs.mkdir(managed, {recursive: true});
+    await fs.writeFile(path.join(managed, "SKILL.md"), "managed");
+    await fs.symlink(managed, path.join(skills, "galiais-demo"));
+    await clone("cx_skills");
+    const copy = path.join(profilesRoot, "cx_skills/codex/skills/galiais-demo");
+    assert.ok((await fs.lstat(copy)).isDirectory());
+    assert.equal(await fs.readFile(path.join(copy, "SKILL.md"), "utf8"), "managed");
+  });
+
+  await test("配置、扩展、指令、环境变量与登录凭据按开关独立复制", async () => {
+    const read = file => fs.readFile(path.join(profilesRoot, file), "utf8");
+    await fs.writeFile(path.join(baseHome, ".codex/config.toml"), baseCodexCfg +
+      'developer_instructions = "private"\n[mcp_servers.demo]\ncommand = "my-server"\n');
+    await fs.writeFile(path.join(baseHome, ".codex/auth.json"), '{"token":"secret"}');
+    await fs.writeFile(path.join(baseHome, ".codex/AGENTS.md"), "private");
+    await clone("cx_plain", {copyExtensions:false, copySystemPrompt:false, copyAuth:"false"});
+    const cfg = await read("cx_plain/codex/config.toml");
+    assert.match(cfg, /gpt-5/);
+    assert.doesNotMatch(cfg, /my-server|private/);
+    for (const f of ["auth.json","AGENTS.md"]) await assert.rejects(read("cx_plain/codex/" + f), {code:"ENOENT"});
+    await clone("cx_ext", {copyConfig:false, copyExtensions:true, copySystemPrompt:true});
+    assert.match(await read("cx_ext/codex/config.toml"), /my-server/);
+    assert.doesNotMatch(await read("cx_ext/codex/config.toml"), /gpt-5/);
+    assert.equal(await read("cx_ext/codex/AGENTS.md"), "private");
+    await fs.writeFile(path.join(baseHome, ".claude/settings.json"), JSON.stringify({theme:"dark",env:{API_KEY:"secret"},hooks:{}}));
+    await fs.writeFile(path.join(baseHome, ".claude.json"), JSON.stringify({oauthAccount:{name:"private"},projects:{history:"private"},mcpServers:{demo:{}}}));
+    await profileMgr.cloneAgentProfile({baseEngineId:"claude", profileId:"cc_plain", baseHome, profilesRoot, options:{copyEnvVars:false}});
+    assert.deepEqual(JSON.parse(await read("cc_plain/claude/settings.json")), {theme:"dark",hooks:{}});
+    assert.deepEqual(JSON.parse(await read("cc_plain/claude/.claude.json")), {mcpServers:{demo:{}}});
+    await fs.mkdir(path.join(baseHome, ".pi/agent"), {recursive:true});
+    await fs.writeFile(path.join(baseHome, ".pi/agent/SYSTEM.md"), "private");
+    await fs.writeFile(path.join(baseHome, ".pi/agent/mcp.json"), "{}");
+    await profileMgr.cloneAgentProfile({baseEngineId:"pi", profileId:"pi_plain", baseHome, profilesRoot, options:{copyExtensions:false,copySystemPrompt:false}});
+    for (const f of ["SYSTEM.md","mcp.json"]) await assert.rejects(read("pi_plain/pi/" + f), {code:"ENOENT"});
+  });
+
+  await test("软件包操作拒绝无效参数，清理缓存不卸载软件", async () => {
+    for (const pkgs of [[], ["-y"], ["libc6:arm64"], ["bash+"], ["foo",""]]) {
+      assert.throws(() => distroOps.buildPackageCommand("apt","remove",pkgs));
+    }
+    assert.doesNotMatch(JSON.stringify(distroOps.buildPackageCommand("apt", "clean")), /autoremove/);
+  });
+
+  await test("同步仅移除本分身仍由应用管理的服务，拒绝目录链接", async () => {
+    const profilePaths = profileMgr.resolveProfilePaths("pi_plain", {baseHome, profilesRoot});
+    const file = path.join(profilePaths.piAgentDir, "mcp.json");
+    const sync = mcpServers => syncProfileExtensions({baseEngineId:"pi", profilePaths, registry:{mcpServers}});
+    const mcp = id => ({id, name:id, command:"demo", enabled:true});
+    await fs.writeFile(file, JSON.stringify({mcpServers:{personal:{command:"mine"}}}));
+    await sync([mcp("demo"),mcp("edited"),mcp("personal")]);
+    const data = JSON.parse(await fs.readFile(file, "utf8"));
+    assert.equal(data.mcpServers.personal.command,"mine");
+    assert.equal(data.mcpServers.demo.command,"demo");
+    data.mcpServers.edited.command = "changed";
+    await fs.writeFile(file, JSON.stringify(data));
+    await sync([{...mcp("demo"),enabled:false}]);
+    const next = JSON.parse(await fs.readFile(file, "utf8"));
+    assert.equal(next.mcpServers.edited.command,"changed");
+    assert.equal(next.mcpServers.personal.command,"mine");
+    assert.equal(next.mcpServers.demo,undefined);
+    await fs.writeFile(file, "{broken");
+    await assert.rejects(sync([]));
+    assert.equal(await fs.readFile(file,"utf8"),"{broken");
+    await fs.rename(profilePaths.piAgentDir,profilePaths.piAgentDir + "-old");
+    await fs.symlink(path.join(baseHome,".pi/agent"),profilePaths.piAgentDir);
+    await assert.rejects(sync([mcp("demo")]));
+    assert.equal(await fs.readFile(path.join(baseHome,".pi/agent/mcp.json"),"utf8"),"{}");
+  });
+
+  await test("服务并发启动复用同一进程，停止后退出，失败不留注册项", async () => {
+    const supervisor = distroOps.createServiceSupervisor(path.join(tmpRoot,"services"));
+    const svc = {id:"demo", command:"exec sleep 20", cwd:baseHome};
+    const results = await Promise.all([supervisor.startService(svc),supervisor.startService(svc)]);
+    try {
+      assert.equal(results[0].pid,results[1].pid);
+      assert.equal(supervisor.listServices().length,1);
+      assert.equal((await supervisor.stopService(svc.id)).stopped,true);
+      assert.throws(() => process.kill(results[0].pid,0), {code:"ESRCH"});
+      await assert.rejects(supervisor.startService({...svc,cwd:path.join(tmpRoot,"missing")}));
+      assert.equal(supervisor.listServices().length,0);
+    } finally {
+      for (const pid of new Set(results.map(r=>r.pid))) {
+        try { process.kill(pid,"SIGTERM"); } catch {}
+      }
+    }
+  });
+
+  await test("启动设置变更只更新当前分身的重启指纹，兼容旧 Claude 分身", async () => {
+    const store = createAgentConfigStore(baseHome,{profilesRoot});
+    const id = "cx_plain";
+    const args = {agentId:id};
+    const before = await store.revision(args);
+    const sibling = await store.revision({agentId:"cx_skills"});
+    const file = path.join(profilesRoot,id,"profile.launch.json");
+    await fs.writeFile(file,JSON.stringify({id,systemPromptPrefix:"new prompt"}));
+    const after = await store.revision(args);
+    assert.notEqual(after.startup,before.startup);
+    assert.equal(after.mcp,before.mcp);
+    assert.equal((await store.revision({agentId:"cx_skills"})).startup,sibling.startup);
+    await profileMgr.cloneAgentProfile({baseEngineId:"claude",profileId:"cl_legacy",baseHome,profilesRoot,options:{copyConfig:false,copyExtensions:false}});
+    assert.ok((await store.revision({agentId:"cl_legacy"})).startup);
+  });
+
+  await test("分身启动参数和系统指令传入实际 RPC，独立于基础配置和其他分身", async () => {
+    const id = "cx_plain";
+    const file = path.join(profilesRoot,id,"profile.launch.json");
+    await fs.writeFile(file, JSON.stringify({id, systemPromptPrefix:"private prompt", extraEnv:{LAB:"one"}, extraCliArgs:["--verbose"]}));
+    const options = {home:baseHome};
+    const launch = readLaunchControlSync(id,options);
+    assert.equal(launch.runtime.extraEnv.LAB,"one");
+    assert.ok(buildCodexLaunchArgs(["app-server"],launch).includes("--verbose"));
+    const request = applyCodexRpcOverrides({method:"thread/start",params:{}},launch,{home:baseHome,agentId:id});
+    assert.match(request.params.developerInstructions,/private prompt/);
+    assert.equal(readAgentControlProfileSync(id,options).enabled,false);
+    assert.equal(readLaunchControlSync("codex",options).enabled,false);
+    assert.equal(readLaunchControlSync("cx_skills",options).enabled,false);
+    await fs.writeFile(file, JSON.stringify({id:"cx_skills"}));
+    assert.throws(()=>readLaunchControlSync(id,options));
   });
 
   console.log(`\nALL ${passed} TESTS PASSED!`);

@@ -167,6 +167,7 @@ class DebugToolboxRepository(private val app: GaliaisApplication) {
     fun logSourcesFor(target: DebugTarget): List<Pair<String, String>> = when (target.kind) {
         DebugTargetKind.ANDROID_HOST -> listOf(
             "app_logcat" to "本应用 Logcat",
+            "crash_reports" to "崩溃与退出报告",
             "system_logcat" to "全系统 Logcat",
             "crash_logcat" to "崩溃缓冲",
             "dmesg" to "内核 dmesg",
@@ -174,6 +175,8 @@ class DebugToolboxRepository(private val app: GaliaisApplication) {
         DebugTargetKind.LINUX_VM -> listOf(
             "agent-hub" to "Agent Hub",
             "gateway" to "协议网关",
+            "guest-mux" to "Guest Mux",
+            "claude-host" to "Claude 宿主",
             "self-build" to "本机构建",
             "plugin" to "插件内核",
         )

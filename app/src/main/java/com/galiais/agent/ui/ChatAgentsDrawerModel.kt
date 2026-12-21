@@ -5,6 +5,7 @@ import com.galiais.agent.engine.ActiveDelegationInfo
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationParentKind
 import com.galiais.agent.engine.ConversationState
+import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.SubagentInspectTarget
@@ -17,6 +18,8 @@ internal enum class NativeSubagentSource(val label: String) {
     CLAUDE("Claude 子代理"),
     CODEX("Codex 子代理"),
     ANTIGRAVITY("Antigravity 子代理"),
+    OMP("OMP 子代理"),
+    OPENCODE("OpenCode 子代理"),
     GENERIC("原生子代理"),
 }
 
@@ -62,7 +65,11 @@ internal data class SessionAgentsDrawerSnapshot(
 }
 
 private val AGENT_HINT_ID_RE = Regex(
-    """(?:agentId|agent_id|subagentId|subagent_id|conversationId|conversation_id|agentThreadId|agent_thread_id|threadId|thread_id)["']?\s*[:=]\s*["']?([A-Za-z0-9._-]{4,128})""",
+    """(?:agentId|agent_id|subagentId|subagent_id|conversationId|conversation_id|agentThreadId|agent_thread_id|threadId|thread_id|sessionId|session_id|jobId|job_id)["']?\s*[:=]\s*["']?([A-Za-z0-9._-]{4,128})""",
+    RegexOption.IGNORE_CASE,
+)
+private val SPAWNED_SUBAGENT_JOB_RE = Regex(
+    """Spawned agent\s+`([^`]{1,128})`""",
     RegexOption.IGNORE_CASE,
 )
 private val BARE_UUID_OR_THREAD_ID_RE = Regex("""^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^[A-Za-z0-9_-]{12,64}$""", RegexOption.IGNORE_CASE)
@@ -78,7 +85,7 @@ private val NON_EXEC_SUBAGENT_TOOLS = setOf(
     "remove_subagent",
 )
 
-private val SOLBRAID_DELEGATE_TOOLS = setOf(
+private val GALIAIS_DELEGATE_TOOLS = setOf(
     "delegate_to_agent",
     "delegate_to_codex",
     "delegate_to_claude",
@@ -90,7 +97,7 @@ internal fun isInspectableSubagentToolCall(item: TimelineItem.ToolCall): Boolean
     val clean = item.name.trim().removePrefix("Run ").trim()
     val lower = clean.lowercase()
     if (lower.isEmpty()) return false
-    if (lower in SOLBRAID_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
+    if (lower in GALIAIS_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
     if (lower in NON_EXEC_SUBAGENT_TOOLS) return false
     if (lower == "send_message") return extractSubagentHintId(item) != null
     return isNativeSubagentToolCall(item) || lower == "subagenthandback" || lower == "subagent_handback"
@@ -149,6 +156,10 @@ internal fun extractSubagentHintId(item: TimelineItem.ToolCall): String? {
     AGENT_HINT_ID_RE.find(item.input)?.groupValues?.getOrNull(1)
         ?.takeIf(String::isValidRemoteSubagentId)?.let { return it }
 
+    // OMP task 工具在结果正文中返回 "Spawned agent `MarketReview` (job `MarketReview`)"。
+    SPAWNED_SUBAGENT_JOB_RE.find(item.result.orEmpty())?.groupValues?.getOrNull(1)
+        ?.trim()?.takeIf(String::isValidRemoteSubagentId)?.let { return it }
+
     // Codex subAgentActivity 将裸 UUID / 线程 ID 放在 result 中
     val trimmedResult = item.result?.trim().orEmpty()
     if (trimmedResult.isNotEmpty() && BARE_UUID_OR_THREAD_ID_RE.matches(trimmedResult) && trimmedResult.isValidRemoteSubagentId()) {
@@ -163,7 +174,7 @@ internal fun extractSubagentHintId(item: TimelineItem.ToolCall): String? {
 internal fun buildToolCallFallbackTranscript(item: TimelineItem.ToolCall): List<SubagentMessageEntry> {
     val obj = parseToolCallJsonObject(item.input)
     val entries = mutableListOf<SubagentMessageEntry>()
-    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "agent_type", "name")
+    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "agent_type", "name", "agent")
     val desc = obj?.cleanStringValue("Description", "description", "title", "brief")
     val prompt = obj?.cleanStringValue("Prompt", "prompt", "Task", "task", "Message", "message")
     val model = obj?.cleanStringValue("model", "Model")
@@ -243,14 +254,71 @@ internal fun extractSubagentRecallPreview(item: TimelineItem.ToolCall, maxChars:
 internal fun extractDelegationRecallPreview(result: String?, maxChars: Int = 220): String? =
     formatRecallPreviewText(result, maxChars)
 
+private val CODEX_STATUS_LINE_RE = Regex("""^([0-9a-f]{6,12})\s*\[(\w+)]""", RegexOption.IGNORE_CASE)
+private val CODEX_ACTIVITY_TOOL_NAMES = setOf("子代理启动", "子代理交互", "子代理中断", "子代理完成", "子代理活动")
+private val CODEX_GENERIC_SUBAGENT_TITLES = setOf(
+    "子代理", "启动", "交互", "中断", "完成", "活动",
+    "spawn_agent", "spawnagent", "send_input", "sendinput", "wait", "close_agent", "closeagent", "collab",
+)
+
+private fun isCodexSubagentActivityName(cleanName: String): Boolean = cleanName in CODEX_ACTIVITY_TOOL_NAMES
+
+private fun isCodexSubagentControlTool(cleanName: String): Boolean {
+    val tail = cleanName.removePrefix("子代理").trim().lowercase()
+    return tail in setOf("wait", "send_input", "sendinput", "close_agent", "closeagent")
+}
+
+private fun codexActivityAgentPath(item: TimelineItem.ToolCall): String? {
+    val cleanName = item.name.trim().removePrefix("Run ").trim()
+    if (!isCodexSubagentActivityName(cleanName)) return null
+    val raw = item.input.substringBefore(" · ").trim()
+    return raw.takeIf { it.isNotEmpty() && it != "子代理" }
+}
+
+private fun codexReadablePathTitle(agentPath: String): String =
+    agentPath.trimEnd('/').substringAfterLast('/').ifBlank { agentPath }
+
+private fun extractAllSubagentThreadIds(item: TimelineItem.ToolCall): List<String> {
+    val ids = linkedSetOf<String>()
+    extractSubagentHintId(item)?.let(ids::add)
+    val inputObj = parseToolCallJsonObject(item.input)
+    for (arrKey in listOf("receiverThreadIds", "agentThreadIds", "threadIds")) {
+        val arr = inputObj?.optJSONArray(arrKey) ?: continue
+        for (i in 0 until arr.length()) {
+            val cand = arr.optString(i).trim()
+            if (cand.isValidRemoteSubagentId()) ids.add(cand)
+        }
+    }
+    return ids.toList()
+}
+
+private fun parseCodexAgentStateMap(result: String?): Map<String, ItemStatus> {
+    if (result.isNullOrBlank()) return emptyMap()
+    val out = linkedMapOf<String, ItemStatus>()
+    for (line in result.lineSequence()) {
+        val m = CODEX_STATUS_LINE_RE.find(line.trim()) ?: continue
+        val prefix = m.groupValues[1].lowercase()
+        val status = when (m.groupValues[2].lowercase()) {
+            "completed", "shutdown", "closed", "done", "not_found" -> ItemStatus.COMPLETED
+            "errored", "failed", "interrupted", "cancelled", "canceled" -> ItemStatus.FAILED
+            "running", "pending", "pendinginit", "pending_init", "queued", "in_progress" -> ItemStatus.RUNNING
+            else -> continue
+        }
+        out[prefix] = status
+    }
+    return out
+}
+
 internal fun extractSubagentInspectTarget(item: TimelineItem.ToolCall): SubagentInspectTarget {
     val cleanName = item.name.trim().removePrefix("Run ").trim()
     val obj = parseToolCallJsonObject(item.input)
-    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "type", "name")
+    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "type", "name", "agent")
     val desc = obj?.cleanStringValue("Description", "description", "title", "brief")
     val prompt = obj?.cleanStringValue("Prompt", "prompt", "Task", "task", "Message", "message")
         ?: item.input.trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && it != "null" }
-    val title = desc ?: role ?: cleanName.removePrefix("子代理").trim().ifBlank { cleanName }
+    val activityPath = codexActivityAgentPath(item)
+    val title = desc ?: role ?: activityPath?.let(::codexReadablePathTitle)
+        ?: cleanName.removePrefix("子代理").trim().ifBlank { cleanName }
     return SubagentInspectTarget(
         hintId = extractSubagentHintId(item),
         toolCallId = item.id.trim().takeIf(String::isNotBlank),
@@ -265,7 +333,7 @@ internal fun isNativeSubagentToolCall(item: TimelineItem.ToolCall): Boolean {
     val clean = item.name.trim().removePrefix("Run ").trim()
     val lower = clean.lowercase()
     if (lower.isEmpty()) return false
-    if (lower in SOLBRAID_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
+    if (lower in GALIAIS_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
     if (lower in NON_EXEC_SUBAGENT_TOOLS) return false
     if (lower == "swarm") {
         val action = parseToolCallJsonObject(item.input)?.optString("action")?.trim()?.lowercase().orEmpty()
@@ -281,7 +349,10 @@ internal fun isNativeSubagentToolCall(item: TimelineItem.ToolCall): Boolean {
         clean.startsWith("子代理")
 }
 
-internal fun extractNativeSubagent(item: TimelineItem.ToolCall): NativeSubagentEntry? {
+internal fun extractNativeSubagent(item: TimelineItem.ToolCall): NativeSubagentEntry? =
+    extractNativeSubagent(item, null)
+
+internal fun extractNativeSubagent(item: TimelineItem.ToolCall, engine: EngineKind?): NativeSubagentEntry? {
     if (!isNativeSubagentToolCall(item)) return null
     val cleanName = item.name.trim().removePrefix("Run ").trim()
     val lower = cleanName.lowercase()
@@ -289,6 +360,8 @@ internal fun extractNativeSubagent(item: TimelineItem.ToolCall): NativeSubagentE
     val title = target.title?.takeIf(String::isNotBlank) ?: cleanName.removePrefix("子代理").trim().ifBlank { cleanName }
     val summary = (target.prompt ?: title).replace(COLLAPSE_WS_RE, " ").trim().take(220)
     val source = when {
+        engine?.isOmpFamily == true -> NativeSubagentSource.OMP
+        engine?.isOpenCodeFamily == true -> NativeSubagentSource.OPENCODE
         lower == "agent" || lower == "task" -> NativeSubagentSource.CLAUDE
         lower == "invoke_subagent" || lower == "swarm" -> NativeSubagentSource.ANTIGRAVITY
         lower == "spawn_agent" || lower.contains("collab") || cleanName.startsWith("子代理") -> NativeSubagentSource.CODEX
@@ -309,6 +382,225 @@ internal fun extractNativeSubagent(item: TimelineItem.ToolCall): NativeSubagentE
         inspectTarget = target,
     )
 }
+
+/**
+ * 聚合同一会话内的原生子代理时间线事件：
+ * - 按真实远端线程 ID（或 Codex 活动路径）去重，彻底避免 `subAgentActivity` 交互事件不断叠加成几十条“运行中”；
+ * - 按时间顺序合并启动、交互、wait 状态回执与完成/中断事件；
+ * - 父会话已空闲且无活跃子会话时，不将历史未闭环的 ToolCall 继续算作“运行中”。
+ */
+internal fun aggregateNativeSubagents(
+    items: List<TimelineItem>,
+    sessionRunning: Boolean,
+    liveChildIds: Set<String> = emptySet(),
+    engine: EngineKind? = null,
+): List<NativeSubagentEntry> {
+    data class Acc(
+        var entry: NativeSubagentEntry,
+        var status: ItemStatus,
+        var hasExplicitTerminal: Boolean,
+        var agentPath: String?,
+        var activityCount: Int,
+    )
+
+    val groups = linkedMapOf<String, Acc>()
+    val pathToKey = hashMapOf<String, String>()
+    val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
+
+    fun isGenericTitle(title: String): Boolean = title.trim().lowercase() in CODEX_GENERIC_SUBAGENT_TITLES
+
+    fun resolveStatusForTool(
+        item: TimelineItem.ToolCall,
+        cleanName: String,
+        rawEntry: NativeSubagentEntry,
+        inCurrentTurn: Boolean,
+    ): Pair<ItemStatus, Boolean> {
+        val tail = cleanName.removePrefix("子代理").trim().lowercase()
+        val liveForTurn = (sessionRunning && inCurrentTurn) ||
+            (rawEntry.agentHintId != null && rawEntry.agentHintId in liveChildIds)
+        return when {
+            cleanName == "子代理完成" -> ItemStatus.COMPLETED to true
+            cleanName == "子代理中断" -> ItemStatus.FAILED to true
+            tail in setOf("close_agent", "closeagent") && item.status != ItemStatus.RUNNING ->
+                (if (item.status == ItemStatus.FAILED) ItemStatus.FAILED else ItemStatus.COMPLETED) to true
+            isCodexSubagentActivityName(cleanName) -> {
+                // Codex subAgentActivity（启动/交互/活动）本身表示子代理活跃脉冲，仅在当前活跃轮次且未收到终态前视为运行中
+                (if (liveForTurn) ItemStatus.RUNNING else ItemStatus.COMPLETED) to false
+            }
+            item.status == ItemStatus.COMPLETED -> {
+                val parsed = parseCodexAgentStateMap(item.result)
+                val hintPrefix = rawEntry.agentHintId?.take(8)?.lowercase()
+                val explicit = hintPrefix?.let { parsed[it] } ?: parsed.values.singleOrNull()
+                when {
+                    explicit == ItemStatus.RUNNING && !liveForTurn -> ItemStatus.COMPLETED to true
+                    explicit != null -> explicit to (explicit != ItemStatus.RUNNING)
+                    else -> ItemStatus.COMPLETED to true
+                }
+            }
+            item.status == ItemStatus.FAILED || item.status == ItemStatus.DECLINED -> item.status to true
+            else -> (if (liveForTurn) ItemStatus.RUNNING else ItemStatus.COMPLETED) to !liveForTurn
+        }
+    }
+
+    fun applyStateUpdatesFromCollab(item: TimelineItem.ToolCall, cleanName: String, inCurrentTurn: Boolean): Boolean {
+        val tail = cleanName.removePrefix("子代理").trim().lowercase()
+        val stateMap = parseCodexAgentStateMap(item.result)
+        val threadIds = extractAllSubagentThreadIds(item)
+        var appliedToExisting = false
+        for (tid in threadIds) {
+            val key = "${NativeSubagentSource.CODEX.name}:id:$tid"
+            val existing = groups[key] ?: continue
+            appliedToExisting = true
+            val liveForTid = (sessionRunning && inCurrentTurn) || tid in liveChildIds
+            val stateStatus = stateMap[tid.take(8).lowercase()]?.let { st ->
+                if (st == ItemStatus.RUNNING && !liveForTid) ItemStatus.COMPLETED else st
+            }
+            when {
+                tail in setOf("close_agent", "closeagent") && item.status != ItemStatus.RUNNING -> {
+                    existing.status = if (item.status == ItemStatus.FAILED) ItemStatus.FAILED else ItemStatus.COMPLETED
+                    existing.hasExplicitTerminal = true
+                }
+                stateStatus != null -> {
+                    existing.status = stateStatus
+                    existing.hasExplicitTerminal = stateStatus != ItemStatus.RUNNING
+                }
+                item.status == ItemStatus.FAILED -> {
+                    existing.status = ItemStatus.FAILED
+                    existing.hasExplicitTerminal = true
+                }
+            }
+            if (!item.result.isNullOrBlank()) {
+                existing.entry = existing.entry.copy(result = item.result)
+            }
+        }
+        if (!appliedToExisting && stateMap.isNotEmpty()) {
+            for ((prefix, st) in stateMap) {
+                val match = groups.values.firstOrNull {
+                    it.entry.source == NativeSubagentSource.CODEX &&
+                        it.entry.agentHintId?.lowercase()?.startsWith(prefix) == true
+                } ?: continue
+                appliedToExisting = true
+                val liveForTid = (sessionRunning && inCurrentTurn) ||
+                    (match.entry.agentHintId != null && match.entry.agentHintId in liveChildIds)
+                val resolved = if (st == ItemStatus.RUNNING && !liveForTid) ItemStatus.COMPLETED else st
+                match.status = resolved
+                match.hasExplicitTerminal = resolved != ItemStatus.RUNNING
+            }
+        }
+        return appliedToExisting
+    }
+
+    items.forEachIndexed { idx, raw ->
+        val item = raw as? TimelineItem.ToolCall ?: return@forEachIndexed
+        val entry = extractNativeSubagent(item, engine) ?: return@forEachIndexed
+        val cleanName = item.name.trim().removePrefix("Run ").trim()
+        val activityPath = codexActivityAgentPath(item)
+        val inCurrentTurn = lastUserIdx < 0 || idx > lastUserIdx
+
+        // Codex wait / sendInput / closeAgent 若已命中现有子代理分组，直接更新其状态而不派生重复卡片
+        if (entry.source == NativeSubagentSource.CODEX && isCodexSubagentControlTool(cleanName)) {
+            if (applyStateUpdatesFromCollab(item, cleanName, inCurrentTurn)) return@forEachIndexed
+        }
+
+        val groupKey = when {
+            entry.agentHintId != null -> {
+                val idKey = "${entry.source.name}:id:${entry.agentHintId}"
+                // 若先前曾出现同路径但无 threadId 的活动记录，将其并入真实 threadId 分组
+                if (activityPath != null) {
+                    val prevPathKey = pathToKey[activityPath]
+                    if (prevPathKey != null && prevPathKey != idKey && groups.containsKey(prevPathKey)) {
+                        val moved = groups.remove(prevPathKey)!!
+                        val cur = groups[idKey]
+                        if (cur == null) groups[idKey] = moved
+                        else cur.activityCount += moved.activityCount
+                    }
+                    pathToKey[activityPath] = idKey
+                }
+                idKey
+            }
+            activityPath != null -> pathToKey[activityPath] ?: "${NativeSubagentSource.CODEX.name}:path:$activityPath".also {
+                pathToKey[activityPath] = it
+            }
+            else -> "item:${entry.id}"
+        }
+
+        val (eventStatus, isTerminal) = resolveStatusForTool(item, cleanName, entry, inCurrentTurn)
+        val existing = groups[groupKey]
+        if (existing == null) {
+            groups[groupKey] = Acc(
+                entry = entry,
+                status = eventStatus,
+                hasExplicitTerminal = isTerminal,
+                agentPath = activityPath,
+                activityCount = if (isCodexSubagentActivityName(cleanName)) 1 else 0,
+            )
+        } else {
+            val nextActivityCount = existing.activityCount + if (isCodexSubagentActivityName(cleanName)) 1 else 0
+            val preferredTitle = when {
+                !isGenericTitle(existing.entry.title) -> existing.entry.title
+                !isGenericTitle(entry.title) -> entry.title
+                else -> existing.entry.title
+            }
+            val preferredRole = existing.entry.role ?: entry.role
+            val preferredSummary = when {
+                isCodexSubagentActivityName(existing.entry.toolName) && !isCodexSubagentActivityName(cleanName) && entry.summary.isNotBlank() -> entry.summary
+                existing.entry.summary.isNotBlank() -> existing.entry.summary
+                else -> entry.summary
+            }
+            val mergedHintId = existing.entry.agentHintId ?: entry.agentHintId
+            val mergedTarget = existing.entry.inspectTarget.copy(
+                hintId = mergedHintId,
+                title = preferredTitle,
+                role = preferredRole ?: existing.entry.inspectTarget.role,
+                prompt = existing.entry.inspectTarget.prompt ?: entry.inspectTarget.prompt,
+                fallbackEntries = (existing.entry.inspectTarget.fallbackEntries + entry.inspectTarget.fallbackEntries).takeLast(12),
+            )
+            existing.entry = existing.entry.copy(
+                title = preferredTitle,
+                role = preferredRole,
+                summary = preferredSummary,
+                result = entry.result ?: existing.entry.result,
+                agentHintId = mergedHintId,
+                inspectTarget = mergedTarget,
+            )
+            existing.activityCount = nextActivityCount
+            if (activityPath != null && existing.agentPath == null) existing.agentPath = activityPath
+            if (isTerminal) {
+                existing.status = eventStatus
+                existing.hasExplicitTerminal = true
+            } else if (!existing.hasExplicitTerminal) {
+                existing.status = eventStatus
+            } else if (eventStatus == ItemStatus.RUNNING && isCodexSubagentActivityName(cleanName) && sessionRunning && inCurrentTurn) {
+                // 同一子代理在当前轮次被再次唤醒交互时重新进入运行中
+                existing.status = ItemStatus.RUNNING
+                existing.hasExplicitTerminal = false
+            }
+        }
+    }
+
+    return groups.values.map { acc ->
+        val stillLiveChild = acc.entry.agentHintId != null && acc.entry.agentHintId in liveChildIds
+        val finalStatus = if (acc.status == ItemStatus.RUNNING && !sessionRunning && !stillLiveChild) {
+            ItemStatus.COMPLETED
+        } else {
+            acc.status
+        }
+        val finalSummary = if (acc.activityCount > 1 && acc.entry.source == NativeSubagentSource.CODEX) {
+            val base = acc.entry.summary
+            if (base.contains("次活动")) base else "$base · ${acc.activityCount} 次活动"
+        } else {
+            acc.entry.summary
+        }
+        acc.entry.copy(status = finalStatus, summary = finalSummary)
+    }
+}
+
+internal fun countRunningNativeSubagents(
+    items: List<TimelineItem>,
+    sessionRunning: Boolean,
+    liveChildIds: Set<String> = emptySet(),
+    engine: EngineKind? = null,
+): Int = aggregateNativeSubagents(items, sessionRunning, liveChildIds, engine).count { it.status == ItemStatus.RUNNING }
 
 internal fun buildSessionAgentsDrawerSnapshot(
     currentKey: ConversationKey,
@@ -356,9 +648,12 @@ internal fun buildSessionAgentsDrawerSnapshot(
             currentState?.items?.forEach { if (seen.add(it.id)) add(it) }
         }
     }
-    val nativeSubagents = rawItems
-        .filterIsInstance<TimelineItem.ToolCall>()
-        .mapNotNull(::extractNativeSubagent)
+    val sessionRunning = rootState?.running == true || currentState?.running == true
+    val liveChildIds = buildSet {
+        runningDelegations.mapNotNullTo(this) { it.child?.id }
+        runningOrphanChildren.mapTo(this) { it.summary.key.id }
+    }
+    val nativeSubagents = aggregateNativeSubagents(rawItems, sessionRunning, liveChildIds, currentKey.engine)
 
     val runningNative = nativeSubagents.filter { it.status == ItemStatus.RUNNING }.asReversed()
     val finishedNative = nativeSubagents.filterNot { it.status == ItemStatus.RUNNING }.asReversed()

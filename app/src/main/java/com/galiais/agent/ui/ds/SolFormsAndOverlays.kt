@@ -70,11 +70,11 @@ import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.LocalReducedMotion
 import com.galiais.agent.ui.Mono
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 import java.math.BigDecimal
 
 /**
- * Solbraid 扩展包 A（Part 1）：表单、数值微调、OTP 验证码、可搜索组合选择与锚定浮层。
+ * Galiais 扩展包 A（Part 1）：表单、数值微调、OTP 验证码、可搜索组合选择与锚定浮层。
  * 吸收 Base UI `Field / Input / NumberField / OTPField / Combobox / Popover` 与 Cilo 架构。
  */
 
@@ -342,7 +342,7 @@ fun SolNumberField(
 ) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val current = stepSolNumber(value, 0, min, max, step)
     val previous = stepSolNumber(current, -1, min, max, step)
     val next = stepSolNumber(current, 1, min, max, step)
@@ -507,7 +507,7 @@ fun SolCombobox(
 ) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     var query by remember { mutableStateOf("") }
     val filtered = remember(options, query) { filterSolOptions(options, query) }
     val selectedOptions = remember(options, selectedIds) { options.filter { it.id in selectedIds } }
@@ -639,6 +639,7 @@ fun SolPopover(
         val surfaceContent: @Composable () -> Unit = {
             SolSurface(
                 modifier = modifier
+                    .solDismissOnEscape(onDismissRequest)
                     .padding(4.dp)
                     .widthIn(min = SolControlSpec.MenuMinWidth, max = SolControlSpec.MenuMaxWidth)
                     .width(IntrinsicSize.Max)

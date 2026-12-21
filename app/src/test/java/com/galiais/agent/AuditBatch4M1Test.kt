@@ -42,7 +42,7 @@ class AuditBatch4M1Test {
 
     private fun stage(name: String): List<File> =
         listOf("apk", "dm", "dm.tmp", "apk.tmp").map { ext ->
-            File(temp.root, "solbraid-$name.$ext").apply { writeText(name) }
+            File(temp.root, "galiais-$name.$ext").apply { writeText(name) }
         }
 
     private fun pending(apk: File) = PendingSelfBuildInstall(

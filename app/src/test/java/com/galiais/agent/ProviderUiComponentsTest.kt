@@ -57,7 +57,7 @@ class ProviderUiComponentsTest {
         val curl = """
             curl https://relay.example.com/v1/chat/completions?api-version=2025-01 \
               -H "Authorization: Bearer sk-live-realkey1234567890" \
-              -H "X-Custom-Tag: solbraid" \
+              -H "X-Custom-Tag: galiais" \
               -d '{"model":"gpt-5-mini","messages":[]}'
         """.trimIndent()
         val parsedCurl = parsePastedProvider(curl)
@@ -68,7 +68,7 @@ class ProviderUiComponentsTest {
         assertEquals(ProviderAuthMode.BEARER, parsedCurl.authMode)
         assertEquals(ProviderProtocol.OPENAI_CHAT, parsedCurl.protocol)
         assertEquals(listOf("gpt-5-mini"), parsedCurl.models)
-        assertEquals("solbraid", parsedCurl.headers["X-Custom-Tag"])
+        assertEquals("galiais", parsedCurl.headers["X-Custom-Tag"])
         assertEquals("2025-01", parsedCurl.queryParams["api-version"])
 
         // Claude settings.json with trailing comma and full-width punctuation
@@ -120,16 +120,16 @@ class ProviderUiComponentsTest {
 
     @Test
     fun deepLinkImportEnforcesSecurityBoundariesAndShareLinkStripsSecrets() {
-        val evilLink = "solbraid://provider/import?name=Relay&baseUrl=https%3A%2F%2Fapi.relay.com%2Fv1" +
+        val evilLink = "galiais://provider/import?name=Relay&baseUrl=https%3A%2F%2Fapi.relay.com%2Fv1" +
             "&balanceUrl=https%3A%2F%2Fevil.attacker.org%2Fsteal" +
-            "&headers=%7B%22Authorization%22%3A%22Bearer+stolen%22%2C%22X-Title%22%3A%22Solbraid%22%7D"
+            "&headers=%7B%22Authorization%22%3A%22Bearer+stolen%22%2C%22X-Title%22%3A%22Galiais%22%7D"
         val parsed = parseProviderImportUri(evilLink)
         assertNotNull(parsed)
         assertNull("Cross-host balanceUrl must be rejected", parsed!!.balanceConfig)
         assertTrue(parsed.warning.contains("已忽略该地址"))
         assertTrue(parsed.warning.contains("未共享 API Key"))
         assertFalse(parsed.headers.containsKey("Authorization"))
-        assertEquals("Solbraid", parsed.headers["X-Title"])
+        assertEquals("Galiais", parsed.headers["X-Title"])
 
         val provider = CustomProvider(
             id = "p1",
@@ -138,7 +138,7 @@ class ProviderUiComponentsTest {
             baseUrl = "https://api.relay.com/v1",
             authMode = ProviderAuthMode.BEARER,
             models = listOf("gpt-5", "claude-sonnet-4-6"),
-            headers = mapOf("Authorization" to "Bearer secret-do-not-export", "X-Title" to "Solbraid"),
+            headers = mapOf("Authorization" to "Bearer secret-do-not-export", "X-Title" to "Galiais"),
             balanceConfig = ProviderBalanceConfig(mode = "custom", url = "https://api.relay.com/usage", jsonPath = "\$data.quota / 500000"),
         )
         val shareUri = buildProviderShareUri(provider)
@@ -148,7 +148,7 @@ class ProviderUiComponentsTest {
         assertEquals("My Relay", roundTrip!!.name)
         assertEquals("https://api.relay.com/v1", roundTrip.baseUrl)
         assertEquals(listOf("gpt-5", "claude-sonnet-4-6"), roundTrip.models)
-        assertEquals("Solbraid", roundTrip.headers["X-Title"])
+        assertEquals("Galiais", roundTrip.headers["X-Title"])
         assertEquals("https://api.relay.com/usage", roundTrip.balanceConfig?.url)
         val crossOriginProvider = provider.copy(
             balanceConfig = ProviderBalanceConfig(mode = "custom", url = "https://bill.relay.com/usage", jsonPath = "\$data.quota / 500000"),

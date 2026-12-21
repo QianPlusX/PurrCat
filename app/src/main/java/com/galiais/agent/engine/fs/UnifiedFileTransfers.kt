@@ -382,7 +382,7 @@ private suspend fun UnifiedFileRepository.commitLocalTreeToScope(
     }
 }
 
-/** 导出单文件到手机「Download/Solbraid」目录。 */
+/** 导出单文件到手机「Download/Galiais」目录。 */
 suspend fun UnifiedFileRepository.saveFileToDownloads(ref: FileRef): String = withContext(Dispatchers.IO) {
     runTrackedTransfer(title = "保存到下载：${ref.name}") { cancelled, report ->
         val staged = stageReadableFile(ref)
@@ -616,7 +616,7 @@ suspend fun UnifiedFileRepository.extractArchive(ref: FileRef, targetScope: File
                                 }
                             }
                         }
-                    }, "solbraid-tar-drain").apply { isDaemon = true; start() }
+                    }, "galiais-tar-drain").apply { isDaemon = true; start() }
                     try {
                         do {
                             if (cancelled.get()) {
@@ -1006,7 +1006,7 @@ suspend fun UnifiedFileRepository.pushWorkspaceToSafTree(treeId: String): SafSyn
     suspend fun walkLocal(dir: FileRef, relPrefix: String, depth: Int) {
         if (depth > 48) return
         for (child in list(dir.scope, dir.path, includeHidden = true)) {
-            if (child.isSymlink || child.isSpecialFile || child.name.contains(".solbraid.")) continue
+            if (child.isSymlink || child.isSpecialFile || child.name.contains(".galiais.")) continue
             val rel = if (relPrefix.isEmpty()) child.name else "$relPrefix/${child.name}"
             if (child.isDirectory) walkLocal(child.ref, rel, depth + 1)
             else localFiles += rel to child

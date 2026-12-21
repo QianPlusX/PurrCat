@@ -39,7 +39,7 @@ import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.LocalReducedMotion
 import com.galiais.agent.ui.SolIcon
 import com.galiais.agent.ui.Surface
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -71,7 +71,7 @@ internal fun SolFeedbackIcon(
 private fun Modifier.noticeDismiss(onDismiss: () -> Unit): Modifier {
     val dismissNotice by rememberUpdatedState(onDismiss)
     val reduced = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val scope = rememberCoroutineScope()
     var offset by remember { mutableFloatStateOf(0f) }
     return semantics {

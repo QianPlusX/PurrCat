@@ -10,6 +10,24 @@ import org.junit.Test
 /** Parse the supplied archive through Android itself without installing it over the host. */
 class ArchiveSignatureTest {
     @Suppress("DEPRECATION")
+    @Test fun panelServiceRequiresSignatureAndRejectsHostAsPanel() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        check(app.packageName == "com.galiais.agent.acceptance")
+        val wire = com.galiais.bridge.PanelProtocol
+        val pm = app.packageManager
+        val component = android.content.ComponentName(app.packageName, wire.SERVICE)
+        val service = pm.getServiceInfo(component, 0)
+        val permission = app.packageName + ".permission.SESSION_PANEL"
+        check(service.enabled && service.exported && service.permission == permission)
+        check(service.processName == app.applicationInfo.processName)
+        val info = pm.getPermissionInfo(permission, 0)
+        check(info.packageName == app.packageName && info.protection == android.content.pm.PermissionInfo.PROTECTION_SIGNATURE)
+        val panel = wire.panelPackage(app.packageName)
+        check(!wire.trusted(pm, app.packageName, panel, app.applicationInfo.uid))
+        check(!wire.trusted(pm, app.packageName, panel, android.os.Process.SYSTEM_UID))
+    }
+
+    @Suppress("DEPRECATION")
     @Test fun androidRecognizesSingleSigner() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         check(app.packageName == "com.galiais.agent.acceptance")

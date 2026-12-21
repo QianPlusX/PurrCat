@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +44,7 @@ import com.galiais.agent.engine.ManagedSkill
 import com.galiais.agent.engine.ManagedSubagent
 import com.galiais.agent.engine.McpProbeResult
 import com.galiais.agent.engine.SkillCompanionFile
+import com.galiais.agent.engine.SkillVersionSnapshot
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.ui.ds.solVerticalScrollFade
@@ -78,6 +80,10 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
     var creatingSkill by remember { mutableStateOf(false) }
     var viewingSkillFiles by remember { mutableStateOf<Triple<String, String, List<SkillCompanionFile>>?>(null) }
     var loadingSkillFiles by remember { mutableStateOf(false) }
+    var viewingSkillVersions by remember { mutableStateOf<Pair<String, List<SkillVersionSnapshot>>?>(null) }
+    var loadingSkillVersions by remember { mutableStateOf(false) }
+    var rollingBackSkillVersion by remember { mutableStateOf(false) }
+    var refreshNonce by remember { mutableIntStateOf(0) }
 
     var editingInstruction by remember { mutableStateOf<ManagedInstruction?>(null) }
     var creatingInstruction by remember { mutableStateOf(false) }
@@ -140,7 +146,10 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                 app.extensions.syncNow()
                                 app.extensions.refreshSkills(settings.defaultCwd)
                                 runCatching { app.extensions.refreshHostPlugins() }
+                                refreshNonce++
                                 app.conversations.notify("资源已同步")
+                            } catch (c: CancellationException) {
+                                throw c
                             } catch (e: Exception) {
                                 app.conversations.notify("同步失败：${e.message}")
                             }
@@ -205,11 +214,17 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                     "instructions" to "指令",
                     "mcp" to "MCP",
                     "skills" to "技能",
+                    "memory" to "记忆",
                     "subagents" to "子代理",
                     "hooks" to "钩子",
                 ),
                 selected = section,
-                onSelect = { section = it },
+                onSelect = { target ->
+                    section = target
+                    if (target == "skills" || target == "memory") {
+                        refreshNonce++
+                    }
+                },
             )
 
             SearchBar(
@@ -229,7 +244,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
 
         KeepAliveTabHost(
             activeTab = section,
-            tabOrder = listOf("plugins", "instructions", "mcp", "skills", "subagents", "hooks"),
+            tabOrder = listOf("plugins", "instructions", "mcp", "skills", "memory", "subagents", "hooks"),
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) { activeSection ->
             val tabScrollState = rememberScrollState()
@@ -266,7 +281,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                             }
                             if (filteredPacks.isEmpty()) {
                                 EmptyStateView(
-                                    icon = GaliaisIcons.Layers,
+                                    icon = GaliaisIcons.PuzzlePiece,
                                     title = if (registry.plugins.isEmpty()) "尚未创建插件包" else "无匹配插件包",
                                     description = if (registry.plugins.isEmpty()) "创建插件包以管理命令、MCP 服务和技能，也可从 GitHub 导入。" else "没有匹配「$searchQuery」的插件包。",
                                     compact = true,
@@ -386,7 +401,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TagPill(scopeDisplayLabel(item.scope), fg = if (item.scope.startsWith("project:")) G.accent else G.inkMuted, bg = if (item.scope.startsWith("project:")) G.accentContainer else G.surfaceSubtle)
                                                 TagPill("~${item.estimatedTokens} tok", fg = G.inkMuted, bg = G.surfaceSubtle)
-                                                TagPill(if ("all" in item.targets) "全部 Agent" else item.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(item.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (q.isEmpty() && idx > 0) {
                                                     CompactActionButton(text = "上移", onClick = { app.extensions.reorderInstruction(item.id, moveUp = true) })
                                                 }
@@ -436,9 +451,9 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                         }
                                         Text(
                                             if (isNativeMode) {
-                                                "Antigravity 使用原生 CLI，Codex 使用 dynamicTools，Claude 使用进程内 SDK，避免额外子进程与 MCP 超时。"
+                                                "通过原生 CLI、dynamicTools 与进程内 SDK 直连，减少子进程开销"
                                             } else {
-                                                "兼容模式为旧版提示词和外部工具加载内置 MCP 服务。"
+                                                "兼容模式，为旧版提示词与外部工具加载内置 MCP 服务"
                                             },
                                             style = SolTheme.typography.bodySmall,
                                             color = G.inkMuted,
@@ -454,6 +469,8 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                                 busyMessage = "正在切换内置工具通道…"
                                                 try {
                                                     app.extensions.setBuiltinMcpMode(target)
+                                                } catch (c: CancellationException) {
+                                                    throw c
                                                 } catch (e: Exception) {
                                                     app.conversations.notify("切换失败：${e.message}")
                                                 } finally {
@@ -519,7 +536,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                             }
                                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TagPill(scopeDisplayLabel(srv.scope), fg = if (srv.scope.startsWith("project:")) G.accent else G.inkMuted, bg = if (srv.scope.startsWith("project:")) G.accentContainer else G.surfaceSubtle)
-                                                TagPill(if ("all" in srv.targets) "全部 Agent" else srv.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(srv.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (secretCount > 0) TagPill("$secretCount 密钥", fg = G.accent, bg = G.accentContainer)
                                                 if (probe != null) {
                                                     TagPill(
@@ -557,6 +574,23 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                         }
 
                         "skills" -> {
+                            PendingSkillsQueueSection(
+                                app = app,
+                                runtimeReady = runtime.ready,
+                                refreshNonce = refreshNonce,
+                                onApproved = {
+                                    scope.launch {
+                                        try {
+                                            app.extensions.refreshSkills(settings.defaultCwd)
+                                            app.extensions.syncNow()
+                                        } catch (c: CancellationException) {
+                                            throw c
+                                        } catch (e: Exception) {
+                                            app.conversations.notify("技能已批准，同步失败：${e.message}")
+                                        }
+                                    }
+                                },
+                            )
                             val filteredManaged = remember(registry.skills, q) {
                                 if (q.isEmpty()) registry.skills
                                 else registry.skills.filter { it.name.lowercase().contains(q) || it.description.lowercase().contains(q) || it.id.lowercase().contains(q) }
@@ -600,7 +634,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                             }
                                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TagPill(scopeDisplayLabel(sk.scope), fg = if (sk.scope.startsWith("project:")) G.accent else G.inkMuted, bg = if (sk.scope.startsWith("project:")) G.accentContainer else G.surfaceSubtle)
-                                                TagPill(if ("all" in sk.targets) "全部 Agent" else sk.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(sk.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (runtime.ready && sk.dirPath.startsWith("/")) {
                                                     CompactActionButton(text = "目录文件", tonal = true, onClick = {
                                                         loadingSkillFiles = true
@@ -608,8 +642,38 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                                         scope.launch {
                                                             try {
                                                                 val files = app.extensions.listSkillFiles(sk.dirPath)
-                                                                viewingSkillFiles = Triple(sk.name, sk.dirPath, files)
-                                                            } finally { loadingSkillFiles = false }
+                                                                if (viewingSkillFiles?.second == sk.dirPath) {
+                                                                    viewingSkillFiles = Triple(sk.name, sk.dirPath, files)
+                                                                }
+                                                            } catch (c: CancellationException) {
+                                                                throw c
+                                                            } catch (e: Exception) {
+                                                                app.conversations.notify("读取目录文件失败：${e.message}")
+                                                            } finally {
+                                                                if (viewingSkillFiles?.second == sk.dirPath || viewingSkillFiles == null) {
+                                                                    loadingSkillFiles = false
+                                                                }
+                                                            }
+                                                        }
+                                                    })
+                                                    CompactActionButton(text = "版本", onClick = {
+                                                        loadingSkillVersions = true
+                                                        viewingSkillVersions = sk.id to emptyList()
+                                                        scope.launch {
+                                                            try {
+                                                                val vers = app.extensions.listSkillVersions(sk.id)
+                                                                if (viewingSkillVersions?.first == sk.id) {
+                                                                    viewingSkillVersions = sk.id to vers
+                                                                }
+                                                            } catch (c: CancellationException) {
+                                                                throw c
+                                                            } catch (e: Exception) {
+                                                                app.conversations.notify("读取版本历史失败：${e.message}")
+                                                            } finally {
+                                                                if (viewingSkillVersions?.first == sk.id || viewingSkillVersions == null) {
+                                                                    loadingSkillVersions = false
+                                                                }
+                                                            }
                                                         }
                                                     })
                                                 }
@@ -618,6 +682,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                                         scope.launch {
                                                             busyMessage = "正在更新技能 ${sk.name}…"
                                                             try { app.extensions.importSkillFromGitHub(sk.sourceUrl) }
+                                                            catch (c: CancellationException) { throw c }
                                                             catch (e: Exception) { app.conversations.notify("更新失败：${e.message}") }
                                                             finally { busyMessage = null }
                                                         }
@@ -670,6 +735,8 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                                                     description = sk.description,
                                                                     body = sk.body.ifBlank { "# ${sk.name}\n" },
                                                                 )
+                                                            } catch (c: CancellationException) {
+                                                                throw c
                                                             } catch (e: Exception) {
                                                                 app.conversations.notify("纳入托管失败：${e.message}")
                                                             }
@@ -682,6 +749,15 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                     }
                                 }
                             }
+                        }
+
+                        "memory" -> {
+                            MemoryAndLessonsTab(
+                                app = app,
+                                runtimeReady = runtime.ready,
+                                searchQuery = searchQuery,
+                                refreshNonce = refreshNonce,
+                            )
                         }
 
                         "subagents" -> {
@@ -734,7 +810,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                                 if (permSummary.isNotBlank()) TagPill(permSummary, fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (ag.permissionMode.isNotBlank()) TagPill(ag.permissionMode, fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (ag.maxTurns > 0) TagPill("≤${ag.maxTurns}轮", fg = G.inkMuted, bg = G.surfaceSubtle)
-                                                TagPill(if ("all" in ag.targets) "全部 Agent" else ag.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(ag.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 CompactActionButton(text = "复制", onClick = { app.extensions.duplicateSubagent(ag.id) })
                                                 CompactActionButton(text = "删除", danger = true, onClick = {
                                                     pendingConfirm = Triple("删除子代理？", "确定删除子代理「${ag.name}」并同步移除其 .md 文件吗？") {
@@ -809,7 +885,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TagPill(scopeDisplayLabel(hk.scope), fg = if (hk.scope.startsWith("project:")) G.accent else G.inkMuted, bg = if (hk.scope.startsWith("project:")) G.accentContainer else G.surfaceSubtle)
                                                 TagPill("${hk.timeoutSec}s", fg = G.inkMuted, bg = G.surfaceSubtle)
-                                                TagPill(if ("all" in hk.targets) "全部 Agent" else hk.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(hk.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (runtime.ready) {
                                                     CompactActionButton(text = if (testing) "试运行中…" else "试运行", tonal = true, onClick = {
                                                         if (!testing) {
@@ -937,6 +1013,41 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             },
         )
     }
+    viewingSkillVersions?.let { (slug, versions) ->
+        SkillVersionsDialog(
+            slug = slug,
+            versions = versions,
+            loading = loadingSkillVersions,
+            rollingBack = rollingBackSkillVersion,
+            onDismiss = { if (!rollingBackSkillVersion) viewingSkillVersions = null },
+            onRollback = { ver ->
+                if (!rollingBackSkillVersion) {
+                    rollingBackSkillVersion = true
+                    scope.launch {
+                        try {
+                            app.extensions.rollbackSkillVersion(slug, ver)
+                            app.extensions.refreshSkills(settings.defaultCwd)
+                            try {
+                                app.extensions.syncNow()
+                                app.conversations.notify("已回滚技能 $slug 至 v$ver")
+                            } catch (c: CancellationException) {
+                                throw c
+                            } catch (e: Exception) {
+                                app.conversations.notify("已回滚技能 $slug 至 v$ver，同步失败：${e.message}")
+                            }
+                            viewingSkillVersions = null
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (e: Exception) {
+                            app.conversations.notify("回滚失败：${e.message}")
+                        } finally {
+                            rollingBackSkillVersion = false
+                        }
+                    }
+                }
+            },
+        )
+    }
     if (importSkillGitHub) {
         TextInputDialog(
             title = "从 GitHub 导入技能",
@@ -947,6 +1058,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             scope.launch {
                 busyMessage = "正在从 GitHub 克隆并校验 SKILL.md…"
                 try { app.extensions.importSkillFromGitHub(url) }
+                catch (c: CancellationException) { throw c }
                 catch (e: Exception) { app.conversations.notify("导入技能失败：${e.message}") }
                 finally { busyMessage = null }
             }
@@ -962,6 +1074,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             scope.launch {
                 busyMessage = "正在下载并校验插件包…"
                 try { app.extensions.importPluginFromGitHub(url) }
+                catch (c: CancellationException) { throw c }
                 catch (e: Exception) { app.conversations.notify("安装插件失败：${e.message}") }
                 finally { busyMessage = null }
             }
@@ -987,7 +1100,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             else -> Triple(
                 "导入资源库备份 JSON",
                 "合并导入指令、MCP、子代理、钩子和插件包信息，保留已有加密密钥",
-                "{\"format\": \"solbraid-extensions-v1\", \"registry\": {...}}",
+                "{\"format\": \"galiais-extensions-v1\", \"registry\": {...}}",
             )
         }
         PasteImportSheet(
@@ -1006,6 +1119,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                             scope.launch {
                                 busyMessage = "正在解析并保存 SKILL.md…"
                                 try { app.extensions.importSkillFromMarkdown(raw) }
+                                catch (c: CancellationException) { throw c }
                                 catch (e: Exception) { app.conversations.notify("导入技能失败：${e.message}") }
                                 finally { busyMessage = null }
                             }
@@ -1013,6 +1127,8 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                         }
                         else -> null
                     }
+                } catch (c: CancellationException) {
+                    throw c
                 } catch (e: Exception) {
                     e.message ?: "解析失败，请检查格式"
                 }

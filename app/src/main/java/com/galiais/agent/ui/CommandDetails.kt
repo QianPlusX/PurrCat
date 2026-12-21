@@ -1,11 +1,11 @@
 package com.galiais.agent.ui
 
-import android.content.ClipData
+import com.galiais.agent.ui.ds.rememberSolClipboard
+
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,8 +23,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -153,7 +151,7 @@ private fun CommandActions(
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
-    val clipboard = LocalClipboard.current
+    val clipboard = rememberSolClipboard()
     CompositionLocalProvider(LocalSolCodeActions provides true) {
         SolActionStrip(wrap = true) {
             if (toggleLabel != null) {
@@ -169,13 +167,13 @@ private fun CommandActions(
                 )
             }
             if (command != null) {
-                SolCopyAction("复制命令") {
-                    clipboard.setClipEntry(ClipData.newPlainText("cmd", command).toClipEntry())
+                SolCopyAction("复制命令", targetKey = command) {
+                    clipboard.write("cmd", command)
                 }
             }
             if (output != null) {
-                SolCopyAction("复制输出") {
-                    clipboard.setClipEntry(ClipData.newPlainText("output", output).toClipEntry())
+                SolCopyAction("复制输出", targetKey = output) {
+                    clipboard.write("output", output)
                 }
             }
         }
@@ -184,22 +182,26 @@ private fun CommandActions(
 
 @Composable
 private fun CommandOutput(item: TimelineItem.CommandRun, output: String?, compact: Boolean) {
-    if (compact && output != null) {
-        val report = remember(item.command, item.output, item.exitCode) {
-            parseTestBuildReport(item.command, item.output, item.exitCode)
-        }
-        if (report != null) TestBuildReportCard(report)
-    }
     if (output != null) {
+        if (item.status != ItemStatus.RUNNING) {
+            val report by rememberBackgroundValue<TestBuildReport?>(null, item.command, output, item.exitCode) {
+                parseTestBuildReport(item.command, output, item.exitCode)
+            }
+            report?.let { TestBuildReportCard(it, onCode = true) }
+        }
+        val limit = if (compact) 12_000 else 20_000
+        if (output.length > limit) {
+            Text("仅显示末尾 $limit 个字符，复制可获取全部输出", style = SolTextRole.CodeCaption.style(), color = G.codeMuted)
+        }
         SelectionContainer {
             Text(
-                text = remember(output, compact) { output.takeLast(if (compact) 12_000 else 20_000) },
+                text = remember(output, limit) { output.takeLast(limit) },
                 fontFamily = Mono,
                 fontSize = D.codeSize(if (compact) 11.5f else 12f),
                 lineHeight = D.codeSize(if (compact) 16f else 17f),
                 color = G.codeInk,
                 modifier = Modifier.fillMaxWidth().heightIn(max = if (compact) 220.dp else 280.dp)
-                    .verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState()),
             )
         }
     } else if (item.status == ItemStatus.RUNNING) {

@@ -25,7 +25,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -39,7 +38,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
-import com.galiais.agent.engine.FileEntry
+import com.galiais.agent.ui.files.DirectoryListContent
+import com.galiais.agent.ui.files.rememberDirectoryListing
 import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.engine.SshKeyInfo
 import com.galiais.agent.engine.SshRemoteEntry
@@ -448,7 +448,7 @@ fun GenerateSshKeyDialog(
 ) {
     var keyName by remember { mutableStateOf("id_ed25519") }
     var keyType by remember { mutableStateOf("ed25519") }
-    var comment by remember { mutableStateOf("solbraid-mobile") }
+    var comment by remember { mutableStateOf("galiais-mobile") }
     var passphrase by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -508,7 +508,7 @@ fun GenerateSshKeyDialog(
                 } else {
                     busy = true
                     scope.launch {
-                        try { onConfirm(clean, keyType, comment.trim().ifBlank { "solbraid-mobile" }, passphrase) }
+                        try { onConfirm(clean, keyType, comment.trim().ifBlank { "galiais-mobile" }, passphrase) }
                         catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
                         catch (e: Exception) { error = e.message ?: "生成失败" }
                         finally { busy = false }
@@ -611,12 +611,9 @@ fun SftpBrowserSheet(
 ) {
     val scope = rememberCoroutineScope()
     var requestPath by remember(host.id) { mutableStateOf(host.defaultPath.ifBlank { "." }) }
-    var displayPath by remember(host.id) { mutableStateOf(host.defaultPath.ifBlank { "." }) }
-    var entries by remember { mutableStateOf<List<SshRemoteEntry>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
     var busyLabel by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
+    var error by remember(requestPath, reloadNonce) { mutableStateOf<String?>(null) }
     var showMkdir by remember { mutableStateOf(false) }
     var showUploadPicker by remember { mutableStateOf(false) }
     var actionEntry by remember { mutableStateOf<SshRemoteEntry?>(null) }
@@ -624,23 +621,11 @@ fun SftpBrowserSheet(
     var editingFile by remember { mutableStateOf<SshRemoteEntry?>(null) }
     var jumpPath by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(host.id, requestPath, reloadNonce) {
-        loading = true
-        error = null
-        try {
-            val (resolved, list) = app.envSsh.sftpList(host, requestPath)
-            if (resolved.isNotBlank()) {
-                displayPath = resolved
-            }
-            entries = list
-        } catch (cancel: kotlinx.coroutines.CancellationException) {
-            throw cancel
-        } catch (e: Exception) {
-            error = e.message ?: "读取远端目录失败"
-        } finally {
-            loading = false
-        }
+    val listing = rememberDirectoryListing(requestPath, reloadNonce, host.id) { path ->
+        app.envSsh.sftpList(host, path)
     }
+    val displayPath = listing.path
+    val available = listing.rows != null && listing.error == null
 
     GaliaisSheet(onDismissRequest = onDismiss) {
         Column(
@@ -668,13 +653,13 @@ fun SftpBrowserSheet(
                         requestPath = if (idx <= 0) "/" else trimmed.substring(0, idx)
                     })
                 }
-                CompactActionButton(text = "新建目录", icon = GaliaisIcons.FolderPlus, onClick = { showMkdir = true })
-                CompactActionButton(text = "上传", tonal = true, onClick = { showUploadPicker = true })
+                CompactActionButton(text = "新建目录", enabled = available, icon = GaliaisIcons.FolderPlus, onClick = { showMkdir = true })
+                CompactActionButton(text = "上传", enabled = available, tonal = true, onClick = { showUploadPicker = true })
                 CompactActionButton(text = "转到路径", onClick = { jumpPath = displayPath })
-                CompactActionButton(text = "在此开终端", tonal = true, onClick = { onOpenTerminalAt(displayPath) })
+                CompactActionButton(text = "在此开终端", enabled = available, tonal = true, onClick = { onOpenTerminalAt(displayPath) })
             }
 
-            HeaderProgressSlot(loading)
+            HeaderProgressSlot(listing.loading)
             busyLabel?.let {
                 Text(it, style = SolTheme.typography.bodySmall, color = G.accent)
             }
@@ -685,11 +670,7 @@ fun SftpBrowserSheet(
                 }
             }
 
-            if (loading) {
-                Text("正在读取远端目录…", style = SolTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.padding(8.dp))
-            } else if (entries.isEmpty() && error == null) {
-                CrispCard { Text("此远端目录为空。", style = SolTheme.typography.bodySmall, color = G.inkMuted) }
-            } else {
+            DirectoryListContent(listing) { _, entries, interactive ->
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -731,7 +712,7 @@ fun SftpBrowserSheet(
                                     IconButton(onClick = { rowMenu = true }, modifier = Modifier.size(38.dp)) {
                                         SolIcon(GaliaisIcons.MoreHoriz, contentDescription = "文件操作", tint = G.inkMuted, modifier = Modifier.size(17.dp))
                                     }
-                                    GaliaisDropdownMenu(expanded = rowMenu, onDismissRequest = { rowMenu = false }) {
+                                    GaliaisDropdownMenu(expanded = interactive && rowMenu, onDismissRequest = { rowMenu = false }) {
                                         Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             if (!entry.directory) {
                                                 GaliaisMenuRow("在线编辑", icon = GaliaisIcons.Edit, onClick = { rowMenu = false; editingFile = entry })
@@ -865,17 +846,7 @@ private fun LocalUploadPickerDialog(
     onPickFile: (String) -> Unit,
 ) {
     var localDir by remember { mutableStateOf(startDir) }
-    var items by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
-    var loadErr by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(localDir) {
-        loadErr = null
-        try {
-            items = files.list(localDir)
-        } catch (e: Exception) {
-            loadErr = e.message ?: "读取本地目录失败"
-        }
-    }
+    val listing = rememberDirectoryListing(localDir) { path -> path to files.list(path) }
 
     GaliaisAlertDialog(
         onDismissRequest = onDismiss,
@@ -892,33 +863,32 @@ private fun LocalUploadPickerDialog(
                         })
                     }
                 }
-                loadErr?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
-                SecondaryPillButton("上传当前目录", enabled = loadErr == null, onClick = { onPickFile(localDir) })
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 300.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    items.forEach { f ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    if (f.directory) localDir = f.path else onPickFile(f.path)
-                                }
-                                .padding(vertical = 7.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            SolIcon(
-                                if (f.directory) GaliaisIcons.Folder else GaliaisIcons.File,
-                                contentDescription = null,
-                                tint = if (f.directory) G.accent else G.inkMuted,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Text(f.name, style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                HeaderProgressSlot(listing.loading)
+                SecondaryPillButton("上传当前目录", enabled = listing.rows != null && listing.error == null, onClick = { onPickFile(localDir) })
+                DirectoryListContent(listing) { _, rows, _ ->
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(rows, key = { it.path }) { f ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (f.directory) localDir = f.path else onPickFile(f.path)
+                                    }
+                                    .padding(vertical = 7.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                SolIcon(
+                                    if (f.directory) GaliaisIcons.Folder else GaliaisIcons.File,
+                                    contentDescription = null,
+                                    tint = if (f.directory) G.accent else G.inkMuted,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(f.name, style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
                 }

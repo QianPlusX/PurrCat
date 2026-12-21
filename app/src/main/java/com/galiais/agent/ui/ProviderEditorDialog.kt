@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,16 +60,21 @@ import android.content.ClipboardManager
 import android.content.Context
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.CustomProvider
+import com.galiais.agent.engine.ModelCapability
 import com.galiais.agent.engine.ModelCapabilityCategory
 import com.galiais.agent.engine.PROVIDER_HEADER_TEMPLATES
+import com.galiais.agent.engine.REASONING_EFFORT_VALUES
 import com.galiais.agent.engine.ParsedProviderDraft
 import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderBalanceConfig
 import com.galiais.agent.engine.ProviderBalanceSnapshot
 import com.galiais.agent.engine.ProviderKeyMeta
 import com.galiais.agent.engine.ProviderProtocol
+import com.galiais.agent.engine.saveCustomProtocol
+import com.galiais.agent.engine.inferModelCapability
 import com.galiais.agent.engine.inferModelCatalogMetadata
 import com.galiais.agent.engine.isNonChatNoiseModel
+import com.galiais.agent.engine.parseModelCatalogCapabilities
 import com.galiais.agent.engine.normalizedEndpoints
 import com.galiais.agent.engine.parsePastedProvider
 import com.galiais.agent.engine.rewriteEndpointOrigin
@@ -111,10 +117,10 @@ internal fun validateProviderForm(
         error.message ?: "请输入有效的服务商地址"
     }
     val translatorId = customProtocolId.trim()
-    // Custom translators currently use plugin:<id>; the enum only has built-in protocols.
     val missingTranslator = (protocol.name == "CUSTOM" && translatorId.isEmpty()) ||
         (customProtocolId.isNotEmpty() && translatorId.isEmpty()) ||
-        (translatorId.startsWith("plugin:") && translatorId.removePrefix("plugin:").isBlank())
+        (translatorId.startsWith("plugin:") && translatorId.removePrefix("plugin:").isBlank()) ||
+        (translatorId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) && translatorId.removePrefix(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX).isBlank())
     val priceRate = priceRateText.trim().toDoubleOrNull()
     val invalidPriceRate = billingKind !in setOf("plan", "free") &&
         (priceRate == null || !priceRate.isFinite() || priceRate < 0.0)
@@ -185,8 +191,11 @@ fun ProviderEditorDialog(
 ) {
     val context = LocalContext.current
     val runtime by app.runtime.snapshot.collectAsState()
+    val settingsState by app.settings.state.collectAsState()
+    val customProtocols = settingsState.customProtocols
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
     val pluginTranslators = remember(hostPlugins) { if (hostPlugins.safeMode) emptyList() else hostPlugins.translators }
+    var showInlineProtocolEditor by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val id = remember(initial) { initial?.id ?: newProviderId() }
     var name by remember(initial) { mutableStateOf(initial?.name ?: "") }
@@ -254,11 +263,21 @@ fun ProviderEditorDialog(
     var setCodexDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.codexProviderId == initial.id) }
     var setClaudeDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.claudeProviderId == initial.id) }
     var setAgyDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.agentProviders["antigravity"] == initial.id) }
+    var setPiDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.agentProviders["pi"] == initial.id) }
+    var setOpenCodeDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.agentProviders["opencode2"] == initial.id) }
+    var setOmpDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.agentProviders["omp"] == initial.id) }
     val models = remember(initial) {
         mutableStateListOf<String>().apply {
             addAll(initial?.models.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }.distinct())
         }
     }
+    val modelEfforts = remember(initial) {
+        mutableStateMapOf<String, List<String>>().apply { putAll(initial?.modelEfforts.orEmpty()) }
+    }
+    val modelCapabilities = remember(initial) {
+        mutableStateMapOf<String, ModelCapability>().apply { putAll(initial?.modelCapabilities.orEmpty()) }
+    }
+    var capabilityModel by remember(initial) { mutableStateOf(initial?.models?.firstOrNull().orEmpty()) }
     var newModel by remember { mutableStateOf("") }
     var modelInputError by remember { mutableStateOf<String?>(null) }
     var modelMapText by remember(initial) { mutableStateOf(initial?.modelMap?.let { formatPairs(it, " -> ") } ?: "") }
@@ -274,7 +293,7 @@ fun ProviderEditorDialog(
     var managingSelectedModels by remember { mutableStateOf(false) }
     var detectedSetup by remember(initial) { mutableStateOf<Triple<String, CustomProvider, org.json.JSONObject>?>(null) }
     val suggestedProtocol = remember(baseUrl, protocol, customProtocolId, autoDetectProtocol) {
-        if (customProtocolId.startsWith("plugin:") || autoDetectProtocol) null
+        if (customProtocolId.startsWith("plugin:") || customProtocolId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) || autoDetectProtocol) null
         else suggestProtocolForUrl(baseUrl)?.takeIf { it != protocol }
     }
     var saveAttempted by remember(initial) { mutableStateOf(false) }
@@ -407,7 +426,11 @@ fun ProviderEditorDialog(
     }
 
     fun parseModelProtocols(text: String): Map<String, String> =
-        parseModelMap(text).filterValues { v -> ProviderProtocol.entries.any { it.id == v } }
+        parseModelMap(text).filterValues { v ->
+            ProviderProtocol.entries.any { it.id == v } ||
+                v.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) ||
+                v.startsWith("plugin:")
+        }
 
     fun draftProvider(): CustomProvider {
         val effectiveRate = if (billingKind in setOf("plan", "free")) 0.0
@@ -424,7 +447,9 @@ fun ProviderEditorDialog(
             authMode = authMode,
             models = models.distinct(),
             modelMap = parseModelMap(modelMapText),
-            modelEfforts = initial?.modelEfforts.orEmpty(),
+            modelEfforts = modelEfforts.filterKeys { it in models }.toMap(),
+            modelServiceTiers = initial?.modelServiceTiers.orEmpty(),
+            modelCapabilities = modelCapabilities.filterKeys { it in models }.filterValues { !it.isEmpty }.toMap(),
             headers = parsePairs(headersText, ':'),
             queryParams = parsePairs(queryText, '='),
             hasApiKey = (initial?.hasApiKey == true && !clearKey) || apiKey.isNotBlank() || backupKeys.isNotEmpty(),
@@ -432,6 +457,7 @@ fun ProviderEditorDialog(
             responsesUrl = if (protocol == ProviderProtocol.OPENAI_RESPONSES) "" else responsesUrl.trim(),
             anthropicUrl = if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES) "" else anthropicUrl.trim(),
             geminiUrl = if (protocol == ProviderProtocol.GOOGLE_GEMINI) "" else geminiUrl.trim(),
+            customProtocolEndpoints = initial?.customProtocolEndpoints.orEmpty(),
             extraBodyJson = cleanExtra,
             requestOptions = requestOptions.build(),
             billingKind = billingKind,
@@ -582,9 +608,13 @@ fun ProviderEditorDialog(
                 // 协议选择器
                 Box {
                     val activeTranslator = pluginTranslators.firstOrNull { "plugin:${it.id}" == customProtocolId }
-                    val protoLabel = if (customProtocolId.startsWith("plugin:")) {
-                        "插件协议：${activeTranslator?.name ?: customProtocolId.removePrefix("plugin:")}"
-                    } else if (autoDetectProtocol) "自动识别" else protocol.label
+                    val activeCustomProto = customProtocols.firstOrNull { it.wireId == customProtocolId }
+                    val protoLabel = when {
+                        customProtocolId.startsWith("plugin:") -> "插件协议：${activeTranslator?.name ?: customProtocolId.removePrefix("plugin:")}"
+                        customProtocolId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) -> "自定义协议：${activeCustomProto?.name ?: customProtocolId.removePrefix(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX)}"
+                        autoDetectProtocol -> "自动识别"
+                        else -> protocol.label
+                    }
                     PickerField(
                         label = "接口协议",
                         value = protoLabel,
@@ -620,6 +650,30 @@ fun ProviderEditorDialog(
                                     },
                                 )
                             }
+                            MenuDivider()
+                            customProtocols.forEach { cp ->
+                                GaliaisMenuRow(
+                                    title = "自定义：${cp.name} · ${cp.wireId}",
+                                    subtitle = cp.previewEndpoint(baseUrl),
+                                    selected = customProtocolId == cp.wireId,
+                                    onClick = {
+                                        customProtocolEdited = true
+                                        customProtocolId = cp.wireId
+                                        autoDetectProtocol = false
+                                        authMode = cp.defaultAuth
+                                        protocolMenu = false
+                                    },
+                                )
+                            }
+                            GaliaisMenuRow(
+                                title = "+ 新建自定义协议接口…",
+                                subtitle = "自定义端点路径、鉴权头、模板与子端点映射",
+                                selected = false,
+                                onClick = {
+                                    protocolMenu = false
+                                    showInlineProtocolEditor = true
+                                },
+                            )
                             if (pluginTranslators.isNotEmpty()) {
                                 MenuDivider()
                                 pluginTranslators.forEach { tr ->
@@ -646,9 +700,17 @@ fun ProviderEditorDialog(
                 val activePluginTranslator = remember(pluginTranslators, customProtocolId) {
                     pluginTranslators.firstOrNull { "plugin:${it.id}" == customProtocolId }
                 }
+                val activeCustomProtocolSpec = remember(customProtocols, customProtocolId) {
+                    customProtocols.firstOrNull { it.wireId == customProtocolId }
+                }
                 Text(
-                    if (customProtocolId.startsWith("plugin:")) "由 $customProtocolId 插件转换协议"
-                    else if (autoDetectProtocol) "填写地址与 API Key 后自动匹配协议。" else protocol.hint,
+                    when {
+                        customProtocolId.startsWith("plugin:") -> "由 $customProtocolId 插件转换协议"
+                        activeCustomProtocolSpec != null -> "${activeCustomProtocolSpec.previewEndpoint(baseUrl)}${if (activeCustomProtocolSpec.description.isNotBlank()) " · ${activeCustomProtocolSpec.description}" else ""}"
+                        customProtocolId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) -> "自定义协议 $customProtocolId"
+                        autoDetectProtocol -> "填写地址与 API Key 后自动匹配协议。"
+                        else -> protocol.hint
+                    },
                     style = SolTheme.typography.bodySmall,
                     color = G.inkSubtle,
                 )
@@ -661,6 +723,22 @@ fun ProviderEditorDialog(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         )
                     }
+                }
+                if (showInlineProtocolEditor) {
+                    CustomProtocolEditorDialog(
+                        initial = null,
+                        existingIds = customProtocols.map { it.id }.toSet(),
+                        onDismiss = { showInlineProtocolEditor = false },
+                        onSave = { saved ->
+                            app.settings.saveCustomProtocol(saved)
+                            scope.launch { runCatching { app.conversations.syncProvidersNow(force = true) } }
+                            customProtocolEdited = true
+                            customProtocolId = saved.wireId
+                            autoDetectProtocol = false
+                            authMode = saved.defaultAuth
+                            showInlineProtocolEditor = false
+                        },
+                    )
                 }
 
                 GaliaisTextField(
@@ -970,6 +1048,10 @@ fun ProviderEditorDialog(
                                             }
                                         }
                                     }
+                                    val fetchedCaps = parseModelCatalogCapabilities(res.optJSONArray("catalog"))
+                                    fetchedCaps.forEach { (id, capability) ->
+                                        if (id in list) modelCapabilities[id] = modelCapabilities[id]?.mergedWith(capability) ?: capability
+                                    }
                                     if (list.isEmpty()) {
                                         statusText = "连接正常，耗时 ${ms} 毫秒。未返回模型列表，可手动添加"
                                         statusError = false
@@ -1128,7 +1210,150 @@ fun ProviderEditorDialog(
                     }
                 }
 
-                // 卡片 3：默认绑定 Agent
+                // 卡片 3：模型能力
+                CrispCard(padding = PaddingValues(13.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("模型能力", style = SolTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = G.ink)
+                        Text(
+                            "写入 OpenCode / Pi / OMP 原生配置，留空按模型名自动识别",
+                            style = SolTheme.typography.bodySmall,
+                            color = G.inkMuted,
+                        )
+                        if (models.isEmpty()) {
+                            Text("请先添加或拉取模型。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
+                        } else {
+                            LaunchedEffect(models.toList()) {
+                                if (capabilityModel !in models) capabilityModel = models.first()
+                            }
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(models.distinct(), key = { it }) { model ->
+                                    SelectableChip(
+                                        text = model,
+                                        selected = model == capabilityModel,
+                                        onClick = { capabilityModel = model },
+                                    )
+                                }
+                            }
+                            val inferred = remember(capabilityModel) { inferModelCapability(capabilityModel) }
+                            val explicit = modelCapabilities[capabilityModel]
+                            val shown = explicit ?: inferred
+                            var contextText by remember(capabilityModel, explicit?.contextWindow) {
+                                mutableStateOf(shown.contextWindow?.toString().orEmpty())
+                            }
+                            var maxOutputText by remember(capabilityModel, explicit?.maxOutputTokens) {
+                                mutableStateOf(shown.maxOutputTokens?.toString().orEmpty())
+                            }
+                            var inputTypes by remember(capabilityModel, explicit?.inputTypes) {
+                                mutableStateOf(shown.inputTypes)
+                            }
+                            var reasoningFlag by remember(capabilityModel, explicit?.supportsReasoning) {
+                                mutableStateOf(shown.supportsReasoning)
+                            }
+                            fun commitCapability(
+                                context: String,
+                                output: String,
+                                inputs: List<String>,
+                                reasoning: Boolean?,
+                            ) {
+                                modelCapabilities[capabilityModel] = ModelCapability(
+                                    contextWindow = context.toLongOrNull()?.takeIf { it > 0 },
+                                    maxOutputTokens = output.toLongOrNull()?.takeIf { it > 0 },
+                                    inputTypes = ModelCapability.normalizeInputTypes(inputs),
+                                    supportsReasoning = reasoning,
+                                )
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GaliaisTextField(
+                                    value = contextText,
+                                    onValueChange = { raw ->
+                                        contextText = raw.filter(Char::isDigit).take(10)
+                                        commitCapability(contextText, maxOutputText, inputTypes, reasoningFlag)
+                                    },
+                                    label = { Text("上下文窗口 tokens") },
+                                    placeholder = { Text("自动") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                GaliaisTextField(
+                                    value = maxOutputText,
+                                    onValueChange = { raw ->
+                                        maxOutputText = raw.filter(Char::isDigit).take(10)
+                                        commitCapability(contextText, maxOutputText, inputTypes, reasoningFlag)
+                                    },
+                                    label = { Text("最大输出 tokens") },
+                                    placeholder = { Text("自动") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Text("输入类型", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                ModelCapability.INPUT_TYPES.forEach { kind ->
+                                    val active = kind in inputTypes
+                                    SelectableChip(
+                                        text = kind,
+                                        selected = active,
+                                        onClick = {
+                                            inputTypes = ModelCapability.normalizeInputTypes(
+                                                if (active) inputTypes - kind else inputTypes + kind,
+                                            )
+                                            commitCapability(contextText, maxOutputText, inputTypes, reasoningFlag)
+                                        },
+                                    )
+                                }
+                            }
+                            AgentOptionChips(
+                                title = "推理支持",
+                                options = listOf(null to "自动", "true" to "支持", "false" to "不支持"),
+                                selected = reasoningFlag?.toString(),
+                                onSelect = { value ->
+                                    reasoningFlag = value?.toBooleanStrictOrNull()
+                                    commitCapability(contextText, maxOutputText, inputTypes, reasoningFlag)
+                                },
+                            )
+                            Text("可选推理强度", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                            val effortPool = remember(currentSettings.customReasoningEfforts) {
+                                (REASONING_EFFORT_VALUES + currentSettings.customReasoningEfforts).distinct()
+                            }
+                            val selectedEfforts = modelEfforts[capabilityModel].orEmpty()
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                effortPool.forEach { effort ->
+                                    val active = effort in selectedEfforts
+                                    SelectableChip(
+                                        text = effort,
+                                        selected = active,
+                                        onClick = {
+                                            modelEfforts[capabilityModel] = if (active) {
+                                                selectedEfforts - effort
+                                            } else {
+                                                selectedEfforts + effort
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SecondaryPillButton("按模型名识别", onClick = {
+                                    val next = inferModelCapability(capabilityModel)
+                                    modelCapabilities[capabilityModel] = next
+                                    modelEfforts.remove(capabilityModel)
+                                })
+                                SecondaryPillButton("恢复自动", onClick = {
+                                    modelCapabilities.remove(capabilityModel)
+                                    modelEfforts.remove(capabilityModel)
+                                })
+                            }
+                        }
+                    }
+                }
+
+                // 卡片 4：默认绑定 Agent
                 CrispCard(padding = PaddingValues(13.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("设为默认服务商", style = SolTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = G.ink)
@@ -1136,9 +1361,15 @@ fun ProviderEditorDialog(
                             isCodex = setCodexDefault,
                             isClaude = setClaudeDefault,
                             isAgy = setAgyDefault,
+                            isPi = setPiDefault,
+                            isOpenCode = setOpenCodeDefault,
+                            isOmp = setOmpDefault,
                             onToggleCodex = { setCodexDefault = !setCodexDefault },
                             onToggleClaude = { setClaudeDefault = !setClaudeDefault },
                             onToggleAgy = { setAgyDefault = !setAgyDefault },
+                            onTogglePi = { setPiDefault = !setPiDefault },
+                            onToggleOpenCode = { setOpenCodeDefault = !setOpenCodeDefault },
+                            onToggleOmp = { setOmpDefault = !setOmpDefault },
                         )
                     }
                 }
@@ -1489,6 +1720,12 @@ fun ProviderEditorDialog(
                                 else if (currentSettings.claudeProviderId == saved.id) app.settings.setClaudeProvider(null)
                                 if (setAgyDefault) app.settings.setAgentProvider("antigravity", saved.id)
                                 else if (currentSettings.agentProviders["antigravity"] == saved.id) app.settings.setAgentProvider("antigravity", null)
+                                if (setPiDefault) app.settings.setAgentProvider("pi", saved.id)
+                                else if (currentSettings.agentProviders["pi"] == saved.id) app.settings.setAgentProvider("pi", null)
+                                if (setOpenCodeDefault) app.settings.setAgentProvider("opencode2", saved.id)
+                                else if (currentSettings.agentProviders["opencode2"] == saved.id) app.settings.setAgentProvider("opencode2", null)
+                                if (setOmpDefault) app.settings.setAgentProvider("omp", saved.id)
+                                else if (currentSettings.agentProviders["omp"] == saved.id) app.settings.setAgentProvider("omp", null)
                                 onSaved(saved)
                             } catch (error: Exception) {
                                 statusText = error.message

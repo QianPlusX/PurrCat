@@ -279,7 +279,7 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
   async function latexStatus() {
     const native = await detectLatexEngine();
     return {
-      offlineEngine: "solbraid-latex-v1",
+      offlineEngine: "galiais-latex-v1",
       nativeAvailable: Boolean(native),
       nativeEngine: native?.id || null,
       nativePath: native?.path || null,
@@ -296,12 +296,12 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
       return {
         ok: false,
         nativeAvailable: false,
-        engine: "solbraid-latex-v1",
+        engine: "galiais-latex-v1",
         log: "Linux 环境未安装 tectonic/xelatex/pdflatex，已使用内置离线 LaTeX 引擎渲染并支持直接导出 PDF。",
       };
     }
     const baseName = String(filename || "document").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/\.tex$/i, "").slice(0, 64) || "document";
-    const tmpDir = await fs.mkdtemp("/tmp/solbraid-tex-");
+    const tmpDir = await fs.mkdtemp("/tmp/galiais-tex-");
     try {
       const texFile = path.join(tmpDir, `${baseName}.tex`);
       const fullTex = /\\documentclass\b/.test(texSource)

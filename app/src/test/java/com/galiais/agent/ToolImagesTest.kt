@@ -19,7 +19,7 @@ class ToolImagesTest {
     }
 
     @Test fun screenshotsPreferStructuredResultAndLimitGallery() {
-        val meta = describeToolCall("mcp__host__solbraid_ctl", """{"action":"mobileScreenshot"}""")
+        val meta = describeToolCall("mcp__host__galiais_ctl", """{"action":"mobileScreenshot"}""")
         assertEquals(ToolCallKind.IMAGE, meta.kind)
         val result = """{"structuredContent":{"imagePath":"out.png"},"content":[{"path":"out.png"},{"type":"image","mimeType":"image/png","data":"AQID"}]}"""
         assertEquals(listOf("out.png"),

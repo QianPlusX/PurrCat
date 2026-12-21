@@ -1,0 +1,16 @@
+{
+  "manifestVersion": "1.0.0",
+  "apiVersion": "^1.0.0",
+  "id": "official.code-reviewer-bot",
+  "name": "代码审查 Bot 驱动",
+  "version": "1.0.0",
+  "description": "在受限进程中通过宿主 llm.invoke 能力执行结构化代码审查，离线时自动降级为静态启发式检查。",
+  "author": "PurrCat Official",
+  "kind": "local",
+  "executionTier": "process-isolated",
+  "entrypoint": "index.mjs",
+  "capabilities": {
+    "required": ["agent.driver", "bot.driver"],
+    "optional": ["llm.invoke"]
+  }
+}

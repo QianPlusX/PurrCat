@@ -1,0 +1,16 @@
+4540 app/src/main/java/com/galiais/agent/engine/ClaudeEngine.kt
+3941 app/src/main/java/com/galiais/agent/engine/CodexEngine.kt
+3365 app/src/main/java/com/galiais/agent/engine/ConversationRepository.kt
+4766 app/src/main/java/com/galiais/agent/engine/UniversalAgentEngine.kt
+3327 app/src/main/java/com/galiais/agent/engine/mobile/MobileUseEngine.kt
+4627 app/src/main/java/com/galiais/agent/ui/ChatScreen.kt
+2458 app/src/main/java/com/galiais/agent/ui/TimelineItems.kt
+8611 runtime/agent-hub.mjs
+2118 runtime/chroot-keepalive.sh
+2562 runtime/claude-host.mjs
+2403 runtime/extension-sync.mjs
+2186 runtime/history-search.mjs
+2716 runtime/plugin-kernel.mjs
+3541 runtime/provider-gateway.mjs
+3344 runtime/provider-translators.mjs
+5494 tools/self-test.mjs

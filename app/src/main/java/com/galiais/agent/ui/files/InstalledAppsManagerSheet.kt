@@ -41,7 +41,7 @@ import com.galiais.agent.ui.GaliaisSheet
 import com.galiais.agent.ui.SearchBar
 import com.galiais.agent.ui.SelectableChip
 import com.galiais.agent.ui.TagPill
-import com.galiais.agent.ui.ds.SolLinearProgress
+import com.galiais.agent.ui.HeaderProgressSlot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,7 +83,7 @@ internal fun InstalledAppsManagerSheet(
             }
             Text("提取目标目录：${destDir.absolutePath}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             SearchBar(value = query, onValueChange = { query = it }, placeholder = "搜索应用名或包名…")
-            if (loading || extractingPkg != null) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
+            HeaderProgressSlot(loading || extractingPkg != null)
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 items(apps, key = { it.packageName }) { entry ->
                     val isSplit = entry.splitDirs.isNotEmpty()

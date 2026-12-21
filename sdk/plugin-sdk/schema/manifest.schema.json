@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://purrcat.dev/schemas/plugin-manifest-v1.schema.json",
+  "title": "PurrCat Plugin Manifest",
+  "type": "object",
+  "required": ["id", "name", "version"],
+  "properties": {
+    "manifestVersion": {
+      "type": "string",
+      "default": "1.0.0"
+    },
+    "apiVersion": {
+      "type": "string",
+      "default": "^1.0.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?$"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 400
+    },
+    "author": {
+      "type": "string",
+      "maxLength": 80
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["local", "community", "builtin", "core"],
+      "default": "local"
+    },
+    "executionTier": {
+      "type": "string",
+      "enum": ["trusted-in-process", "worker-isolated", "process-isolated"],
+      "default": "process-isolated"
+    },
+    "entrypoint": {
+      "type": "string"
+    },
+    "capabilities": {
+      "type": "object",
+      "properties": {
+        "required": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/capability" },
+          "uniqueItems": true
+        },
+        "optional": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/capability" },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "allowedDomains": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "pattern": "^(?:\\*\\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+      }
+    },
+    "workspaceScopes": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "type": "string" }
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "uiSlots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "slot": { "$ref": "#/$defs/uiSlot" }
+        }
+      }
+    },
+    "settingsSchema": {
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "capability": {
+      "type": "string",
+      "enum": [
+        "host.info",
+        "log",
+        "lifecycle",
+        "storage.local",
+        "secrets.local",
+        "net.http",
+        "llm.invoke",
+        "settings.schema",
+        "commands",
+        "rpc",
+        "events.observe",
+        "events.publish",
+        "bridge.provide",
+        "bridge.call",
+        "bot.observe",
+        "bot.driver",
+        "ui.panel",
+        "ui.composerAction",
+        "ui.sdui",
+        "ui.slot",
+        "hooks.prompt",
+        "services.provide",
+        "services.consume",
+        "workspace.read",
+        "workspace.write",
+        "agent.driver",
+        "provider.translator",
+        "deps.npm"
+      ]
+    },
+    "uiSlot": {
+      "type": "string",
+      "enum": [
+        "nav.tab",
+        "global.overlay",
+        "home.topbar",
+        "home.banner",
+        "home.footer",
+        "home.replace",
+        "chat.topbar",
+        "chat.banner",
+        "chat.composerBar",
+        "chat.messageFooter",
+        "chat.replace",
+        "files.toolbar",
+        "files.banner",
+        "files.replace",
+        "ssh.toolbar",
+        "ssh.banner",
+        "ssh.replace",
+        "terminal.toolbar",
+        "settings.section",
+        "settings.replace",
+        "studio.toolbar"
+      ]
+    }
+  }
+}

@@ -19,8 +19,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
-data class PortTunnel(val vmPort: Int, val localPort: Int)
-
 /**
  * 通过 Agent Hub 将 Android 回环端口转发到本地 Linux 开发服务。
  * 每个连接独立排队，保证数据顺序与 EOF 顺序一致。

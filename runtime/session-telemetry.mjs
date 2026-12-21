@@ -179,7 +179,7 @@ export function inferContextWindowForModel(model = "", agent = "") {
   if (m.startsWith("gpt-4.1")) return 1_047_576;
   if (m.startsWith("gpt-6.2-sol") || m.startsWith("gpt-6.1-sol") || m.startsWith("gpt-6.1-terra")) return 500_000;
   if (m.startsWith("gpt-daybreak-red")) return 372_000;
-  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.includes("codex") || m.startsWith("gpt-daybreak")) return 272_000;
+  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.startsWith("gpt-reserve") || m.includes("codex") || m.startsWith("gpt-daybreak")) return 272_000;
   if (m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) return 200_000;
   if (m.startsWith("claude") || m.includes("claude-") || m === "sonnet" || m === "opus" || m === "haiku" || m === "fable") return 200_000;
   if (m.includes("qwen3") || m.includes("qwen-3")) return 262_144;
@@ -267,12 +267,14 @@ export function decodeAgyGenerationProto(rawBuf) {
 
   let inputTokens = 0;
   let outputTokens = 0;
+  let cacheWriteTokens = 0;
   let cacheReadTokens = 0;
   let thinkingTokens = 0;
   let responseTokens = 0;
   for (const uf of decodeProtoFields(usageBuf)) {
     if (uf.fieldNo === 2 && uf.wireType === 0) inputTokens = Number(uf.value);
     else if (uf.fieldNo === 3 && uf.wireType === 0) outputTokens = Number(uf.value);
+    else if (uf.fieldNo === 4 && uf.wireType === 0) cacheWriteTokens = Number(uf.value);
     else if (uf.fieldNo === 5 && uf.wireType === 0) cacheReadTokens = Number(uf.value);
     else if (uf.fieldNo === 9 && uf.wireType === 0) thinkingTokens = Number(uf.value);
     else if (uf.fieldNo === 10 && uf.wireType === 0) responseTokens = Number(uf.value);
@@ -299,6 +301,7 @@ export function decodeAgyGenerationProto(rawBuf) {
     model: modelId || modelDisplay || "",
     modelDisplay: modelDisplay || modelId || "",
     inputTokens: Math.max(0, inputTokens),
+    cacheWriteTokens: Math.max(0, cacheWriteTokens),
     cacheReadTokens: Math.max(0, cacheReadTokens),
     outputTokens: Math.max(0, outputTokens),
     thinkingTokens: Math.max(0, thinkingTokens),
@@ -394,7 +397,7 @@ export async function readAntigravitySessionTelemetry(sidOrOpts = {}, maybeOpts 
               if (!gRow?.data) continue;
               const g = decodeAgyGenerationProto(gRow.data);
               if (!g) continue;
-              const totalIn = g.inputTokens + g.cacheReadTokens;
+              const totalIn = g.inputTokens + g.cacheReadTokens + (g.cacheWriteTokens || 0);
               const outTok = g.outputTokens;
               if (totalIn <= 0 && outTok <= 0) continue;
               let stepTs = null;
@@ -417,7 +420,7 @@ export async function readAntigravitySessionTelemetry(sidOrOpts = {}, maybeOpts 
                 in: totalIn,
                 uncachedIn: g.inputTokens,
                 cacheRead: g.cacheReadTokens,
-                cacheWrite: 0,
+                cacheWrite: g.cacheWriteTokens || 0,
                 out: outTok,
                 reasoning: g.thinkingTokens,
                 ms: durationMs,
@@ -482,7 +485,7 @@ export async function readAntigravitySessionTelemetry(sidOrOpts = {}, maybeOpts 
       inputTokens: last.in,
       totalInputTokens: last.in,
       cachedInputTokens: last.cacheRead,
-      cacheWriteTokens: 0,
+      cacheWriteTokens: last.cacheWrite || 0,
       outputTokens: last.out,
       totalOutputTokens: last.out,
       reasoningTokens: last.reasoning,
@@ -852,6 +855,348 @@ export async function readClaudeSessionTelemetry(sidOrOpts = {}, maybeOpts = {})
   return claudeResult;
 }
 
+const OMP_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const ompTranscriptPathCache = new Map(); // remoteSessionId -> transcript path
+
+/** OMP's own context estimate: latest response total minus orchestrated subagent tokens. */
+function ompContextTokens(usage) {
+  if (!usage || typeof usage !== "object") return 0;
+  if (usage.contextTokens !== undefined && usage.contextTokens !== null) {
+    return Math.max(0, Number(usage.contextTokens) || 0);
+  }
+  const orchestration = usage.orchestration && typeof usage.orchestration === "object" ? usage.orchestration : null;
+  const orchestrated = orchestration
+    ? (Number(orchestration.input) || 0) + (Number(orchestration.output) || 0) + (Number(orchestration.cacheRead) || 0)
+    : 0;
+  const total = Number(usage.totalTokens)
+    || (Number(usage.input) || 0) + (Number(usage.output) || 0) + (Number(usage.cacheRead) || 0) + (Number(usage.cacheWrite) || 0);
+  return Math.max(0, total - orchestrated);
+}
+
+/** Normalize one OMP assistant usage payload, excluding orchestrated subagent tokens. */
+function ompUsageBreakdown(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const used = ompContextTokens(usage);
+  if (used <= 0) return null;
+  const orchestration = usage.orchestration && typeof usage.orchestration === "object" ? usage.orchestration : null;
+  const rawInput = Math.max(0, Number(usage.input) || 0);
+  const rawCacheRead = Math.max(0, Number(usage.cacheRead) || 0);
+  const rawCacheWrite = Math.max(0, Number(usage.cacheWrite) || 0);
+  const rawOutput = Math.max(0, Number(usage.output) || 0);
+  const rawReasoning = Math.max(0, Number(usage.reasoningTokens ?? usage.reasoning ?? 0) || 0);
+  const input = Math.max(0, rawInput - (orchestration ? Math.max(0, Number(orchestration.input) || 0) : 0));
+  const cacheRead = Math.max(0, rawCacheRead - (orchestration ? Math.max(0, Number(orchestration.cacheRead) || 0) : 0));
+  const cacheWrite = Math.max(0, rawCacheWrite - (orchestration ? Math.max(0, Number(orchestration.cacheWrite) || 0) : 0));
+  const output = Math.max(0, rawOutput - (orchestration ? Math.max(0, Number(orchestration.output) || 0) : 0));
+  const inputTokens = input + cacheRead + cacheWrite;
+  if (inputTokens <= 0 && output <= 0) return {used};
+  return {
+    used,
+    inputTokens,
+    cachedInputTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: output,
+    reasoningTokens: Math.min(output, rawReasoning),
+  };
+}
+
+/** Scan a transcript tail backwards for the newest assistant context footprint. */
+function latestOmpTranscriptUsage(text) {
+  const assistantRoleRe = /"role"\s*:\s*"assistant"/;
+  const lines = text.split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!assistantRoleRe.test(line)) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    if (entry.message.stopReason === "aborted" || entry.message.stopReason === "error") continue;
+    const usage = ompUsageBreakdown(entry.message.usage);
+    if (usage && usage.used > 0) return usage;
+  }
+  return null;
+}
+
+async function resolveOmpTranscriptPath(sessionsDir, remoteSessionId) {
+  const cacheKey = `${sessionsDir}\0${remoteSessionId}`;
+  const cached = ompTranscriptPathCache.get(cacheKey);
+  if (cached && fs.existsSync(cached)) return cached;
+  const found = await findFileContainingName(sessionsDir, remoteSessionId, 3);
+  if (!found) return null;
+  ompTranscriptPathCache.set(cacheKey, found);
+  return found;
+}
+
+/**
+ * Live context usage from an OMP session transcript (`<agentDir>/sessions/<cwd>/<ts>_<id>.jsonl`).
+ * OMP emits `usage_update` only once per ACP turn, so long multi-step turns need this per-step
+ * sample to keep the chat header in sync while the turn is still running.
+ */
+export async function readOmpSessionContextUsage(opts) {
+  const sessionsDir = String(opts.sessionsDir || "");
+  const remoteSessionId = String(opts.remoteSessionId || "").trim();
+  const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
+  if (!sessionsDir || !/^[a-zA-Z0-9._-]{4,128}$/.test(remoteSessionId)) return null;
+  const filePath = await resolveOmpTranscriptPath(sessionsDir, remoteSessionId);
+  if (!filePath) return null;
+  const stat = await fsp.stat(filePath).catch(() => null);
+  if (!stat?.isFile() || stat.size <= 0) return null;
+  const start = Math.max(0, stat.size - OMP_TRANSCRIPT_TAIL_BYTES);
+  const buffer = Buffer.allocUnsafe(stat.size - start);
+  const handle = await fsp.open(filePath, "r");
+  try {
+    await handle.read(buffer, 0, buffer.length, start);
+  } finally {
+    await handle.close();
+  }
+  const usage = latestOmpTranscriptUsage(buffer.toString("utf8"));
+  if (!usage || usage.used <= 0) return null;
+  return {
+    used: usage.used,
+    size: fallbackContextWindow,
+    ...(usage.inputTokens !== undefined ? {
+      inputTokens: usage.inputTokens,
+      cachedInputTokens: usage.cachedInputTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      outputTokens: usage.outputTokens,
+      reasoningTokens: usage.reasoningTokens,
+    } : {}),
+  };
+}
+
+const openCodeUsageCache = new Map(); // databaseFile + sessionId -> {stamp, usage}
+const OPENCODE_USAGE_CACHE_MAX = 32;
+
+/** OpenCode's own context estimate: newest response usage incl. reasoning and cache tokens. */
+function openCodeUsageBreakdown(tokens) {
+  if (!tokens || typeof tokens !== "object") return null;
+  const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : null;
+  const input = Math.max(0, Number(tokens.input) || 0);
+  const output = Math.max(0, Number(tokens.output) || 0);
+  const reasoning = Math.max(0, Number(tokens.reasoning) || 0);
+  const cacheRead = cache ? Math.max(0, Number(cache.read) || 0) : 0;
+  const cacheWrite = cache ? Math.max(0, Number(cache.write) || 0) : 0;
+  const inputTokens = input + cacheRead + cacheWrite;
+  const used = inputTokens + output + reasoning;
+  if (used <= 0) return null;
+  return {
+    used,
+    inputTokens,
+    cachedInputTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: output,
+    reasoningTokens: reasoning,
+  };
+}
+
+/**
+ * Live context usage from OpenCode's SQLite store (`session_message` rows): every assistant
+ * message carries the token usage of that model request, but OpenCode itself only emits an
+ * ACP `usage_update` when the whole turn finishes.
+ */
+export async function readOpenCodeSessionContextUsage(opts) {
+  const databaseFile = String(opts.databaseFile || "");
+  const sessionId = String(opts.sessionId || "").trim();
+  const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
+  if (!databaseFile || !sessionId) return null;
+  const cacheKey = `${databaseFile}\0${sessionId}`;
+  const stamp = `${readSqliteChangeStamp(databaseFile)}|${readSqliteChangeStamp(`${databaseFile}-wal`)}`;
+  const cached = openCodeUsageCache.get(cacheKey);
+  if (cached && cached.stamp === stamp) return cached.usage;
+  const DatabaseSync = await getNodeSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+  const remember = usage => {
+    openCodeUsageCache.delete(cacheKey);
+    openCodeUsageCache.set(cacheKey, {stamp, usage});
+    while (openCodeUsageCache.size > OPENCODE_USAGE_CACHE_MAX) {
+      openCodeUsageCache.delete(openCodeUsageCache.keys().next().value);
+    }
+    return usage;
+  };
+  const db = new DatabaseSync(databaseFile, {readOnly: true});
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;");
+    // A streaming response is persisted before its token usage exists, so skip rows without usage.
+    const rows = db.prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND data LIKE '%\"tokens\"%' ORDER BY seq DESC LIMIT 3").all(sessionId);
+    for (const row of rows) {
+      let message;
+      try {
+        message = JSON.parse(String(row.data));
+      } catch (error) {
+        throw new Error(`OpenCode 会话消息解析失败（${databaseFile}）：${error.message}`);
+      }
+      const usage = openCodeUsageBreakdown(message.tokens);
+      if (usage) return remember({...usage, size: fallbackContextWindow});
+    }
+    return remember(null);
+  } finally {
+    db.close();
+  }
+}
+
+/** Full-session telemetry from Pi or OMP JSONL transcript (`type: "message"`, `role: "assistant"`). */
+async function readPiOrOmpJsonlTelemetry({agentId, filePath, fallbackModel = "", fallbackContextWindow = 0}) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const raw = await fsp.readFile(filePath, "utf8").catch(() => "");
+  if (!raw.trim()) return null;
+  const steps = [];
+  let model = fallbackModel;
+  let totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheWrite = 0, totalReasoning = 0;
+  let lastUsed = 0;
+  let stepIdx = 0;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let entry;
+    try { entry = JSON.parse(trimmed); } catch { continue; }
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    if (entry.message.stopReason === "aborted" || entry.message.stopReason === "error") continue;
+    const usage = ompUsageBreakdown(entry.message.usage);
+    if (!usage) continue;
+    const stepModel = String(entry.message.model || entry.model || model || agentId);
+    if (stepModel) model = stepModel;
+    const ts = Number(entry.message.timestamp || entry.timestamp || Date.now()) || Date.now();
+    const inTok = usage.inputTokens || 0;
+    const outTok = usage.outputTokens || 0;
+    const cacheRead = usage.cachedInputTokens || 0;
+    const cacheWrite = usage.cacheWriteTokens || 0;
+    const reasoning = usage.reasoningTokens || 0;
+    totalInput += inTok;
+    totalOutput += outTok;
+    totalCacheRead += cacheRead;
+    totalCacheWrite += cacheWrite;
+    totalReasoning += reasoning;
+    lastUsed = usage.used;
+    const ctxWin = fallbackContextWindow || inferContextWindowForModel(stepModel, agentId);
+    steps.push({
+      t: ts,
+      dedupeKey: `${agentId}:jsonl:${path.basename(filePath)}:step:${stepIdx++}`,
+      model: stepModel,
+      in: inTok,
+      out: outTok,
+      cacheRead,
+      cacheWrite,
+      reasoning,
+      contextUsed: usage.used,
+      contextWindow: ctxWin,
+    });
+  }
+  if (!steps.length) return null;
+  const contextWindow = fallbackContextWindow || inferContextWindowForModel(model, agentId);
+  return {
+    agentId,
+    model,
+    contextUsed: lastUsed,
+    contextWindow,
+    totalInputTokens: totalInput,
+    totalOutputTokens: totalOutput,
+    cachedInputTokens: totalCacheRead,
+    cacheWriteTokens: totalCacheWrite,
+    reasoningTokens: totalReasoning,
+    totalTokens: totalInput + totalOutput,
+    stepCount: steps.length,
+    steps,
+  };
+}
+
+export async function readPiSessionTelemetry({home = process.env.HOME || os.homedir(), sessionId = "", remoteSessionId = "", localRecord = null} = {}) {
+  const candidates = [];
+  if (typeof remoteSessionId === "string" && remoteSessionId.endsWith(".jsonl") && fs.existsSync(remoteSessionId)) {
+    candidates.push(remoteSessionId);
+  }
+  if (!candidates.length && sessionId) {
+    const found = await findFileContainingName(path.join(home, ".galiais", "agent-sessions", "pi", ".pi-sessions"), sessionId, 2);
+    if (found) candidates.push(found);
+  }
+  if (!candidates.length) return null;
+  return await readPiOrOmpJsonlTelemetry({
+    agentId: "pi",
+    filePath: candidates[0],
+    fallbackModel: localRecord?.model || "pi",
+    fallbackContextWindow: Number(localRecord?.lastContextWindow || 0),
+  });
+}
+
+export async function readOmpSessionTelemetry({home = process.env.HOME || os.homedir(), remoteSessionId = "", localRecord = null} = {}) {
+  const sessionsDir = path.join(home, ".omp", "agent", "sessions");
+  const sid = String(remoteSessionId || "").trim();
+  if (!sid || !/^[a-zA-Z0-9._-]{4,128}$/.test(sid)) return null;
+  const filePath = await resolveOmpTranscriptPath(sessionsDir, sid);
+  if (!filePath) return null;
+  return await readPiOrOmpJsonlTelemetry({
+    agentId: "omp",
+    filePath,
+    fallbackModel: localRecord?.model || "omp",
+    fallbackContextWindow: Number(localRecord?.lastContextWindow || 0),
+  });
+}
+
+export async function readOpenCodeSessionTelemetry({home = process.env.HOME || os.homedir(), remoteSessionId = "", localRecord = null} = {}) {
+  const sid = String(remoteSessionId || "").trim();
+  if (!sid) return null;
+  const databaseFile = path.join(home, ".local", "share", "opencode", "opencode.db");
+  if (!fs.existsSync(databaseFile)) return null;
+  const DatabaseSync = await getNodeSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+  const db = new DatabaseSync(databaseFile, {readOnly: true});
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;");
+    const rows = db.prepare("SELECT id, seq, data FROM session_message WHERE session_id = ? AND type = 'assistant' AND data LIKE '%\"tokens\"%' ORDER BY seq ASC").all(sid);
+    const steps = [];
+    let model = localRecord?.model || "opencode2";
+    let totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheWrite = 0, totalReasoning = 0;
+    let lastUsed = 0;
+    for (const row of rows) {
+      let msg;
+      try { msg = JSON.parse(String(row.data)); } catch { continue; }
+      const usage = openCodeUsageBreakdown(msg.tokens);
+      if (!usage) continue;
+      const stepModel = String(msg.modelID || msg.model || model || "opencode2");
+      if (stepModel) model = stepModel;
+      const ts = Number(msg.time?.completed || msg.time?.created || Date.now()) || Date.now();
+      totalInput += usage.inputTokens;
+      totalOutput += usage.outputTokens;
+      totalCacheRead += usage.cachedInputTokens;
+      totalCacheWrite += usage.cacheWriteTokens;
+      totalReasoning += usage.reasoningTokens;
+      lastUsed = usage.used;
+      const ctxWin = Number(localRecord?.lastContextWindow || 0) || inferContextWindowForModel(stepModel, "opencode2");
+      steps.push({
+        t: ts,
+        dedupeKey: `opencode2:db:${sid}:msg:${row.id || row.seq}`,
+        model: stepModel,
+        in: usage.inputTokens,
+        out: usage.outputTokens,
+        cacheRead: usage.cachedInputTokens,
+        cacheWrite: usage.cacheWriteTokens,
+        reasoning: usage.reasoningTokens,
+        contextUsed: usage.used,
+        contextWindow: ctxWin,
+      });
+    }
+    if (!steps.length) return null;
+    const contextWindow = Number(localRecord?.lastContextWindow || 0) || inferContextWindowForModel(model, "opencode2");
+    return {
+      agentId: "opencode2",
+      model,
+      contextUsed: lastUsed,
+      contextWindow,
+      totalInputTokens: totalInput,
+      totalOutputTokens: totalOutput,
+      cachedInputTokens: totalCacheRead,
+      cacheWriteTokens: totalCacheWrite,
+      reasoningTokens: totalReasoning,
+      totalTokens: totalInput + totalOutput,
+      stepCount: steps.length,
+      steps,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
 export async function reconcileSessionTelemetryToLedger({
   home = process.env.HOME || os.homedir(),
   agent = "",
@@ -864,27 +1209,49 @@ export async function reconcileSessionTelemetryToLedger({
   recordUsageEvent = null,
 } = {}) {
   const cleanAgent = String(agentId || agent || "").trim().toLowerCase();
+  const baseAgent = cleanAgent.startsWith("ag_") ? "antigravity"
+    : cleanAgent.startsWith("cx_") ? "codex"
+      : (cleanAgent.startsWith("cc_") || cleanAgent.startsWith("cl_")) ? "claude"
+        : cleanAgent.startsWith("pi_") ? "pi"
+          : cleanAgent.startsWith("oc_") ? "opencode2"
+            : cleanAgent.startsWith("omp_") ? "omp"
+              : cleanAgent;
   let telemetry = null;
-  if (cleanAgent === "antigravity") {
+  if (baseAgent === "antigravity") {
     telemetry = await readAntigravitySessionTelemetry({home, remoteSessionId: remoteSessionId || sessionId, localRecord});
-  } else if (cleanAgent === "codex") {
+  } else if (baseAgent === "codex") {
     telemetry = await readCodexSessionTelemetry({home, threadId: remoteSessionId || sessionId, fallbackModel: localRecord?.model || "codex"});
-  } else if (cleanAgent === "claude") {
+  } else if (baseAgent === "claude") {
     telemetry = await readClaudeSessionTelemetry({home, sessionId: remoteSessionId || sessionId, fallbackModel: localRecord?.model || "claude"});
+  } else if (baseAgent === "pi") {
+    telemetry = await readPiSessionTelemetry({home, sessionId, remoteSessionId: remoteSessionId || sessionId, localRecord});
+  } else if (baseAgent === "omp") {
+    telemetry = await readOmpSessionTelemetry({home, remoteSessionId: remoteSessionId || sessionId, localRecord});
+  } else if (baseAgent === "opencode2") {
+    telemetry = await readOpenCodeSessionTelemetry({home, remoteSessionId: remoteSessionId || sessionId, localRecord});
   }
   if (!telemetry) return null;
 
   let newlyRecorded = 0;
   if (typeof recordUsageEvent === "function" && Array.isArray(telemetry.steps) && telemetry.steps.length > 0 && !localRecord?.providerId) {
-    const providerName = cleanAgent === "antigravity"
+    const providerName = baseAgent === "antigravity"
       ? "Google 官方"
-      : cleanAgent === "codex"
+      : baseAgent === "codex"
         ? "OpenAI 官方"
-        : "Anthropic 官方";
+        : baseAgent === "claude"
+          ? "Anthropic 官方"
+          : baseAgent === "pi"
+            ? "Pi 官方"
+            : baseAgent === "opencode2"
+              ? "OpenCode 官方"
+              : baseAgent === "omp"
+                ? "OMP 官方"
+                : `${baseAgent} 官方`;
     let pendingReplacePrefix = replacesPrefix ? String(replacesPrefix) : "";
+    const batch = [];
     for (const st of telemetry.steps) {
       if ((st.in || 0) <= 0 && (st.out || 0) <= 0) continue;
-      const res = await recordUsageEvent({
+      batch.push({
         t: st.t || Date.now(),
         dedupeKey: st.dedupeKey,
         ...(pendingReplacePrefix ? {replacesPrefix: pendingReplacePrefix} : {}),
@@ -911,9 +1278,15 @@ export async function reconcileSessionTelemetryToLedger({
         source: "direct",
         accountEmail: accountEmail || "",
       });
-      if (res !== false && res?.skipped !== true) {
-        newlyRecorded++;
-        pendingReplacePrefix = "";
+      pendingReplacePrefix = "";
+    }
+    if (batch.length > 0 && typeof recordUsageEvent.batch === "function") {
+      const res = await recordUsageEvent.batch(batch);
+      newlyRecorded = Number(res?.recorded || 0);
+    } else {
+      for (const item of batch) {
+        const res = await recordUsageEvent(item);
+        if (res !== false && res?.skipped !== true) newlyRecorded++;
       }
     }
   }

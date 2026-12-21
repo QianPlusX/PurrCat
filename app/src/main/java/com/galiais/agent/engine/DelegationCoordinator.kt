@@ -53,7 +53,8 @@ data class DelegationOverride(
         agentId = agentId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "inherit" && it != "self" },
         providerId = providerId,
         model = cleanDelegationText(model, 120),
-        effort = normalizeDelegationEffort(effort, customEfforts),
+        effort = if (effort == CODEX_PERSISTENT && (agentId == null || EngineKind.of(agentId).isCodexFamily)) effort
+            else normalizeDelegationEffort(effort, customEfforts),
         serviceTier = normalizeDelegationServiceTier(serviceTier, customTiers),
     )
 }
@@ -94,6 +95,9 @@ internal data class DelegationLaunchConfig(
     val collaborationMode: String? = null,
     val webSearch: String? = null,
     val inheritConfiguration: Boolean = false,
+    val bypassPermissions: Boolean = false,
+    val readOnly: Boolean = false,
+    val sandboxMode: String? = null,
 )
 
 @Immutable
@@ -104,6 +108,7 @@ internal data class DelegationApprovalSnapshot(
     val cwd: String,
     val original: DelegationLaunchConfig,
     val resuming: Boolean,
+    val readOnly: Boolean = false,
 ) {
     fun edited(override: DelegationOverride): DelegationLaunchConfig = resolveDelegationLaunchConfig(
         from, parent, settings, cwd,
@@ -113,10 +118,16 @@ internal data class DelegationApprovalSnapshot(
         explicitEffort = override.effort,
         explicitServiceTier = override.serviceTier,
         applyUserDefaults = false,
+        readOnly = readOnly,
     ).let { if (resuming) it.copy(inheritsParent = false) else it }
 }
 
 internal fun delegationItemId(engine: EngineKind, requestId: Any): String = "delegation-${engine.id}-$requestId"
+
+private fun EngineKind.delegationEfforts(custom: List<String>, customProvider: Boolean): List<String> {
+    val extras = if (customProvider) custom.filterNot { it == CODEX_PERSISTENT } else emptyList()
+    return if (isCodexFamily) extras + CODEX_PERSISTENT else extras
+}
 
 internal fun normalizeDelegationEffort(raw: String?, customAllowed: Collection<String> = emptyList()): String? {
     val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() && !it.equals("inherit", ignoreCase = true) } ?: return null
@@ -170,8 +181,8 @@ internal fun isParentInFullAccessMode(
 ): Boolean = parentState != null && when (AgentCatalog.baseEngineOf(from.id)) {
     "codex" -> (parentState.approvalPolicy ?: settings.approvalPolicy) == "never"
     "claude" -> parentState.permissionMode == "bypassPermissions"
-    "antigravity" -> parentState.permissionMode == "bypass"
-    else -> parentState.permissionMode == "bypass"
+    "antigravity" -> parentState.permissionMode == "bypass" || parentState.bypassPermissions
+    else -> parentState.bypassPermissions || parentState.permissionMode == "bypass"
 }
 
 /**
@@ -230,10 +241,10 @@ internal fun resolveDelegationProviderId(
     }?.id
 }
 
-internal fun CustomProvider.supportsDelegationAgent(agentId: String): Boolean = when (AgentCatalog.baseEngineOf(agentId)) {
-    "codex" -> protocol in setOf(ProviderProtocol.OPENAI_RESPONSES, ProviderProtocol.OPENAI_CHAT)
-    "claude" -> protocol in setOf(ProviderProtocol.ANTHROPIC_MESSAGES, ProviderProtocol.OPENAI_CHAT, ProviderProtocol.OPENAI_RESPONSES)
-    else -> AgentCatalog.find(agentId)?.providerBridge != null
+internal fun CustomProvider.supportsDelegationAgent(agentId: String): Boolean = when (val base = AgentCatalog.baseEngineOf(agentId)) {
+    "codex" -> protocol in setOf(ProviderProtocol.OPENAI_RESPONSES, ProviderProtocol.OPENAI_CHAT, ProviderProtocol.GOOGLE_GEMINI) || customProtocolId.trim().startsWith("plugin:") || customProtocolId.trim().startsWith(CUSTOM_PROTOCOL_PREFIX)
+    "claude" -> protocol in ProviderProtocol.entries || customProtocolId.trim().startsWith("plugin:") || customProtocolId.trim().startsWith(CUSTOM_PROTOCOL_PREFIX)
+    else -> AgentCatalog.find(base)?.providerBridge != null
 }
 
 /**
@@ -242,6 +253,9 @@ internal fun CustomProvider.supportsDelegationAgent(agentId: String): Boolean = 
  * - 用户在设置、子代理管理面板或审批卡指定目标引擎、模型、推理强度时精准覆盖；
  * - 跨引擎派生且父会话为完全访问模式时，自动映射等价免确认模式（Claude 仅在目录已信任时放行）。
  */
+internal fun delegationWriteLockPath(readOnly: Boolean, cwd: String?, defaultCwd: String): String? =
+    if (readOnly) null else (cwd ?: defaultCwd)
+
 internal fun resolveDelegationLaunchConfig(
     from: EngineKind,
     parentState: ConversationState?,
@@ -254,6 +268,7 @@ internal fun resolveDelegationLaunchConfig(
     sessionOverride: DelegationOverride? = null,
     applyUserDefaults: Boolean = true,
     explicitServiceTier: String? = null,
+    readOnly: Boolean = false,
 ): DelegationLaunchConfig {
     // null 会话覆盖表示跟随全局；空覆盖表示本会话明确继承父会话，不混入全局配置。
     val defaults = if (!applyUserDefaults) DelegationOverride() else sessionOverride?.normalized(settings.customReasoningEfforts, settings.customServiceTiers)
@@ -277,10 +292,10 @@ internal fun resolveDelegationLaunchConfig(
     val model = cleanDelegationText(explicitModel, 120) ?: configuredModel
     val matchesParentModel = sameProvider && model == parentState.model
     val isCustomProvider = !provider.isNullOrEmpty()
-    val allowedCustomEfforts = if (isCustomProvider) settings.customReasoningEfforts else emptyList()
+    val allowedCustomEfforts = target.delegationEfforts(settings.customReasoningEfforts, isCustomProvider)
     val allowedCustomTiers = if (isCustomProvider) settings.customServiceTiers else emptyList()
     val defaultEffort = applicable.effort.takeIf {
-        provider == defaultProvider && model == configuredModel
+        provider == defaultProvider && model == configuredModel && (it != CODEX_PERSISTENT || target.isCodexFamily)
     }
     val defaultTier = applicable.serviceTier.takeIf {
         provider == defaultProvider && model == configuredModel
@@ -288,34 +303,48 @@ internal fun resolveDelegationLaunchConfig(
     val useTargetModelDefaults = !sameProvider &&
         provider == (settings.defaultProviderIdFor(target) ?: "") && model == settings.defaultModelFor(target)
     val effort = normalizeDelegationEffort(explicitEffort, allowedCustomEfforts) ?: defaultEffort
-        ?: if (matchesParentModel) parentState.effort else if (useTargetModelDefaults) when (target.id) {
-            "codex" -> settings.codexEffort
-            "claude" -> settings.claudeEffort
-            "antigravity" -> settings.antigravityEffort
-            else -> null
-        } else null
+        ?: if (matchesParentModel) parentState.effort else if (useTargetModelDefaults) settings.defaultEffortFor(target) else null
     val resolvedServiceTier = if (!target.isCodexFamily) null else {
         normalizeDelegationServiceTier(explicitServiceTier, allowedCustomTiers)
             ?: defaultTier
             ?: if (matchesParentModel) parentState.serviceTier
             else settings.codexServiceTier.takeIf { useTargetModelDefaults }
     }
+    val targetBase = target.baseEngineId
+    val parentFullAccess = isParentInFullAccessMode(from, parentState, settings)
     val permissionMode = when {
-        sameEngineAsParent -> when (target.id) {
+        readOnly -> when (targetBase) {
+            "codex" -> "read-only"
+            "claude" -> "plan"
+            "opencode2" -> "plan"
+            else -> "plan"
+        }
+        sameEngineAsParent -> when (targetBase) {
             "codex" -> parentState?.approvalPolicy ?: settings.approvalPolicy
             "claude" -> when (val mode = parentState?.permissionMode ?: "default") {
                 "bypassPermissions" -> if (settings.claudeAlwaysTrust || resolvedCwd in settings.trustedProjects) mode else "default"
                 "auto" -> if (provider.isNullOrEmpty() && matchesParentModel) mode else "default"
                 else -> mode
             }
+            "opencode2" -> parentState?.permissionMode ?: "build"
             else -> parentState?.permissionMode ?: "default"
         }
-        isParentInFullAccessMode(from, parentState, settings) -> when (target.id) {
+        parentFullAccess -> when (targetBase) {
             "codex" -> "never"
             "claude" -> if (settings.claudeAlwaysTrust || resolvedCwd in settings.trustedProjects) "bypassPermissions" else "default"
             else -> "bypass"
         }
-        else -> if (target == EngineKind.CODEX) "on-request" else "default"
+        else -> when (targetBase) {
+            "codex" -> "on-request"
+            "opencode2" -> "build"
+            else -> "default"
+        }
+    }
+    val resolvedBypass = when {
+        readOnly -> false
+        sameEngineAsParent && targetBase !in setOf("codex", "claude") -> parentState?.bypassPermissions == true || permissionMode == "bypass"
+        parentFullAccess && targetBase !in setOf("codex", "claude") -> true
+        else -> permissionMode == "bypass"
     }
     return DelegationLaunchConfig(
         target = target,
@@ -324,18 +353,27 @@ internal fun resolveDelegationLaunchConfig(
         effort = effort,
         permissionMode = permissionMode,
         inheritsParent = matchesParentModel && effort == parentState.effort && (!target.isCodexFamily || resolvedServiceTier == parentState.serviceTier),
-        approvalsReviewer = if (sameEngineAsParent && target == EngineKind.CODEX) parentState?.approvalsReviewer ?: settings.approvalsReviewer else "user",
+        approvalsReviewer = if (readOnly) "user" else if (sameEngineAsParent && target.isCodexFamily) parentState?.approvalsReviewer ?: settings.approvalsReviewer else "user",
         reasoningSummary = (if (sameEngineAsParent) parentState?.reasoningSummary else null)
             ?: settings.defaultReasoningSummaryFor(target),
         serviceTier = resolvedServiceTier,
-        fastMode = if (target != EngineKind.CLAUDE) null else if (matchesParentModel) parentState.fastMode
+        fastMode = if (!target.isClaudeFamily) null else if (matchesParentModel) parentState.fastMode
             else settings.claudeFastMode.takeIf { useTargetModelDefaults },
-        collaborationMode = if (target == EngineKind.CODEX) (if (sameEngineAsParent) parentState?.collaborationMode else null)
-            ?: settings.codexCollaborationMode else null,
-        webSearch = if (target == EngineKind.CODEX) (if (sameEngineAsParent) parentState?.webSearch else null)
-            ?: settings.codexWebSearch else null,
+        collaborationMode = when {
+            readOnly && target.isCodexFamily -> "plan"
+            target.isCodexFamily -> (if (sameEngineAsParent) parentState?.collaborationMode else null) ?: settings.codexCollaborationMode
+            else -> null
+        },
+        webSearch = when (targetBase) {
+            "codex" -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.codexWebSearch
+            "claude" -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.claudeWebSearch
+            else -> null
+        },
         // 已解析的 null 也是快照的一部分，创建时不能再次混入后来改变的全局默认。
         inheritConfiguration = true,
+        bypassPermissions = resolvedBypass,
+        readOnly = readOnly,
+        sandboxMode = if (readOnly && target.isCodexFamily) "read-only" else null,
     )
 }
 
@@ -600,6 +638,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
         effort: String? = null,
         serviceTier: String? = null,
         resumeSessionId: String? = null,
+        readOnly: Boolean = false,
     ) {
         val token = "${from.id}:$requestId"
         if (token in accepted || token in pendingConfigs || token in preparing) return
@@ -637,7 +676,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                     currentCoroutineContext().ensureActive()
                     check(repo.state(resumeKey)?.loaded == true) { "子代理上下文尚未加载" }
                     preparing.remove(token, entry)
-                    requested(from, requestId, parent, target, task, cwd, description, model, effort, serviceTier, resumeSessionId)
+                    requested(from, requestId, parent, target, task, cwd, description, model, effort, serviceTier, resumeSessionId, readOnly)
                     entry.completed.complete(Unit)
                 } catch (cancel: CancellationException) { entry.fail("准备中的委派已取消"); throw cancel }
                 catch (error: Exception) { entry.fail("恢复子代理失败：" + error.message) }
@@ -662,6 +701,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 explicitEffort = effort,
                 explicitServiceTier = serviceTier,
                 applyUserDefaults = false,
+                readOnly = readOnly,
             ).copy(inheritsParent = false)
         } else resolveDelegationLaunchConfig(
             from = from,
@@ -673,6 +713,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             explicitEffort = effort,
             explicitServiceTier = serviceTier,
             sessionOverride = parent?.let { sessionOverridesFlow.value[it] },
+            readOnly = readOnly,
         )
         val resolvedTarget = launchConfig.target
         val effectiveCwd = resumedState?.summary?.cwd ?: resolvedCwd
@@ -693,7 +734,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             rawEffort = effort,
             resumeSessionId = cleanResume,
             rawServiceTier = serviceTier,
-            customEfforts = if (allowCustomOpts) settingsState.customReasoningEfforts else emptyList(),
+            customEfforts = resolvedTarget.delegationEfforts(settingsState.customReasoningEfforts, allowCustomOpts),
             customServiceTiers = if (allowCustomOpts) settingsState.customServiceTiers else emptyList(),
         )
         val providerError = validateDelegationProvider(settingsState, resolvedTarget, launchConfig.providerId)
@@ -713,6 +754,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             serviceTier = launchConfig.serviceTier,
             resumeSessionId = cleanResume,
             inheritsParent = launchConfig.inheritsParent,
+            readOnly = readOnly,
         )
         if (shouldAutoApproveDelegation(from, parentState, settingsState, resolvedTarget, effectiveCwd, resolvedParent in sessionAutoApproved)) {
             startRun(resolvedParent, req, launchConfig)
@@ -724,6 +766,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 cwd = effectiveCwd,
                 original = launchConfig,
                 resuming = resumedState != null,
+                readOnly = readOnly,
             )
             repo.addRequest(req)
         }
@@ -816,7 +859,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             repo.state(parent)?.summary?.let { it.parent != null && it.parentKind != ConversationParentKind.FORK } == true, isTargetAvailable(launchConfig.target),
             request.task, activeCount, request.effort, request.resumeSessionId,
             rawServiceTier = request.serviceTier,
-            customEfforts = if (allowCustomOpts) settings.customReasoningEfforts else emptyList(),
+            customEfforts = launchConfig.target.delegationEfforts(settings.customReasoningEfforts, allowCustomOpts),
             customServiceTiers = if (allowCustomOpts) settings.customServiceTiers else emptyList(),
         )
         val provider = launchConfig.providerId?.takeIf { it.isNotEmpty() }
@@ -844,7 +887,8 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             }
         }
         val itemId = delegationItemId(request.engine, request.requestId)
-        if (!repo.executionRegistry.acquire("delegation:$itemId", settings.maxParallelWorkers, request.cwd ?: settings.defaultCwd)) {
+        val writeLockPath = delegationWriteLockPath(request.readOnly || launchConfig.readOnly, request.cwd, settings.defaultCwd)
+        if (!repo.executionRegistry.acquire("delegation:$itemId", settings.maxParallelWorkers, writeLockPath)) {
             respond(request.engine, request.requestId, "执行槽位已满或目录正在写入，请稍后重试", false)
             return
         }
@@ -1236,6 +1280,13 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 "子代理服务商或工作目录已改变，请重新发起委派"
             }
             check(!repo.isConversationBusy(existingKey)) { "子代理正在处理其他操作" }
+            if (launch.readOnly) {
+                val childReadOnly = when (launch.target.baseEngineId) {
+                    "codex" -> loaded.codexSandboxMode == "read-only" && loaded.approvalPolicy != "never"
+                    else -> loaded.permissionMode == "plan" && !loaded.bypassPermissions
+                }
+                check(childReadOnly) { "不能以只读模式续跑可写或完全访问的子代理会话，请新建只读委派" }
+            }
             return existingKey
         }
         return repo.create(
@@ -1245,17 +1296,19 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 providerId = launch.providerId,
                 model = launch.model,
                 effort = launch.effort,
-                permissionMode = launch.permissionMode,
+                permissionMode = if (launch.readOnly && launch.target.isCodexFamily) "untrusted" else launch.permissionMode,
                 approvalsReviewer = launch.approvalsReviewer,
                 reasoningSummary = launch.reasoningSummary,
                 serviceTier = launch.serviceTier,
                 fastMode = launch.fastMode,
                 collaborationMode = launch.collaborationMode,
                 webSearch = launch.webSearch,
+                bypassPermissions = if (launch.readOnly) false else launch.bypassPermissions,
                 inheritConfiguration = launch.inheritConfiguration,
                 parent = parent,
                 parentKind = ConversationParentKind.DELEGATION,
                 allowDelegation = false,
+                sandboxMode = launch.sandboxMode,
             ),
         )
     }

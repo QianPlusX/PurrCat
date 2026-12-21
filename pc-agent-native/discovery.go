@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const discoveryMagic = "SOLBRAID_DISCOVER_V1"
+const discoveryMagic = "GALIAIS_DISCOVER_V1"
 
 type discoveryReply struct {
 	Magic           string `json:"magic"`
@@ -27,7 +27,7 @@ type discoveryReply struct {
 	Version         string `json:"version"`
 }
 
-// startLanDiscovery responds to Solbraid phone UDP broadcasts (never reveals pairing token).
+// startLanDiscovery responds to Galiais phone UDP broadcasts (never reveals pairing token).
 func startLanDiscovery(cfg *AgentConfig, tlsFP string, version string) (func(), error) {
 	port := cfg.DiscoveryPort
 	if port <= 0 {
@@ -43,7 +43,7 @@ func startLanDiscovery(cfg *AgentConfig, tlsFP string, version string) (func(), 
 		mac = nets[0].MAC
 	}
 	replyObj := discoveryReply{
-		Magic:           "SOLBRAID_DESKTOP_V1",
+		Magic:           "GALIAIS_DESKTOP_V1",
 		Name:            host,
 		Hostname:        host,
 		OS:              runtime.GOOS,

@@ -26,10 +26,10 @@ if ($InstallAutostart) {
     exit $LASTEXITCODE
 }
 
-# 若同目录或 ~/.solbraid-pc-agent/bin 已有原生 Go 单文件代理，优先使用原生版（自带 Win32 托盘与 USB 自动识别）
+# 若同目录或 ~/.galiais-pc-agent/bin 已有原生 Go 单文件代理，优先使用原生版（自带 Win32 托盘与 USB 自动识别）
 $nativeCandidates = @(
-    (Join-Path $scriptDir "solbraid-desktop.exe"),
-    (Join-Path $HOME ".solbraid-pc-agent\bin\solbraid-desktop.exe")
+    (Join-Path $scriptDir "galiais-desktop.exe"),
+    (Join-Path $HOME ".galiais-pc-agent\bin\galiais-desktop.exe")
 )
 $nativeExe = $nativeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($nativeExe) {
@@ -42,7 +42,7 @@ if ($nativeExe) {
     exit $LASTEXITCODE
 }
 
-$agentScript = Join-Path $scriptDir "solbraid-pc-agent.mjs"
+$agentScript = Join-Path $scriptDir "galiais-pc-agent.mjs"
 if (-not $SkipAdbReverse) {
     $adb = Get-Command adb -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
     if (-not $adb -and $env:LOCALAPPDATA) {

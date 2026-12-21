@@ -1,11 +1,11 @@
 FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod *.go ./
-RUN CGO_ENABLED=0 go build -trimpath -o /solbraid-desktop .
+RUN CGO_ENABLED=0 go build -trimpath -o /galiais-desktop .
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends xvfb xauth openbox mousepad xdotool wmctrl scrot x11-utils x11-xserver-utils xclip dbus-x11 at-spi2-core python3-pyatspi fonts-dejavu-core && useradd -m -u 10001 desktop
-COPY --from=build /solbraid-desktop /usr/local/bin/
+COPY --from=build /galiais-desktop /usr/local/bin/
 COPY workspace-session.sh /usr/local/bin/
 RUN chmod 755 /usr/local/bin/workspace-session.sh
 USER desktop

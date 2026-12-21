@@ -1,4 +1,4 @@
-// Solbraid Offline Artifact Studio Controller
+// Galiais Offline Artifact Studio Controller
 // Supports: HTML (auto-height + live console), Real Offline React/JSX + Hooks, SVG, Mermaid, Chart, Math/LaTeX, Markdown, CSV
 (function (global) {
   "use strict";
@@ -15,7 +15,7 @@
   let lastPayload = null;
   let heightTimer = null;
 
-  const {sanitizeCssColor, sanitizeGeneratedSvg} = global.SolbraidMermaid;
+  const {sanitizeCssColor, sanitizeGeneratedSvg} = global.GaliaisMermaid;
   const PALETTE = ["#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16"];
 
   function esc(s) {
@@ -26,12 +26,13 @@
 
   function emitConsole(level, message) {
     try {
-      if (global.SolbraidStudioBridge && typeof global.SolbraidStudioBridge.onConsole === "function") {
-        global.SolbraidStudioBridge.onConsole(String(level || "log"), String(message || "").slice(0, 600));
+      if (global.GaliaisStudioBridge && typeof global.GaliaisStudioBridge.onConsole === "function") {
+        global.GaliaisStudioBridge.onConsole(String(level || "log"), String(message || "").slice(0, 600));
       }
     } catch {}
   }
 
+  let currentPalette = null;
   function setTheme(dark, inlineMode, viewportMode, palette) {
     document.documentElement.classList.toggle("dark", Boolean(dark));
     document.body.classList.toggle("dark", Boolean(dark));
@@ -39,6 +40,7 @@
     stage.classList.remove("vp-mobile", "vp-desktop");
     if (!inlineMode && viewportMode === "mobile") stage.classList.add("vp-mobile");
     else if (!inlineMode && viewportMode === "desktop") stage.classList.add("vp-desktop");
+    if (palette && typeof palette === "object") currentPalette = palette;
     if (!inlineMode && palette && typeof palette === "object") {
       const rootStyle = document.documentElement.style;
       if (palette.bg) rootStyle.setProperty("--bg", String(palette.bg));
@@ -49,17 +51,21 @@
       if (palette.border) rootStyle.setProperty("--border", String(palette.border));
       if (palette.accent) rootStyle.setProperty("--accent", String(palette.accent));
     }
+    const iframe = stage.querySelector("iframe.sandbox-frame");
+    if (iframe && iframe.contentWindow) {
+      try { iframe.contentWindow.postMessage({type: "galiais:theme", dark: Boolean(dark), palette: currentPalette || null}, "*"); } catch {}
+    }
   }
 
   function reportHeight(explicitPx) {
-    if (!global.SolbraidInlineBridge || typeof global.SolbraidInlineBridge.onHeight !== "function") return;
+    if (!global.GaliaisInlineBridge || typeof global.GaliaisInlineBridge.onHeight !== "function") return;
     clearTimeout(heightTimer);
     heightTimer = setTimeout(() => {
       try {
         const h = explicitPx
           ? Math.ceil(Number(explicitPx))
           : Math.ceil(Math.max(stage.scrollHeight, stage.getBoundingClientRect().height, document.body.scrollHeight));
-        if (h > 0) global.SolbraidInlineBridge.onHeight(h);
+        if (h > 0) global.GaliaisInlineBridge.onHeight(h);
       } catch {}
     }, 30);
   }
@@ -68,7 +74,7 @@
     const d = ev && ev.data;
     const frame = stage.querySelector("iframe.sandbox-frame");
     if (!d || typeof d !== "object" || !frame || ev.source !== frame.contentWindow || !lastPayload || frameDocuments.get(frame) !== lastPayload.documentToken) return;
-    if (d.type === "solbraid:height" && Number.isFinite(d.height) && d.height > 20) {
+    if (d.type === "galiais:height" && Number.isFinite(d.height) && d.height > 20) {
       const iframe = stage.querySelector("iframe.sandbox-frame");
       if (iframe) {
         if (document.body.classList.contains("inline")) {
@@ -79,40 +85,40 @@
         }
       }
       reportHeight(d.height + 12);
-    } else if (d.type === "solbraid:console") {
+    } else if (d.type === "galiais:console") {
       emitConsole(d.level, d.message);
-    } else if (d.type === "solbraid:blob_download") {
+    } else if (d.type === "galiais:blob_download") {
       try {
         const fn = String(d.filename || "download.bin").slice(0, 180);
         const mt = String(d.mimeType || "application/octet-stream").slice(0, 120);
         const du = String(d.dataUrl || "");
-        if (du.length > 0 && du.length <= 24 * 1024 * 1024 && global.SolbraidStudioNative && typeof global.SolbraidStudioNative.onBlobDownload === "function") {
-          global.SolbraidStudioNative.onBlobDownload(lastPayload.documentToken, fn, mt, du);
+        if (du.length > 0 && du.length <= 24 * 1024 * 1024 && global.GaliaisStudioNative && typeof global.GaliaisStudioNative.onBlobDownload === "function") {
+          global.GaliaisStudioNative.onBlobDownload(lastPayload.documentToken, fn, mt, du);
         }
       } catch {}
-    } else if (d.type === "solbraid:widget_action" && d.action) {
+    } else if (d.type === "galiais:widget_action" && d.action) {
       const act = d.action, pl = d.payload;
       if (!["prompt", "copy", "notify"].includes(act) || typeof pl !== "string" || pl.length > 8000) return;
       try {
-        if (global.SolbraidStudioBridge && typeof global.SolbraidStudioBridge.onWidgetAction === "function") {
-          global.SolbraidStudioBridge.onWidgetAction(lastPayload.documentToken, act, pl);
-        } else if (global.SolbraidInlineBridge && typeof global.SolbraidInlineBridge.onWidgetAction === "function") {
-          global.SolbraidInlineBridge.onWidgetAction(lastPayload.documentToken, act, pl);
+        if (global.GaliaisStudioBridge && typeof global.GaliaisStudioBridge.onWidgetAction === "function") {
+          global.GaliaisStudioBridge.onWidgetAction(lastPayload.documentToken, act, pl);
+        } else if (global.GaliaisInlineBridge && typeof global.GaliaisInlineBridge.onWidgetAction === "function") {
+          global.GaliaisInlineBridge.onWidgetAction(lastPayload.documentToken, act, pl);
         }
       } catch {}
-    } else if (d.type === "solbraid:plugin_rpc") {
+    } else if (d.type === "galiais:plugin_rpc") {
       if (typeof d.reqId !== "string" || !d.reqId || d.reqId.length > 128 ||
           typeof d.method !== "string" || !/^[a-zA-Z0-9._-]{1,64}$/.test(d.method)) return;
       try {
-        if (lastPayload.pluginId && global.SolbraidPluginRpcBridge && typeof global.SolbraidPluginRpcBridge.onPluginRpc === "function") {
-          global.SolbraidPluginRpcBridge.onPluginRpc(lastPayload.documentToken, d.reqId, d.method, JSON.stringify(d.params || {}));
+        if (lastPayload.pluginId && global.GaliaisPluginRpcBridge && typeof global.GaliaisPluginRpcBridge.onPluginRpc === "function") {
+          global.GaliaisPluginRpcBridge.onPluginRpc(lastPayload.documentToken, d.reqId, d.method, JSON.stringify(d.params || {}));
         } else {
           const iframe = stage.querySelector("iframe.sandbox-frame");
-          iframe?.contentWindow?.postMessage({type: "solbraid:plugin_rpc_reply", reqId: d.reqId, ok: false, payload: "当前宿主未启用插件 RPC 桥"}, "*");
+          iframe?.contentWindow?.postMessage({type: "galiais:plugin_rpc_reply", reqId: d.reqId, ok: false, payload: "当前宿主未启用插件 RPC 桥"}, "*");
         }
       } catch (err) {
         const iframe = stage.querySelector("iframe.sandbox-frame");
-        iframe?.contentWindow?.postMessage({type: "solbraid:plugin_rpc_reply", reqId: d.reqId, ok: false, payload: String(err && err.message || err)}, "*");
+        iframe?.contentWindow?.postMessage({type: "galiais:plugin_rpc_reply", reqId: d.reqId, ok: false, payload: String(err && err.message || err)}, "*");
       }
     }
   });
@@ -120,35 +126,35 @@
   function sandboxBridgeScript(pluginId) {
     const pluginShim = pluginId
       ? `var _rpcSeq=0,_rpcWait={};
-      window.addEventListener("message",function(ev){var d=ev&&ev.data;if(!d||d.type!=="solbraid:plugin_rpc_reply"||!d.reqId)return;var w=_rpcWait[d.reqId];if(!w)return;delete _rpcWait[d.reqId];if(d.ok)w.resolve(d.payload);else w.reject(new Error(typeof d.payload==="string"?d.payload:JSON.stringify(d.payload||"RPC 失败")));});
-      window.SolbraidPlugin=Object.freeze({pluginId:${JSON.stringify(String(pluginId))},invoke:function(method,params){return new Promise(function(resolve,reject){var id="rpc-"+(++_rpcSeq)+"-"+Date.now();_rpcWait[id]={resolve:resolve,reject:reject};post({type:"solbraid:plugin_rpc",reqId:id,method:String(method||""),params:params||{}});setTimeout(function(){if(_rpcWait[id]){delete _rpcWait[id];reject(new Error("插件 RPC 超时"));}},16000);});}});`
+      window.addEventListener("message",function(ev){var d=ev&&ev.data;if(!d||d.type!=="galiais:plugin_rpc_reply"||!d.reqId)return;var w=_rpcWait[d.reqId];if(!w)return;delete _rpcWait[d.reqId];if(d.ok)w.resolve(d.payload);else w.reject(new Error(typeof d.payload==="string"?d.payload:JSON.stringify(d.payload||"RPC 失败")));});
+      window.GaliaisPlugin=Object.freeze({pluginId:${JSON.stringify(String(pluginId))},invoke:function(method,params){return new Promise(function(resolve,reject){var id="rpc-"+(++_rpcSeq)+"-"+Date.now();_rpcWait[id]={resolve:resolve,reject:reject};post({type:"galiais:plugin_rpc",reqId:id,method:String(method||""),params:params||{}});setTimeout(function(){if(_rpcWait[id]){delete _rpcWait[id];reject(new Error("插件 RPC 超时"));}},16000);});}});`
       : "";
     return `<script>(function(){
       function post(o){try{parent.postMessage(o,"*");}catch(e){}}
-      function sendH(){var h=Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);if(h>0)post({type:"solbraid:height",height:h});}
-      window.SolbraidWidget=Object.freeze({
-        sendPrompt:function(t){post({type:"solbraid:widget_action",action:"prompt",payload:String(t||"")});},
-        copy:function(t){post({type:"solbraid:widget_action",action:"copy",payload:String(t||"")});},
-        notify:function(m){post({type:"solbraid:widget_action",action:"notify",payload:String(m||"")});}
+      function sendH(){var h=Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);if(h>0)post({type:"galiais:height",height:h});}
+      window.GaliaisWidget=Object.freeze({
+        sendPrompt:function(t){post({type:"galiais:widget_action",action:"prompt",payload:String(t||"")});},
+        copy:function(t){post({type:"galiais:widget_action",action:"copy",payload:String(t||"")});},
+        notify:function(m){post({type:"galiais:widget_action",action:"notify",payload:String(m||"")});}
       });
       ${pluginShim}
       ["log","warn","error","info"].forEach(function(lv){
         var orig=console[lv];
         console[lv]=function(){
-          try{var msg=[].slice.call(arguments).map(function(a){return typeof a==="object"?JSON.stringify(a):String(a);}).join(" ");post({type:"solbraid:console",level:lv,message:msg});_dtLog(lv,msg);}catch(e){}
+          try{var msg=[].slice.call(arguments).map(function(a){return typeof a==="object"?JSON.stringify(a):String(a);}).join(" ");post({type:"galiais:console",level:lv,message:msg});_dtLog(lv,msg);}catch(e){}
           if(orig)return orig.apply(console,arguments);
         };
       });
       var _blobMap=new Map(),_origCreate=URL.createObjectURL.bind(URL),_origRevoke=URL.revokeObjectURL.bind(URL),_origClick=HTMLAnchorElement.prototype.click;
       URL.createObjectURL=function(obj){var u=_origCreate(obj);try{if(obj instanceof Blob)_blobMap.set(u.split("#")[0],obj);}catch(e){}return u;};
       URL.revokeObjectURL=function(u){try{_blobMap.delete(String(u||"").split("#")[0]);}catch(e){}return _origRevoke(u);};
-      function _sendBlob(blob,name){try{if(!blob||blob.size>16*1024*1024)return false;var fr=new FileReader();fr.onload=function(){post({type:"solbraid:blob_download",filename:name||"artifact-export",mimeType:blob.type||"application/octet-stream",dataUrl:String(fr.result||"")});};fr.readAsDataURL(blob);return true;}catch(e){return false;}}
+      function _sendBlob(blob,name){try{if(!blob||blob.size>16*1024*1024)return false;var fr=new FileReader();fr.onload=function(){post({type:"galiais:blob_download",filename:name||"artifact-export",mimeType:blob.type||"application/octet-stream",dataUrl:String(fr.result||"")});};fr.readAsDataURL(blob);return true;}catch(e){return false;}}
       HTMLAnchorElement.prototype.click=function(){
         try{
           var href=this.getAttribute("href")||this.href||"";
           var dl=this.getAttribute("download");
           if(href.indexOf("blob:")===0){var b=_blobMap.get(href.split("#")[0]);if(b&&_sendBlob(b,dl||"download.bin"))return;}
-          if(href.indexOf("data:")===0&&(dl!==null||href.length>64)){post({type:"solbraid:blob_download",filename:dl||"download.bin",mimeType:(href.slice(5).split(";")[0]||"application/octet-stream"),dataUrl:href});return;}
+          if(href.indexOf("data:")===0&&(dl!==null||href.length>64)){post({type:"galiais:blob_download",filename:dl||"download.bin",mimeType:(href.slice(5).split(";")[0]||"application/octet-stream"),dataUrl:href});return;}
         }catch(e){}
         return _origClick.apply(this,arguments);
       };
@@ -187,9 +193,22 @@
         var run=r.querySelector("#__sb_run"),inp=r.querySelector("#__sb_eval");
         if(run&&inp){var exec=function(){var code=inp.value.trim();if(!code)return;try{console.log("> "+code,eval(code));}catch(e){console.error(String(e));}inp.value="";};run.onclick=exec;inp.onkeydown=function(ev){if(ev.key==="Enter")exec();};}
       }
-      window.addEventListener("message",function(ev){if(ev&&ev.data&&ev.data.type==="solbraid:devtools_toggle"){_dtOpen=typeof ev.data.open==="boolean"?ev.data.open:!_dtOpen;_dtRender();}});
-      window.addEventListener("error",function(e){var m=(e.message||"Runtime Error")+(e.lineno?" (line "+e.lineno+")":"");post({type:"solbraid:console",level:"error",message:m});_dtLog("error",m);});
-      window.addEventListener("unhandledrejection",function(e){var m="Promise rejection: "+(e.reason&&e.reason.message?e.reason.message:String(e.reason));post({type:"solbraid:console",level:"error",message:m});_dtLog("error",m);});
+      window.addEventListener("message",function(ev){
+        var d=ev&&ev.data;
+        if(!d)return;
+        if(d.type==="galiais:devtools_toggle"){_dtOpen=typeof d.open==="boolean"?d.open:!_dtOpen;_dtRender();}
+        else if(d.type==="galiais:theme"){
+          var root=document.documentElement;
+          root.classList.toggle("dark",!!d.dark);
+          root.style.colorScheme=d.dark?"dark":"light";
+          var p=d.palette;
+          if(p&&typeof p==="object"){
+            ["bg","paper","surface","ink","muted","border","accent"].forEach(function(k){if(p[k])root.style.setProperty("--"+k,String(p[k]));});
+          }
+        }
+      });
+      window.addEventListener("error",function(e){var m=(e.message||"Runtime Error")+(e.lineno?" (line "+e.lineno+")":"");post({type:"galiais:console",level:"error",message:m});_dtLog("error",m);});
+      window.addEventListener("unhandledrejection",function(e){var m="Promise rejection: "+(e.reason&&e.reason.message?e.reason.message:String(e.reason));post({type:"galiais:console",level:"error",message:m});_dtLog("error",m);});
       window.addEventListener("load",function(){sendH();setTimeout(sendH,120);});
       if(typeof ResizeObserver!=="undefined")new ResizeObserver(sendH).observe(document.documentElement);
       setTimeout(sendH,60);
@@ -203,7 +222,7 @@
     frameDocuments.set(iframe, lastPayload.documentToken);
     iframe.src = "artifact-sandbox.html";
     iframe.addEventListener("load", () => {
-      iframe.contentWindow.postMessage({type: "solbraid:init", html}, "*");
+      iframe.contentWindow.postMessage({type: "galiais:init", html}, "*");
       reportHeight();
     }, {once: true});
     stage.innerHTML = "";
@@ -212,9 +231,14 @@
 
   function renderHtml(content, dark, inlineMode, pluginId) {
     stage.className = stage.className.replace(/\bpad\b/g, "").trim();
-    const themeVars = dark
-      ? '<style>:root{--bg:#11141c;--surface:#191e2b;--ink:#eceff4;--muted:#94a3b8;--border:#2b3245;--accent:#60a5fa;}html{color-scheme:dark;}</style>'
-      : '<style>:root{--bg:#ffffff;--surface:#f7f8fa;--ink:#14171f;--muted:#64748b;--border:#dfe3eb;--accent:#2563eb;}</style>';
+    const p = currentPalette || {};
+    const bg = p.bg || (dark ? "#11141c" : "#ffffff");
+    const surface = p.surface || (dark ? "#191e2b" : "#f7f8fa");
+    const ink = p.ink || (dark ? "#eceff4" : "#14171f");
+    const muted = p.muted || (dark ? "#94a3b8" : "#64748b");
+    const border = p.border || (dark ? "#2b3245" : "#dfe3eb");
+    const accent = p.accent || (dark ? "#60a5fa" : "#2563eb");
+    const themeVars = `<style>:root{--bg:${bg};--surface:${surface};--ink:${ink};--muted:${muted};--border:${border};--accent:${accent};}html{color-scheme:${dark ? "dark" : "light"};}</style>`;
     const bridge = sandboxBridgeScript(pluginId);
     let html;
     if (/<html[\s>]/i.test(content)) {
@@ -359,7 +383,7 @@
 
   function renderMermaid(content, dark) {
     stage.classList.add("pad");
-    const svg = global.SolbraidMermaid.render(content, dark);
+    const svg = global.GaliaisMermaid.render(content, dark);
     const clean = sanitizeGeneratedSvg(svg);
     if (clean) mountZoomableSvg(clean);
     else renderCode(content);
@@ -370,13 +394,13 @@
     const raw = String(content || "");
     const hasDoc = /\\(documentclass|begin\{document\}|section|subsection|begin\{tabular\}|begin\{theorem\}|begin\{itemize\}|begin\{enumerate\})/.test(raw);
     stage.innerHTML = (inlineMode && !hasDoc)
-      ? global.SolbraidLatex.renderMathBlock(raw)
-      : global.SolbraidLatex.renderDocument(raw);
+      ? global.GaliaisLatex.renderMathBlock(raw)
+      : global.GaliaisLatex.renderDocument(raw);
   }
 
   function renderMath(content) {
     stage.classList.add("pad");
-    stage.innerHTML = global.SolbraidLatex.renderMathBlock(content);
+    stage.innerHTML = global.GaliaisLatex.renderMathBlock(content);
   }
 
   // ── Real Zero-CDN Offline JSX Compiler + Mini React Hooks Runtime ──
@@ -639,7 +663,7 @@
         }
       }
       function scheduleRender() { if (!queued) { queued = true; queueMicrotask(doRender); } }
-      window.__SolbraidReactRuntime = {
+      window.__GaliaisReactRuntime = {
         React, Fragment, useState, useEffect, useMemo, useRef, useCallback,
         mounted: false,
         mountRoot(comp) {
@@ -661,8 +685,8 @@
         },
       };
       window.addEventListener("error", function(ev) {
-        if (window.__SolbraidReactRuntime && !window.__SolbraidReactRuntime.mounted) {
-          window.__SolbraidReactRuntime.failCompile(ev.error || ev.message || "JSX 语法错误");
+        if (window.__GaliaisReactRuntime && !window.__GaliaisReactRuntime.mounted) {
+          window.__GaliaisReactRuntime.failCompile(ev.error || ev.message || "JSX 语法错误");
         }
       });
     })();
@@ -670,18 +694,18 @@
     (function(React, Fragment, useState, useEffect, useMemo, useRef, useCallback) {
       try {
 ${safeCompiled}
-        window.__SolbraidReactRuntime.mountRoot(typeof ${entryName} !== "undefined" ? ${entryName} : null);
+        window.__GaliaisReactRuntime.mountRoot(typeof ${entryName} !== "undefined" ? ${entryName} : null);
       } catch (err) {
-        window.__SolbraidReactRuntime.failCompile(err);
+        window.__GaliaisReactRuntime.failCompile(err);
       }
     })(
-      window.__SolbraidReactRuntime.React,
-      window.__SolbraidReactRuntime.Fragment,
-      window.__SolbraidReactRuntime.useState,
-      window.__SolbraidReactRuntime.useEffect,
-      window.__SolbraidReactRuntime.useMemo,
-      window.__SolbraidReactRuntime.useRef,
-      window.__SolbraidReactRuntime.useCallback
+      window.__GaliaisReactRuntime.React,
+      window.__GaliaisReactRuntime.Fragment,
+      window.__GaliaisReactRuntime.useState,
+      window.__GaliaisReactRuntime.useEffect,
+      window.__GaliaisReactRuntime.useMemo,
+      window.__GaliaisReactRuntime.useRef,
+      window.__GaliaisReactRuntime.useCallback
     );
     <\/script></body></html>`;
     mountSandbox(html, "allow-scripts allow-forms");
@@ -1166,9 +1190,9 @@ ${safeCompiled}
         let work = String(raw || "");
         // 1. 先保护行内代码与行内公式，避免后续转义/HTML 还原破坏反斜杠、下划线与字面 <br>
         work = work.replace(/`([^`]+)`/g, (_, c) => hold(`<code>${esc(c)}</code>`));
-        if (global.SolbraidLatex) {
+        if (global.GaliaisLatex) {
           work = work.replace(/\\\(([^)\n]+?)\\\)|(?<!\\)\$(?!\s)(?!\d+(?:[.,]\d+)?(?:\s|$|[.,;?!%kKmMbB元万亿/]))([^$\n]+?)(?<!\s)\$(?!\d)/g, (_, a, b) =>
-            hold(global.SolbraidLatex.renderMath(a || b, false)));
+            hold(global.GaliaisLatex.renderMath(a || b, false)));
         }
         // 2. 移除 HTML 注释，还原常见安全行内 HTML（<br>/<br/>/</br>/<hr>/格式化/列表/链接/checkbox）
         work = work.replace(/<!--[\s\S]*?-->/g, "");
@@ -1240,12 +1264,12 @@ ${safeCompiled}
           while (i < blockLines.length && !/^```\s*$/.test(blockLines[i].trim())) { buf.push(blockLines[i]); i++; }
           i++;
           const code = buf.join("\n");
-          if ((lang === "mermaid" || lang === "mmd") && global.SolbraidMermaid) {
-            out.push(`<div class="svg-wrap" style="margin:10px 0">${sanitizeGeneratedSvg(global.SolbraidMermaid.render(code, dark)) || `<pre class="code-box">${esc(code)}</pre>`}</div>`);
+          if ((lang === "mermaid" || lang === "mmd") && global.GaliaisMermaid) {
+            out.push(`<div class="svg-wrap" style="margin:10px 0">${sanitizeGeneratedSvg(global.GaliaisMermaid.render(code, dark)) || `<pre class="code-box">${esc(code)}</pre>`}</div>`);
           } else if (lang === "svg") {
             out.push(`<div class="svg-wrap" style="margin:10px 0">${sanitizeSvgMarkup(code)}</div>`);
-          } else if ((lang === "math" || lang === "latex" || lang === "tex") && global.SolbraidLatex) {
-            out.push(`<div class="math-block">${global.SolbraidLatex.renderMath(code, true)}</div>`);
+          } else if ((lang === "math" || lang === "latex" || lang === "tex") && global.GaliaisLatex) {
+            out.push(`<div class="math-block">${global.GaliaisLatex.renderMath(code, true)}</div>`);
           } else if (lang === "chart" || lang === "echarts" || lang === "chartjs") {
             const cid = "mdchart-" + (++chartSeq);
             out.push(`<div class="md-chart-slot" data-spec="${esc(code)}" id="${cid}"></div>`);
@@ -1260,7 +1284,7 @@ ${safeCompiled}
           let math = "";
           if (single) { math = single[1]; i++; }
           else { const buf = []; i++; while (i < blockLines.length && !/^\$\$/.test(blockLines[i].trim())) { buf.push(blockLines[i]); i++; } i++; math = buf.join("\n"); }
-          out.push(global.SolbraidLatex ? `<div class="math-block">${global.SolbraidLatex.renderMath(math, true)}</div>` : `<pre class="code-box">${esc(math)}</pre>`);
+          out.push(global.GaliaisLatex ? `<div class="math-block">${global.GaliaisLatex.renderMath(math, true)}</div>` : `<pre class="code-box">${esc(math)}</pre>`);
           continue;
         }
         if (/^<!--[\s\S]*-->$/.test(line.trim())) { i++; continue; }
@@ -1395,13 +1419,13 @@ ${safeCompiled}
   }
 
   function notifyRendered(seq) {
-    if (!global.SolbraidStudioBridge || typeof global.SolbraidStudioBridge.onRendered !== "function") return;
+    if (!global.GaliaisStudioBridge || typeof global.GaliaisStudioBridge.onRendered !== "function") return;
     let sent = false;
     const fire = () => {
       if (sent) return;
       sent = true;
       requestAnimationFrame(() => requestAnimationFrame(() => {
-        try { global.SolbraidStudioBridge.onRendered(Number(seq || 0)); } catch {}
+        try { global.GaliaisStudioBridge.onRendered(Number(seq || 0)); } catch {}
       }));
     };
     const iframe = stage.querySelector("iframe.sandbox-frame");
@@ -1454,7 +1478,7 @@ ${safeCompiled}
     new ResizeObserver(() => reportHeight()).observe(stage);
   }
 
-  global.SolbraidStudio = {
+  global.GaliaisStudio = {
     render,
     setTheme(dark) {
       if (lastPayload) render({...lastPayload, dark});
@@ -1469,12 +1493,12 @@ ${safeCompiled}
     resolvePluginRpc(token, reqId, ok, payload) {
       const iframe = stage.querySelector("iframe.sandbox-frame");
       if (!lastPayload?.pluginId || lastPayload.documentToken !== token || frameDocuments.get(iframe) !== token) return;
-      iframe?.contentWindow?.postMessage({type: "solbraid:plugin_rpc_reply", reqId, ok: Boolean(ok), payload}, "*");
+      iframe?.contentWindow?.postMessage({type: "galiais:plugin_rpc_reply", reqId, ok: Boolean(ok), payload}, "*");
     },
     toggleDevTools(open) {
       const iframe = stage.querySelector("iframe.sandbox-frame");
       if (iframe && iframe.contentWindow) {
-        iframe.contentWindow.postMessage({type: "solbraid:devtools_toggle", open}, "*");
+        iframe.contentWindow.postMessage({type: "galiais:devtools_toggle", open}, "*");
         return true;
       }
       return false;

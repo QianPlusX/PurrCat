@@ -9,6 +9,8 @@ import com.galiais.agent.engine.PlanStep
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.ExecutionPlanOutput
 import com.galiais.agent.engine.mobile.buildBaselineDexMetadata
+import com.galiais.agent.engine.mobile.hasCompatibleBaselineProfile
+import com.galiais.agent.engine.mobile.isBaselineProfileCompatibleWithSdk
 import com.galiais.agent.ui.ChatTimelinePrepCache
 import com.galiais.agent.ui.CodePalettes
 import com.galiais.agent.ui.SyntaxHighlight
@@ -197,7 +199,7 @@ class ChatEntryPerfTest {
 
     @Test
     fun draftAttachmentStorePeekCachedHitsInMemoryWithoutDiskIo() {
-        val dir = Files.createTempDirectory("solbraid-draft-peek-").toFile()
+        val dir = Files.createTempDirectory("galiais-draft-peek-").toFile()
         try {
             val store = DraftAttachmentStore(dir)
             val route = "antigravity/peek-test-route"
@@ -286,7 +288,7 @@ class ChatEntryPerfTest {
 
     @Test
     fun buildBaselineDexMetadataExtractsStoredPrimaryProfFromApk() {
-        val dir = Files.createTempDirectory("solbraid-dm-test-").toFile()
+        val dir = Files.createTempDirectory("galiais-dm-test-").toFile()
         try {
             val fakeApk = File(dir, "candidate.apk")
             val profData = byteArrayOf(0x70, 0x72, 0x6f, 0x00, 1, 2, 3, 4)
@@ -323,6 +325,43 @@ class ChatEntryPerfTest {
             val missingDm = File(dir, "plain.dm")
             assertFalse(buildBaselineDexMetadata(plainApk, missingDm))
             assertFalse(missingDm.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun baselineProfileSdkCompatibilitySkipsAndroidPProfileOnAndroid12Plus() {
+        val v010 = byteArrayOf(0x70, 0x72, 0x6f, 0x00, 0x30, 0x31, 0x30, 0x00, 0x01)
+        val v015 = byteArrayOf(0x70, 0x72, 0x6f, 0x00, 0x30, 0x31, 0x35, 0x00, 0x01)
+        assertTrue(isBaselineProfileCompatibleWithSdk(v010, 28))
+        assertTrue(isBaselineProfileCompatibleWithSdk(v010, 30))
+        assertFalse(isBaselineProfileCompatibleWithSdk(v010, 31))
+        assertFalse(isBaselineProfileCompatibleWithSdk(v010, 36))
+        assertFalse(isBaselineProfileCompatibleWithSdk(v015, 30))
+        assertTrue(isBaselineProfileCompatibleWithSdk(v015, 31))
+        assertTrue(isBaselineProfileCompatibleWithSdk(v015, 36))
+        assertFalse(isBaselineProfileCompatibleWithSdk(byteArrayOf(0x70, 0x72, 0x6f), 36))
+
+        val dir = Files.createTempDirectory("galiais-dm-compat-").toFile()
+        try {
+            val apkV010 = File(dir, "v010.apk")
+            ZipOutputStream(FileOutputStream(apkV010)).use { zos ->
+                zos.putNextEntry(ZipEntry("assets/dexopt/baseline.prof"))
+                zos.write(v010)
+                zos.closeEntry()
+            }
+            assertTrue(hasCompatibleBaselineProfile(apkV010, 30))
+            assertFalse(hasCompatibleBaselineProfile(apkV010, 31))
+
+            val apkV015 = File(dir, "v015.apk")
+            ZipOutputStream(FileOutputStream(apkV015)).use { zos ->
+                zos.putNextEntry(ZipEntry("assets/dexopt/baseline.prof"))
+                zos.write(v015)
+                zos.closeEntry()
+            }
+            assertFalse(hasCompatibleBaselineProfile(apkV015, 30))
+            assertTrue(hasCompatibleBaselineProfile(apkV015, 35))
         } finally {
             dir.deleteRecursively()
         }

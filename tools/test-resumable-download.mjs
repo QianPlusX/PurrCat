@@ -66,7 +66,7 @@ async function startTestServer(payload, {dropOncePerRange = false, ignoreRange =
 }
 
 async function runTests() {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-dl-test-"));
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-dl-test-"));
   try {
     // 1. Header parser (proxy CONNECT + 302 redirect + 206)
     const parsed = parseLastHttpResponseHeaders(

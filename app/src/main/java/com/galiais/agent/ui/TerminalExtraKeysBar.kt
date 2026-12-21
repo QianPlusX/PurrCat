@@ -2,6 +2,8 @@ package com.galiais.agent.ui
 
 import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -198,59 +200,61 @@ internal fun TerminalExtraKeysDock(
         // 可折叠单层扩展副栏（符号/方向/工具 与 F1–F12 原地切换，绝不叠 3 排）
         AnimatedVisibility(
             visible = deckExpanded,
-            enter = expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
-            exit = shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(),
+            enter = if (LocalReducedMotion.current) EnterTransition.None else expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
+            exit = if (LocalReducedMotion.current) ExitTransition.None else shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(),
         ) {
-            if (deckSubPage == ExtraKeysSubPage.SYMBOLS_NAV) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 1.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RepeatableIconKeyCell(GaliaisIcons.ArrowLeft, "左方向键", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.95f), onFire = { onDispatchKey(TerminalKey.LEFT) })
-                    RepeatableIconKeyCell(GaliaisIcons.ArrowRight, "右方向键", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.95f), onFire = { onDispatchKey(TerminalKey.RIGHT) })
-                    ExtraKeyCell("/", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.8f), onClick = { onSendRaw("/") })
-                    ExtraKeyCell("-", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.8f), onClick = { onSendRaw("-") })
-                    ExtraKeyCell("|", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.8f), onClick = { onSendRaw("|") })
-                    ExtraKeyCell("~", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.8f), onClick = { onSendRaw("~") })
-                    ExtraKeyCell("^D", scheme = scheme, palette = palette, enabled = usable, fontSize = 10f, modifier = Modifier.weight(0.95f), onClick = { onSendRaw("\u0004") })
-                    ExtraKeyCell("历史", scheme = scheme, palette = palette, enabled = true, subtleAccent = true, fontSize = 10f, modifier = Modifier.weight(1.1f), onClick = onOpenHistory)
-                    ExtraKeyCell("片段", scheme = scheme, palette = palette, enabled = true, subtleAccent = true, fontSize = 10f, modifier = Modifier.weight(1.1f), onClick = onOpenSnippets)
-                    ExtraKeyCell("Fn", scheme = scheme, palette = palette, enabled = true, fontSize = 10f, modifier = Modifier.weight(0.95f), onClick = { onSelectSubPage(ExtraKeysSubPage.FUNCTION_KEYS) })
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 1.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ModifierKeyCell("SHIFT", scheme = scheme, palette = palette, state = modifiers.shiftState, enabled = usable, modifier = Modifier.widthIn(min = 46.dp), onClick = modifiers::tapShift)
-                    LazyRow(
-                        modifier = Modifier.weight(1f),
+            AnimatedTabContent(deckSubPage, Modifier.fillMaxWidth(), animateSize = false, label = "terminalKeys") { page ->
+                if (page == ExtraKeysSubPage.SYMBOLS_NAV) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 1.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        item(key = "nav-home") {
-                            ExtraKeyCell("HOME", scheme = scheme, palette = palette, enabled = usable, fontSize = 9.5f, modifier = Modifier.widthIn(min = 40.dp), onClick = { onDispatchKey(TerminalKey.HOME) })
-                        }
-                        item(key = "nav-end") {
-                            ExtraKeyCell("END", scheme = scheme, palette = palette, enabled = usable, fontSize = 9.5f, modifier = Modifier.widthIn(min = 36.dp), onClick = { onDispatchKey(TerminalKey.END) })
-                        }
-                        item(key = "nav-pgup") {
-                            ExtraKeyCell("PGUP", scheme = scheme, palette = palette, enabled = usable, fontSize = 9.5f, modifier = Modifier.widthIn(min = 40.dp), onClick = { onDispatchKey(TerminalKey.PAGE_UP) })
-                        }
-                        item(key = "nav-pgdn") {
-                            ExtraKeyCell("PGDN", scheme = scheme, palette = palette, enabled = usable, fontSize = 9.5f, modifier = Modifier.widthIn(min = 40.dp), onClick = { onDispatchKey(TerminalKey.PAGE_DOWN) })
-                        }
-                        items(ALL_FN_KEYS, key = { it.first }) { (label, key) ->
-                            ExtraKeyCell(label, scheme = scheme, palette = palette, enabled = usable, fontSize = 10f, modifier = Modifier.widthIn(min = 34.dp), onClick = { onDispatchKey(key) })
-                        }
+                        RepeatableIconKeyCell(GaliaisIcons.ArrowLeft, "左方向键", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.95f), onFire = { onDispatchKey(TerminalKey.LEFT) })
+                        RepeatableIconKeyCell(GaliaisIcons.ArrowRight, "右方向键", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.95f), onFire = { onDispatchKey(TerminalKey.RIGHT) })
+                        ExtraKeyCell("/", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.8f), onClick = { onSendRaw("/") })
+                        ExtraKeyCell("-", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.8f), onClick = { onSendRaw("-") })
+                        ExtraKeyCell("|", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.8f), onClick = { onSendRaw("|") })
+                        ExtraKeyCell("~", scheme = scheme, palette = palette, enabled = usable, modifier = Modifier.weight(0.8f), onClick = { onSendRaw("~") })
+                        ExtraKeyCell("^D", scheme = scheme, palette = palette, enabled = usable, fontSize = 10f, modifier = Modifier.weight(0.95f), onClick = { onSendRaw("\u0004") })
+                        ExtraKeyCell("历史", scheme = scheme, palette = palette, enabled = true, subtleAccent = true, fontSize = 10f, modifier = Modifier.weight(1.1f), onClick = onOpenHistory)
+                        ExtraKeyCell("片段", scheme = scheme, palette = palette, enabled = true, subtleAccent = true, fontSize = 10f, modifier = Modifier.weight(1.1f), onClick = onOpenSnippets)
+                        ExtraKeyCell("Fn", scheme = scheme, palette = palette, enabled = true, fontSize = 10f, modifier = Modifier.weight(0.95f), onClick = { onSelectSubPage(ExtraKeysSubPage.FUNCTION_KEYS) })
                     }
-                    ExtraKeyCell("符号", scheme = scheme, palette = palette, enabled = true, subtleAccent = true, fontSize = 10f, modifier = Modifier.widthIn(min = 40.dp), onClick = { onSelectSubPage(ExtraKeysSubPage.SYMBOLS_NAV) })
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 1.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ModifierKeyCell("SHIFT", scheme = scheme, palette = palette, state = modifiers.shiftState, enabled = usable, modifier = Modifier.widthIn(min = 46.dp), onClick = modifiers::tapShift)
+                        LazyRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            item(key = "nav-home") {
+                                ExtraKeyCell("HOME", scheme = scheme, palette = palette, enabled = usable, fontSize = 9.5f, modifier = Modifier.widthIn(min = 40.dp), onClick = { onDispatchKey(TerminalKey.HOME) })
+                            }
+                            item(key = "nav-end") {
+                                ExtraKeyCell("END", scheme = scheme, palette = palette, enabled = usable, fontSize = 9.5f, modifier = Modifier.widthIn(min = 36.dp), onClick = { onDispatchKey(TerminalKey.END) })
+                            }
+                            item(key = "nav-pgup") {
+                                ExtraKeyCell("PGUP", scheme = scheme, palette = palette, enabled = usable, fontSize = 9.5f, modifier = Modifier.widthIn(min = 40.dp), onClick = { onDispatchKey(TerminalKey.PAGE_UP) })
+                            }
+                            item(key = "nav-pgdn") {
+                                ExtraKeyCell("PGDN", scheme = scheme, palette = palette, enabled = usable, fontSize = 9.5f, modifier = Modifier.widthIn(min = 40.dp), onClick = { onDispatchKey(TerminalKey.PAGE_DOWN) })
+                            }
+                            items(ALL_FN_KEYS, key = { it.first }) { (label, key) ->
+                                ExtraKeyCell(label, scheme = scheme, palette = palette, enabled = usable, fontSize = 10f, modifier = Modifier.widthIn(min = 34.dp), onClick = { onDispatchKey(key) })
+                            }
+                        }
+                        ExtraKeyCell("符号", scheme = scheme, palette = palette, enabled = true, subtleAccent = true, fontSize = 10f, modifier = Modifier.widthIn(min = 40.dp), onClick = { onSelectSubPage(ExtraKeysSubPage.SYMBOLS_NAV) })
+                    }
                 }
             }
         }

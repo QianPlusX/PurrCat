@@ -22,14 +22,14 @@ enum class ArtifactKind(val wire: String, val label: String, val extension: Stri
     companion object {
         fun fromMimeOrLang(type: String?, language: String?): ArtifactKind {
             val rawType = (type ?: "").lowercase().substringBefore(';').trim()
-            val subtype = rawType.substringAfter('/', rawType).trim()
-            val l = (language ?: "").lowercase().trim()
+            val subtype = rawType.substringAfter('/', rawType).trim().replace(PREVIOUS_NAMESPACE, "galiais")
+            val l = (language ?: "").lowercase().trim().replace(PREVIOUS_NAMESPACE, "galiais")
             return when {
                 subtype == "vnd.ant.code" || subtype == "code" -> CODE
-                subtype in setOf("sdui", "solbraid-sdui", "solbraid-ui", "ui-json", "vnd.solbraid.sdui+json", "vnd.solbraid.sdui") ||
+                subtype in setOf("sdui", "galiais-sdui", "galiais-ui", "ui-json", "vnd.galiais.sdui+json", "vnd.galiais.sdui") ||
                     subtype.endsWith(".sdui") ||
-                    subtype.contains("solbraid.sdui") ||
-                    l in setOf("sdui", "solbraid-sdui", "solbraid-ui", "ui-json") -> SDUI
+                    subtype.contains("galiais.sdui") ||
+                    l in setOf("sdui", "galiais-sdui", "galiais-ui", "ui-json") -> SDUI
                 subtype == "mermaid" || subtype == "x-mermaid" || subtype.endsWith(".mermaid") || l in setOf("mermaid", "mmd") -> MERMAID
                 subtype in setOf("chart", "echarts", "chartjs", "plot", "vega", "vega-lite") ||
                     subtype.endsWith(".chart") ||
@@ -301,7 +301,7 @@ private fun extractRawArtifactsForItem(item: TimelineItem): List<ChatArtifact> {
                             VISUAL_FENCE_RE.findAll(seg.markdown).forEach { m ->
                                 val lang = m.groupValues[1].lowercase()
                                 val code = m.groupValues[2].trim()
-                                val kind = when (lang) {
+                                val kind = when (lang.replace(PREVIOUS_NAMESPACE, "galiais")) {
                                     "html", "htm" -> if (code.length >= 40) ArtifactKind.HTML else null
                                     "svg" -> ArtifactKind.SVG
                                     "mermaid", "mmd" -> ArtifactKind.MERMAID
@@ -310,7 +310,7 @@ private fun extractRawArtifactsForItem(item: TimelineItem): List<ChatArtifact> {
                                     "latex", "tex" -> ArtifactKind.LATEX
                                     "jsx", "tsx" -> if (code.length >= 60) ArtifactKind.REACT else null
                                     "csv", "tsv" -> if ('\n' in code) ArtifactKind.CSV else null
-                                    "sdui", "solbraid-sdui", "solbraid-ui", "ui-json" -> ArtifactKind.SDUI
+                                    "sdui", "galiais-sdui", "galiais-ui", "ui-json" -> ArtifactKind.SDUI
                                     else -> null
                                 } ?: return@forEach
                                 val title = when (kind) {

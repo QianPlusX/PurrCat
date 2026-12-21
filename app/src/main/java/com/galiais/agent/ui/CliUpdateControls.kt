@@ -39,8 +39,9 @@ fun CliUpdateControls(
     val states = updater.states.collectAsState()
     val runtime by app.runtime.snapshot.collectAsState()
     val restarting by updater.restarting.collectAsState()
-    val reloadingEngine by updater.reloadingEngine.collectAsState()
-    val isThisReloading = reloadingEngine == agentId
+    val reloads by updater.reloads.collectAsState()
+    val reload = reloads[agentId]
+    val isThisReloading = reload?.phase == com.galiais.agent.engine.ReloadPhase.Running
     val supportsHotReload = agentId in setOf("codex", "claude")
     val state = remember(states, agentId) { derivedStateOf { states.value[agentId] } }.value
     val anyInstall by remember(states) { derivedStateOf { states.value.values.any { it.installing } } }
@@ -74,7 +75,7 @@ fun CliUpdateControls(
             }
             if (isThisReloading) {
                 Text("正在加载 ${it.installedVersion}…", style = SolTheme.typography.bodySmall, color = G.accent)
-            } else if (it.pendingRestart) {
+            } else if (it.pendingRestart && it.error.isNullOrBlank()) {
                 Text(
                     if (supportsHotReload) "已安装 ${it.installedVersion}，重新加载引擎后生效" else "已安装 ${it.installedVersion}，重启后生效",
                     style = SolTheme.typography.bodySmall,
@@ -115,12 +116,14 @@ fun CliUpdateControls(
                 val installBtnText = if (state.cachedBytes > 0L) "继续下载" else if (state.missing) "安装 ${state.latestVersion.orEmpty()}" else "安装更新"
                 CompactActionButton(installBtnText, primary = true, enabled = runtime.ready && !anyInstall, onClick = { confirmInstall = true })
             }
-            if (state?.pendingRestart == true) {
+            if (reload?.phase == com.galiais.agent.engine.ReloadPhase.Waiting) {
+                CompactActionButton("取消排队", onClick = { updater.cancelReload(agentId) })
+            } else if (state?.pendingRestart == true) {
                 if (supportsHotReload) {
                     CompactActionButton(
                         "重新加载",
                         primary = true,
-                        enabled = runtime.ready && !anyInstall && !restarting && reloadingEngine == null,
+                        enabled = runtime.ready && !anyInstall && !restarting && reload?.pending != true,
                         onClick = { updater.reloadEngine(agentId) },
                     )
                 } else {
@@ -133,7 +136,7 @@ fun CliUpdateControls(
                 }
             }
             if (state?.canRestore == true) {
-                CompactActionButton("恢复内置", enabled = runtime.ready && !anyInstall && reloadingEngine == null, onClick = { confirmRestore = true })
+                CompactActionButton("恢复内置", enabled = runtime.ready && !anyInstall && reload?.pending != true, onClick = { confirmRestore = true })
             }
             if (showCheck && agentId == "antigravity" && runtime.ready && state?.missing == false) {
                 CompactActionButton(

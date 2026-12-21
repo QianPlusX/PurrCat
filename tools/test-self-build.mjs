@@ -6,7 +6,7 @@ import {spawn, spawnSync} from "node:child_process";
 import {once} from "node:events";
 import {setTimeout as pause} from "node:timers/promises";
 import {fileURLToPath} from "node:url";
-import {PluginKernel} from "../runtime/plugin-kernel.mjs";
+import {createSelfBuildService} from "../runtime/self-build-service.mjs";
 
 // Run the actual kernel and build script. The fixture Gradle wrapper only records
 // its arguments and produces the ABI metadata the script expects.
@@ -28,6 +28,12 @@ try {
   write("gradlew", `set -eu
 printf '%s\\n' "$@" > args
 case "$*" in
+  *:panel:assembleDebug*)
+    dir=panel/build/outputs/apk/debug
+    mkdir -p "$dir"
+    echo '{"elements":[{"filters":[],"outputFile":"panel.apk"}]}' > "$dir/output-metadata.json"
+    head -c 2048 /dev/zero > "$dir/panel.apk"
+    exit 0 ;;
   *:app:assembleDebug*) variant=debug ;;
   *:app:assembleRelease*) variant=release ;;
   *) exit 9 ;;
@@ -37,31 +43,47 @@ mkdir -p "$dir"
 echo '{"elements":[{"filters":[{"filterType":"ABI","value":"arm64-v8a"}],"outputFile":"app.apk"}]}' > "$dir/output-metadata.json"
 head -c 2048 /dev/zero > "$dir/app.apk"
 `);
-  const kernel = new PluginKernel({home});
-  const defaults = await kernel.getSelfBuildConfig();
+  const selfBuild = createSelfBuildService({home});
+  const defaults = await selfBuild.getConfig();
   assert.equal(defaults.fastDebugBuild, false);
-  await kernel.saveSelfBuildConfig({
+  assert.equal(defaults.variant, "release");
+  assert.equal(defaults.signingPropertiesPath, "/home/agent/.galiais/release-signing.properties");
+  await selfBuild.saveConfig({
     enabled: true, repoDir: home, javaHome: path.join(home, "jdk"),
     androidHome: path.join(home, "android-sdk"), allowAgentBuild: true,
-    signingPropertiesPath: path.join(home, ".galiais/self-build-signing.properties"),
+    signingPropertiesPath: path.join(home, ".galiais/release-signing.properties"),
   });
   async function build(variant) {
-    const result = await kernel.manageSelfBuild({action: "build", source: "agent", variant, skipTests: true});
+    const result = await selfBuild.manage({action: "build", source: "agent", variant, skipTests: true});
     assert.equal(result.variant, variant);
     assert.equal(result.size, 2048);
     assert.ok(Number.isInteger(result.elapsedSeconds));
     assert.equal(result.applied, undefined);
     return fs.readFileSync(path.join(home, "args"), "utf8").trim().split("\n");
   }
+  const panel = await selfBuild.manage({action:"build",source:"agent",target:"panel",variant:"debug"});
+  assert.equal(panel.apkPath, path.join(home,"panel/build/outputs/apk/debug/panel.apk"));
+  const panelArgs = fs.readFileSync(path.join(home,"args"),"utf8");
+  assert.match(panelArgs, /:panel:assembleDebug/);
+  assert.doesNotMatch(panelArgs, /:app:assemble/);
+  assert.match(panelArgs, /:app:testDebugUnitTest/);
+  await assert.rejects(selfBuild.manage({action:"build",target:"unknown"}), /构建目标/);
+  let selected;
+  await selfBuild.manage({action:"build_and_apply", source:"ui", target:"panel", variant:"debug",
+    onHostInstallApk: async (apk,opts) => { selected = {apk,...opts}; return {ok:true,mode:"panel"}; }});
+  assert.equal(selected.apk, panel.apkPath);
+  assert.equal(selected.target, "panel");
+  assert.match(selected.expectedSha256, /^[0-9a-f]{64}$/);
+  assert.equal(selected.expectedSha256, panel.sha256);
   const normal = await build("debug");
   assert.ok(normal.includes(":app:testDebugUnitTest"));
-  assert.ok(!normal.includes("-PsolbraidR8=false"));
+  assert.ok(!normal.includes("-PgaliaisR8=false"));
   const props = path.join(home, "local.properties");
   fs.utimesSync(props, 1, 1);
-  await kernel.saveSelfBuildConfig({fastDebugBuild: true});
-  assert.equal((await new PluginKernel({home}).getSelfBuildConfig()).fastDebugBuild, true);
+  await selfBuild.saveConfig({fastDebugBuild: true});
+  assert.equal((await createSelfBuildService({home}).getConfig()).fastDebugBuild, true);
   const fast = await build("debug");
-  assert.ok(fast.includes("-PsolbraidR8=false"));
+  assert.ok(fast.includes("-PgaliaisR8=false"));
   assert.ok(fast.includes(":app:testDebugUnitTest"));
   assert.ok(fast.includes("-Pkotlin.compiler.execution.strategy=in-process"));
   assert.equal(fs.statSync(props).mtimeMs, 1000);
@@ -69,7 +91,7 @@ head -c 2048 /dev/zero > "$dir/app.apk"
   assert.ok(release.includes(":app:testReleaseUnitTest"));
   assert.ok(release.includes("-Pandroid.onlyEnableUnitTestForTheTestedBuildType=false"));
   assert.ok(!release.includes(":app:testDebugUnitTest"));
-  assert.ok(!release.includes("-PsolbraidR8=false"));
+  assert.ok(!release.includes("-PgaliaisR8=false"));
   const rejected = spawnSync("bash", [script, "build", "--variant", "release", "--fast", "--repo", home], {cwd: home, encoding: "utf8"});
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /快速构建仅适用于 Debug/);

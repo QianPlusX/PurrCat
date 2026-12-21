@@ -692,7 +692,7 @@ fun QueueAndTasksSheet(
                     }
                     if (!key.engine.isCodexFamily) {
                         Text(
-                            "本轮任务正常结束后会自动按顺序发送下一条；运行中也可以直接点「立即引导」实时插入。",
+                            "本轮结束后按序发送；运行中可点「立即引导」实时插入。",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )
@@ -705,10 +705,10 @@ fun QueueAndTasksSheet(
                             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TagPill("#${idx + 1}", fg = G.accent, bg = G.accentContainer)
-                                    Text(item.text, style = SolTheme.typography.bodySmall, color = G.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    Text(item.displayPreview, style = SolTheme.typography.bodySmall, color = G.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                 }
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    if (running) {
+                                    if (running && item.canSteerNow) {
                                         CompactActionButton(text = "立即引导", primary = true, onClick = {
                                             scope.launch {
                                                 runCatching { app.conversations.steerQueuedNow(key, item.id) }
@@ -759,7 +759,8 @@ fun QueueAndTasksSheet(
                                 GaliaisTextField(value = editingQueuedText, onValueChange = { editingQueuedText = it }, placeholder = "修改队列指令内容…")
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     SecondaryPillButton("取消", onClick = { editingQueued = null })
-                                    PrimaryPillButton("保存修改", enabled = !updatingQueued && editingQueuedText.isNotBlank(), onClick = {
+                                    val canSaveEmpty = target.imageCount > 0 || target.document != null
+                                    PrimaryPillButton("保存修改", enabled = !updatingQueued && (editingQueuedText.isNotBlank() || canSaveEmpty), onClick = {
                                         val updatedText = editingQueuedText.trim()
                                         updatingQueued = true
                                         app.conversations.launchOperation("更新队列失败") {
@@ -905,18 +906,15 @@ fun QueueAndTasksSheet(
     }
 }
 
-/** Codex 长期记忆与会话目标面板（`/memory` · `/goal`）。 */
+/** Codex 长期记忆。 */
 @Composable
-fun MemoryAndGoalSheet(
+fun CodexMemorySheet(
     app: GaliaisApplication,
     key: ConversationKey,
-    currentGoal: String?,
+    onOpenGoal: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var goalInput by remember(currentGoal) { mutableStateOf(currentGoal.orEmpty()) }
-    // 输入框上方展示的“当前已保存目标”：随打开时的 currentGoal 初始化，由 getGoal/save/clear 回写。
-    var savedGoal by remember(currentGoal) { mutableStateOf(currentGoal.orEmpty()) }
     var memory by remember { mutableStateOf<MemoryStatusSummary?>(null) }
     var loading by remember { mutableStateOf(true) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -926,10 +924,6 @@ fun MemoryAndGoalSheet(
             loading = true
             if (key.engine.isCodexFamily) {
                 val codex = app.conversations.codexFor(key.engine)
-                runCatching { codex.getGoal(key) }.getOrNull()?.let {
-                    savedGoal = it
-                    if (goalInput.isBlank()) goalInput = it
-                }
                 memory = runCatching { codex.memoryStatus(key) }.getOrNull()
             }
             loading = false
@@ -948,60 +942,10 @@ fun MemoryAndGoalSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("长期记忆与目标锚点", style = SolTheme.typography.titleLarge, color = G.ink)
-            if (!key.engine.isCodexFamily) {
-                // 非 Codex 引擎没有目标面板：只读展示当前会话目标。
-                CrispCard {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("会话目标", style = SolTheme.typography.titleSmall, color = G.ink)
-                        Text(
-                            savedGoal.ifBlank { "尚未设置目标" },
-                            style = if (savedGoal.isBlank()) SolTheme.typography.bodySmall else SolTheme.typography.bodyMedium,
-                            color = if (savedGoal.isBlank()) G.inkSubtle else G.ink,
-                        )
-                        if (savedGoal.isNotBlank()) {
-                            Text("用 /goal <内容> 可更新目标。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-                        }
-                    }
-                }
-            }
+            Text("长期记忆", style = SolTheme.typography.titleLarge, color = G.ink)
             if (key.engine.isCodexFamily) {
                 val codex = app.conversations.codexFor(key.engine)
-                CrispCard {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("会话目标锚点", style = SolTheme.typography.titleSmall, color = G.ink)
-                        Text(
-                            "当前目标",
-                            style = SolTheme.typography.bodySmall,
-                            color = G.inkMuted,
-                        )
-                        Text(
-                            savedGoal.ifBlank { "尚未设置目标" },
-                            style = if (savedGoal.isBlank()) SolTheme.typography.bodySmall else SolTheme.typography.bodyMedium,
-                            color = if (savedGoal.isBlank()) G.inkSubtle else G.ink,
-                        )
-                        GaliaisTextField(value = goalInput, onValueChange = { goalInput = it }, placeholder = "为当前长任务设定明确目标…")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PrimaryPillButton("保存目标", enabled = goalInput.isNotBlank(), onClick = {
-                                scope.launch {
-                                    runCatching { codex.setGoal(key, goalInput) }
-                                        .onSuccess { savedGoal = goalInput; app.conversations.notify("已更新会话目标") }
-                                        .onFailure { app.conversations.notify("设置目标失败：${it.message}") }
-                                }
-                            })
-                            if (!currentGoal.isNullOrBlank()) {
-                                SecondaryPillButton("清除目标", onClick = {
-                                    scope.launch {
-                                        runCatching { codex.clearGoal(key) }
-                                            .onSuccess { goalInput = ""; savedGoal = ""; app.conversations.notify("已清除会话目标") }
-                                            .onFailure { app.conversations.notify("清除失败：${it.message}") }
-                                    }
-                                })
-                            }
-                        }
-                    }
-                }
-
+                SecondaryPillButton("持续模式", onClick = onOpenGoal, icon = GaliaisIcons.Refresh)
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Codex 长期记忆状态", style = SolTheme.typography.titleSmall, color = G.ink)
@@ -1240,6 +1184,16 @@ fun SubagentsInspectorSheet(
                     runCatching { app.conversations.codexFor(key.engine).subagentMessages(tid) }.getOrDefault(emptyList())
                 } else emptyList()
             }
+            key.engine.isOmpFamily || key.engine.isOpenCodeFamily -> runCatching {
+                app.conversations.hub.nativeSubagentMessages(
+                    key = key,
+                    subagentId = desc.remoteId ?: desc.id,
+                    role = desc.role ?: desc.title,
+                    prompt = desc.promptPreview,
+                    title = desc.title,
+                    includeThoughts = true,
+                )
+            }.getOrDefault(emptyList())
             else -> emptyList()
         }
         return remote.ifEmpty { desc.fallbackEntries }
@@ -1256,6 +1210,8 @@ fun SubagentsInspectorSheet(
                 runCatching { app.conversations.hub.listAgySubagentDescriptors(key) }.getOrDefault(emptyList())
             key.engine.isCodexFamily ->
                 runCatching { app.conversations.codexFor(key.engine).listSubagents(key, referencedIds = referencedIds) }.getOrDefault(emptyList())
+            key.engine.isOmpFamily || key.engine.isOpenCodeFamily ->
+                runCatching { app.conversations.hub.listNativeSubagentDescriptors(key) }.getOrDefault(emptyList())
             else -> emptyList()
         }
         val merged = mergeSubagentDescriptors(backend, timelineCalls)

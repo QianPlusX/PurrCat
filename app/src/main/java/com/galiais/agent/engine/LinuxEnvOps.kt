@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 internal data class LinuxExecResult(val code: Int, val stdout: String, val stderr: String)
 
 /**
- * 多 Linux 环境底层运行助手：
+ * Linux 环境运行工具。
  * - 构造单环境安全参数、自定义挂载列表文件与隔离 env map；
  * - 离线从内置 Ubuntu rootfs 提取 ~6MB 只读 glibc 兼容层供 Alpine/musl 无缝运行三 Agent；
  * - Fail-Closed 安全卸载与清理（严格校验 `/proc/<pid>/root` 与 `/proc/mounts` 后才允许 `rm -rf`）。
@@ -28,17 +28,24 @@ internal object LinuxEnvOps {
         if (env.isPrimaryDefault) {
             File(context.filesDir, if (env.backend == RUNTIME_MODE_PROOT) "linux-proot" else "linux")
         } else {
-            File(context.filesDir, "lx/${env.id}")
+            File(context.filesDir, "lx/${LinuxEnvConfig.requireEnvId(env.id)}")
         }
 
     fun sharedVolumeDir(context: Context): File = File(context.filesDir, "lx-shared").apply { mkdirs() }
-    fun backupsDir(context: Context, envId: String): File = File(context.filesDir, "lx-backups/$envId").apply { mkdirs() }
+    fun backupsDir(context: Context, envId: String, create: Boolean = false): File {
+        val folder = File(context.filesDir, "lx-backups/${LinuxEnvConfig.requireEnvId(envId)}")
+        com.galiais.agent.checkedLocalChild(context.filesDir, folder)
+        check(!java.nio.file.Files.isSymbolicLink(folder.toPath())) { "快照目录无效" }
+        if (create) check(folder.isDirectory || folder.mkdirs() || folder.isDirectory) { "无法创建快照目录" }
+        return folder
+    }
     fun glibcLayerDir(context: Context): File = File(context.filesDir, "lx-glibc")
     fun stageBaseDir(context: Context): File = File(context.filesDir, "lx-stage").apply { mkdirs() }
     fun stageDir(context: Context, name: String): File = File(stageBaseDir(context), name)
 
     /** 写入该环境专属的自定义环境变量文件，供 run-linux.sh / run-proot.sh 安全注入容器。 */
     fun writeUserEnvFile(context: Context, env: LinuxEnvConfig): File? {
+        LinuxEnvConfig.requireEnvId(env.id)
         val file = File(context.filesDir, "lx-env-${env.id}.env")
         val lines = buildList {
             for ((k, v) in env.distroOps.envVars) {
@@ -49,10 +56,14 @@ internal object LinuxEnvOps {
             }
         }
         if (lines.isEmpty()) {
-            file.delete()
+            check(!file.exists() || file.delete()) { "清除环境变量失败" }
             return null
         }
-        file.writeText(lines.joinToString("\n") + "\n", Charsets.UTF_8)
+        val pending = File.createTempFile("env-", ".tmp", context.filesDir)
+        try {
+            pending.writeText(lines.joinToString("\n") + "\n")
+            android.system.Os.rename(pending.absolutePath, file.absolutePath)
+        } finally { pending.delete() }
         return file
     }
 
@@ -61,7 +72,24 @@ internal object LinuxEnvOps {
         require(env.backend != RUNTIME_MODE_PROOT || env.mounts.none { it.enabled && it.readOnly }) {
             "PRoot 不支持内核级只读挂载，请切换为读写或 Root 模式"
         }
-        require(env.mounts.none { it.enabled && (it.hostPath + it.guestPath).any { c -> c in "|\n\r" } }) { "挂载路径包含非法分隔符" }
+        LinuxEnvConfig.requireEnvId(env.id)
+        val destinations = mutableSetOf<String>()
+        require(env.devices.customDevNodes.all { node ->
+            node.startsWith("/dev/") && node.split('/').drop(2).all { it.matches(Regex("[a-zA-Z0-9_-][a-zA-Z0-9._-]*")) }
+        }) { "设备节点路径无效" }
+        for (m in env.mounts.filter { it.enabled }) {
+            require(m.kind in setOf("custom", "shared", "sdcard")) { "挂载类型无效" }
+            val guest = m.guestPath.trim()
+            val paths = if (m.kind == "custom") listOf(m.hostPath.trim(), guest) else listOf(guest)
+            require(paths.all { path ->
+                path.startsWith('/') && path.none { it in "|:\n\r\u0000" } &&
+                    path.drop(1).split('/').none { it.isEmpty() || it == "." || it == ".." }
+            }) { "挂载路径必须是规范的绝对路径" }
+            require(guest.drop(1).substringBefore('/') !in
+                setOf("proc", "sys", "dev", "opt", "bin", "sbin", "lib", "lib64", "etc", "usr", "var", "tmp")) { "不能覆盖系统目录" }
+            require(destinations.none { it == guest || it.startsWith("$guest/") || guest.startsWith("$it/") }) { "挂载目标重复或嵌套" }
+            destinations += guest
+        }
     }
 
     fun writeExtraMountsFile(context: Context, env: LinuxEnvConfig): File {
@@ -94,9 +122,13 @@ internal object LinuxEnvOps {
         val root = resolveEnvRoot(context, env)
         val mountsFile = writeExtraMountsFile(context, env)
         val userEnvFile = writeUserEnvFile(context, env)
+        LinuxEnvTimezone.writeEnvTimezoneMarker(context.filesDir, env.id, env.tuning)
+        val effectiveTz = resolveEffectiveLinuxTimezone(env.tuning)
         val map = linkedMapOf<String, String>()
         map["GALIAIS_ENV_ID"] = env.id
         map["GALIAIS_ENV_ROOT"] = root.absolutePath
+        map["GALIAIS_ENV_TZ"] = effectiveTz
+        map["GALIAIS_ENV_TZ_POSIX"] = formatPosixTimezoneFallback(effectiveTz)
         map["GALIAIS_EXTRA_MOUNTS_FILE"] = mountsFile.absolutePath
         map["GALIAIS_RUN_USER"] = requireLinuxLogin(env.tuning.defaultUser)
         map["GALIAIS_ENV_USER"] = env.tuning.defaultUser
@@ -206,11 +238,21 @@ internal object LinuxEnvOps {
         env: LinuxEnvConfig,
         commandArgs: List<String>,
         timeoutSeconds: Long = 120,
+        administration: Boolean = false,
     ): LinuxExecResult = withContext(Dispatchers.IO) {
         val scriptName = if (env.backend == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
         val script = File(context.filesDir, "vm-runtime/$scriptName")
-        check(script.isFile) { "缺少启动脚本 $scriptName，请先初始化主运行环境" }
-        val envMap = buildEnvVars(context, env)
+        check(script.isFile) { "缺少启动脚本 $scriptName，请先初始化主环境" }
+        val envMap = buildEnvVars(context, env).toMutableMap()
+        if (administration) {
+            envMap["GALIAIS_RUN_USER"] = "root"
+            envMap["GALIAIS_ENV_UID"] = "0"
+            envMap["GALIAIS_PACKAGE_ADMIN"] = "1"
+            envMap["GALIAIS_SYS_MODE"] = "off"
+            envMap.keys.removeAll { it.startsWith("GALIAIS_DEV_") || it in setOf(
+                "GALIAIS_USER_ENV_FILE", "GALIAIS_CUSTOM_DEVS", "GALIAIS_EXTRA_MOUNTS_FILE", "GALIAIS_PROOT_EXTRA_ARGS",
+            ) }
+        }
         val started = System.nanoTime()
         val managed = launchPlatformProcess(context, env.backend, script, commandArgs, envMap)
         runDrained(managed.process, started, timeoutSeconds, managed::acknowledge,
@@ -223,39 +265,65 @@ internal object LinuxEnvOps {
      * 2. 按路径深度倒序 `umount` 该目录下所有挂载点；
      * 3. 删除前硬校验 `/proc/mounts` 仍有挂载则强制返回非零退出码（保护 `/sdcard` 与 `/shared`）。
      */
-    fun buildSafeUnmountAndDeleteScript(targetRoot: File, deleteAfterUnmount: Boolean): String {
+    fun buildSafeUnmountAndDeleteScript(targetRoot: File, deleteAfterUnmount: Boolean, idleOnly: Boolean = false): String {
+        require(!idleOnly || !deleteAfterUnmount)
         val abs = targetRoot.absolutePath
-        val alt = abs.replace(Regex("^/data/user/0/"), "/data/data/")
+        val alt = when {
+            abs.startsWith("/data/user/0/") -> abs.replaceFirst("/data/user/0/", "/data/data/")
+            abs.startsWith("/data/data/") -> abs.replaceFirst("/data/data/", "/data/user/0/")
+            else -> abs
+        }
         val qAbs = quote(abs)
         val qAlt = quote(alt)
         val deleteBlock = if (deleteAfterUnmount) {
             """
-            if grep -qE " (${abs.replace(".", "\\.")}|${alt.replace(".", "\\.")})(/| )" /proc/mounts 2>/dev/null; then
+            [ -r /proc/mounts ] || { echo "ABORT_MOUNT_STILL_ACTIVE" >&2; exit 42; }
+            REMAIN=${'$'}(awk -v a="${'$'}TARGET" -v b="${'$'}TARGET_ALT" '{mp=${'$'}2; gsub(/\\040/," ",mp); if (mp==a || index(mp,a"/")==1 || mp==b || index(mp,b"/")==1) print mp}' /proc/mounts)
+            if [ -n "${'$'}REMAIN" ]; then
               echo "ABORT_MOUNT_STILL_ACTIVE" >&2
               exit 42
             fi
-            rm -rf $qAbs
+            if [ -n "${'$'}TARGET_ID" ]; then
+              for p in /proc/[0-9]*; do
+                id=${'$'}(stat -L -c '%d:%i' "${'$'}p/root" 2>/dev/null || true)
+                if [ "${'$'}id" = "${'$'}TARGET_ID" ]; then echo "ABORT_PROC_STILL_ACTIVE" >&2; exit 43; fi
+              done
+            fi
+            rm -rf -- $qAbs
             """.trimIndent()
         } else ""
         return """
-            set -u
+            set -eu
             TARGET=$qAbs
             TARGET_ALT=$qAlt
+            TARGET_ID=${'$'}(stat -c '%d:%i' "${'$'}TARGET" 2>/dev/null || true)
+            match_proc() {
+              _mp_p="${'$'}1"
+              if [ -n "${'$'}TARGET_ID" ]; then
+                _mp_id=${'$'}(stat -L -c '%d:%i' "${'$'}_mp_p/root" 2>/dev/null || true)
+                [ "${'$'}_mp_id" = "${'$'}TARGET_ID" ] && return 0
+              fi
+              _mp_r=${'$'}(readlink "${'$'}_mp_p/root" 2>/dev/null || true)
+              [ "${'$'}_mp_r" = "${'$'}TARGET" ] || [ "${'$'}_mp_r" = "${'$'}TARGET_ALT" ]
+            }
             for p in /proc/[0-9]*; do
-              r=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
-              if [ "${'$'}r" = "${'$'}TARGET" ] || [ "${'$'}r" = "${'$'}TARGET_ALT" ]; then
+              test -d "${'$'}p" || continue
+              if match_proc "${'$'}p"; then
+                ${if (idleOnly) "exit 43" else ":"}
                 kill -TERM "${'$'}{p#/proc/}" 2>/dev/null || true
               fi
             done
             sleep 0.4 2>/dev/null || sleep 1
             for p in /proc/[0-9]*; do
-              r=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
-              if [ "${'$'}r" = "${'$'}TARGET" ] || [ "${'$'}r" = "${'$'}TARGET_ALT" ]; then
+              test -d "${'$'}p" || continue
+              if match_proc "${'$'}p"; then
+                ${if (idleOnly) "exit 43" else ":"}
                 kill -KILL "${'$'}{p#/proc/}" 2>/dev/null || true
               fi
             done
-            MOUNTS=${'$'}(awk -v a="${'$'}TARGET" -v b="${'$'}TARGET_ALT" '{mp=${'$'}2; if (mp==a || index(mp,a"/")==1 || mp==b || index(mp,b"/")==1) print length(mp), mp}' /proc/mounts 2>/dev/null | sort -rn | awk '{print ${'$'}2}')
-            for mp in ${'$'}MOUNTS; do
+            [ -r /proc/mounts ] || { echo "ABORT_MOUNT_STILL_ACTIVE" >&2; exit 42; }
+            awk -v a="${'$'}TARGET" -v b="${'$'}TARGET_ALT" '{mp=${'$'}2; gsub(/\\040/," ",mp); if (mp==a || index(mp,a"/")==1 || mp==b || index(mp,b"/")==1) print length(mp), mp}' /proc/mounts | sort -rn | cut -d' ' -f2- | while IFS= read -r mp; do
+              [ -n "${'$'}mp" ] || continue
               umount "${'$'}mp" 2>/dev/null || umount -l "${'$'}mp" 2>/dev/null || true
             done
             $deleteBlock
@@ -263,36 +331,93 @@ internal object LinuxEnvOps {
     }
 
     /** 跳过挂载点、仅统计真实属于该环境 rootfs 的磁盘占用（杜绝把 /sdcard 或 /shared 误算进去）。 */
-    fun computeSafeDiskStats(context: Context, env: LinuxEnvConfig): Triple<Long, Long, Long> {
-        val root = resolveEnvRoot(context, env)
-        if (!root.isDirectory) return Triple(0L, 0L, 0L)
-        val rootDev = runCatching { android.system.Os.lstat(root.absolutePath).st_dev }.getOrNull() ?: return Triple(0L, 0L, 0L)
-        fun dirBytes(dir: File): Long {
-            if (!dir.isDirectory) return 0L
-            var total = 0L
-            val stack = ArrayDeque<File>()
-            stack.addLast(dir)
-            while (stack.isNotEmpty()) {
-                val cur = stack.removeLast()
-                val st = runCatching { android.system.Os.lstat(cur.absolutePath) }.getOrNull() ?: continue
-                if (st.st_dev != rootDev) continue
-                cur.listFiles()?.forEach { child ->
-                    val cst = runCatching { android.system.Os.lstat(child.absolutePath) }.getOrNull() ?: return@forEach
-                    if (cst.st_dev != rootDev) return@forEach
-                    if (android.system.OsConstants.S_ISDIR(cst.st_mode)) {
-                        stack.addLast(child)
-                    } else if (android.system.OsConstants.S_ISREG(cst.st_mode)) {
-                        total += cst.st_blocks * 512L
-                    }
+    fun excludedTrees(env: LinuxEnvConfig): Set<String> = buildSet {
+        addAll(listOf("opt/$PREVIOUS_NAMESPACE-profiles", "opt/$PREVIOUS_NAMESPACE-oci-stage"))
+        addAll(listOf("proc", "sys", "dev", "sdcard", "shared", "opt/galiais-profiles",
+            "opt/galiais-oci-stage", "opt/galiais-codex", "opt/galiais-native", "opt/galiais-glibc"))
+        env.mounts.filter { it.enabled }.forEach { add(it.guestPath.trim().trim('/')) }
+    }
+
+    fun installation(context: Context, env: LinuxEnvConfig): LinuxInstallation? {
+        val root = com.galiais.agent.checkedLocalChild(context.filesDir, resolveEnvRoot(context, env))
+        val dir: android.system.StructStat
+        val marker: android.system.StructStat
+        try {
+            dir = android.system.Os.lstat(root.path)
+            check(android.system.OsConstants.S_ISDIR(dir.st_mode))
+            marker = android.system.Os.lstat("${root.path}/.galiais-ready")
+            check(android.system.OsConstants.S_ISREG(marker.st_mode) && marker.st_dev == dir.st_dev)
+        } catch (error: android.system.ErrnoException) {
+            if (error.errno == android.system.OsConstants.ENOENT) return null
+            throw error
+        }
+        val skip = excludedTrees(env).mapTo(mutableSetOf()) { "${root.path}/$it" }
+        if (env.isPrimaryDefault) {
+            val mounts = File(context.filesDir, "workspace-mounts.list")
+            if (mounts.exists()) {
+                check(java.nio.file.Files.isRegularFile(mounts.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                mounts.forEachLine { line ->
+                    val guest = line.substringAfter('|', "").trim()
+                    if (guest.startsWith('/')) skip.add(root.path + guest)
                 }
             }
-            return total
         }
-        val total = dirBytes(root)
-        val ws = dirBytes(File(root, "home/${env.tuning.defaultUser}/workspace"))
-        val cache = listOf("var/cache/apt", "var/cache/apk", "var/cache/pacman", "var/cache/dnf", "tmp")
-            .sumOf { dirBytes(File(root, it)) }
-        return Triple(total, ws, cache)
+        return LinuxInstallation(dir.st_dev, dir.st_ino, marker.st_ino, skip)
+    }
+
+    fun computeSafeDiskStats(
+        context: Context, env: LinuxEnvConfig, installation: LinuxInstallation, checkpoint: () -> Unit,
+    ): LinuxDiskUsage {
+        val root = resolveEnvRoot(context, env).path
+        val workspace = "$root/home/${env.tuning.defaultUser}/workspace"
+        val cacheDir = "$root/var/cache"
+        val tmp = "$root/tmp"
+        var total = 0L
+        var ws = 0L
+        var cache = 0L
+        var partial = false
+        val links = LinuxFileLinks()
+        val exclusions = installation.excluded.groupBy({ it.substringBeforeLast('/') }, { it.substringAfterLast('/') })
+        val mountDir = if (env.isPrimaryDefault) "$root/mnt" else null
+        val stack = ArrayDeque<Pair<String, Int>>()
+        stack.addLast(root to 0)
+        while (stack.isNotEmpty()) {
+            checkpoint()
+            val (dir, group) = stack.removeLast()
+            val names = File(dir).list()
+            if (names == null) {
+                check(dir != root)
+                partial = true
+                continue
+            }
+            val skip = exclusions[dir]
+            for ((index, name) in names.withIndex()) {
+                if (index % 64 == 0) checkpoint()
+                if (skip != null && name in skip) continue
+                // Direct workspaces may still be mounted after their configuration is removed.
+                if (dir == mountDir && "/mnt/$name".startsWith(com.galiais.agent.engine.fs.DIRECT_PREFIX)) continue
+                val path = "$dir/$name"
+                val st = try { android.system.Os.lstat(path) } catch (e: android.system.ErrnoException) {
+                    if (e.errno != android.system.OsConstants.ENOENT) partial = true
+                    continue
+                }
+                if (st.st_dev != installation.device) continue
+                if (android.system.OsConstants.S_ISDIR(st.st_mode)) {
+                    stack.addLast(path to when (path) {
+                        workspace -> 1
+                        cacheDir, tmp -> 2
+                        else -> group
+                    })
+                } else if (android.system.OsConstants.S_ISREG(st.st_mode)) {
+                    if (!links.first(st.st_ino, st.st_nlink)) continue
+                    val bytes = st.st_blocks * 512L
+                    total += bytes
+                    if (group == 1) ws += bytes
+                    if (group == 2) cache += bytes
+                }
+            }
+        }
+        return LinuxDiskUsage(total, ws, cache, partial)
     }
 
     fun hostArch(): String = when (Build.SUPPORTED_ABIS.firstOrNull()?.lowercase()) {

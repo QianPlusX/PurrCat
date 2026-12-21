@@ -1,5 +1,5 @@
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
-RUN sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources > /etc/apt/sources.list.d/solbraid-src.sources
+RUN sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources > /etc/apt/sources.list.d/galiais-src.sources
 RUN apt-get update -qq && apt-get install -y --no-install-recommends build-essential dpkg-dev pkg-config libglib2.0-dev libpixman-1-dev meson ninja-build python3-venv python3-setuptools python3-wheel flex bison libcapstone-dev libzstd-dev zlib1g-dev
 WORKDIR /build
 RUN apt-get source qemu=1:10.0.13+ds-0+deb13u1 && \

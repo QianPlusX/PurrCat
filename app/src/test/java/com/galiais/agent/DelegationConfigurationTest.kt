@@ -32,6 +32,14 @@ class DelegationConfigurationTest {
     ) = resolveDelegationLaunchConfig(state.summary.key.engine, state, defaults, cwd,
         target, provider, model, effort, session)
 
+    @Test fun persistentIsPreservedForCodexOnlyBeforeModelValidation() {
+        assertEquals("persistent", resolve(effort = "persistent").effort)
+        assertEquals("persistent", resolve(session = DelegationOverride("codex", effort = "persistent")).effort)
+        assertEquals("persistent", resolve(state = parent.copy(effort = "persistent")).effort)
+        assertNotEquals("persistent", resolve(target = EngineKind.CLAUDE, effort = "persistent").effort)
+        assertNotEquals("persistent", resolve(state = parent.copy(effort = "persistent"), model = "other-model").effort)
+    }
+
     @Test fun omittedParametersInheritAllApplicableParentSettings() {
         val cfg = resolve()
         assertEquals(EngineKind.CODEX, cfg.target)
@@ -310,7 +318,7 @@ class DelegationConfigurationTest {
         // 兼容旧版未落盘 parentKind 的跨引擎委派会话：仍识别为子代理而非分支
         val legacyCross = ConversationSummary(
             key = ConversationKey(EngineKind.CODEX, "legacy-child"),
-            title = "Solbraid 未提交改动深度审查",
+            title = "Galiais 未提交改动深度审查",
             preview = "",
             cwd = cwd,
             updatedAt = 1L,

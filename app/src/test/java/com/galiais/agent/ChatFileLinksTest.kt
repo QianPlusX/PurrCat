@@ -94,7 +94,7 @@ class ChatFileLinksTest {
     @Test
     fun sessionLinksRoundTripAndExtractAcrossEngines() {
         val agy = ConversationKey(EngineKind.of("antigravity"), "683d13a7-04f6-4b05-ae95-921d661e9c46")
-        assertEquals("solbraid://session/antigravity/683d13a7-04f6-4b05-ae95-921d661e9c46", agy.sessionLink)
+        assertEquals("galiais://session/antigravity/683d13a7-04f6-4b05-ae95-921d661e9c46", agy.sessionLink)
         assertEquals("sb://s/agy/683d13a7", agy.shortSessionLink)
         assertEquals("683d13a7", agy.shortId)
         assertEquals("测试 · #683d13a7", agy.sessionBadgeLabel("测试"))
@@ -109,14 +109,14 @@ class ChatFileLinksTest {
         assertEquals(encoded, ConversationKey.parseSessionLink(encoded.sessionLink))
         assertEquals(encoded, ConversationKey.parseSessionLink(encoded.shortSessionLink))
 
-        val text = "请读取 sb://s/agy/683d13a7，并对比 solbraid://session/codex/01a253b3-2eef-7d83-83ec-d2139b1e4e0a。"
+        val text = "请读取 sb://s/agy/683d13a7，并对比 galiais://session/codex/01a253b3-2eef-7d83-83ec-d2139b1e4e0a。"
         val extracted = ConversationKey.extractSessionLinks(text)
         assertEquals(2, extracted.size)
         assertEquals(ConversationKey(EngineKind.of("antigravity"), "683d13a7"), extracted[0])
         assertEquals(ConversationKey(EngineKind.CODEX, "01a253b3-2eef-7d83-83ec-d2139b1e4e0a"), extracted[1])
-        assertEquals("修复问题", ConversationKey.stripSessionLinksForDisplay("修复问题 solbraid://session/antigravity/df39370c-4026-4ac6-8bc1-e33b8cb70e4b"))
+        assertEquals("修复问题", ConversationKey.stripSessionLinksForDisplay("修复问题 galiais://session/antigravity/df39370c-4026-4ac6-8bc1-e33b8cb70e4b"))
 
-        assertNull(ConversationKey.parseSessionLink("solbraid://session/antigravity/../etc/passwd"))
+        assertNull(ConversationKey.parseSessionLink("galiais://session/antigravity/../etc/passwd"))
         assertNull(ConversationKey.parseSessionLink("sb://s/agy/../etc/passwd"))
         assertNull(ConversationKey.parseSessionLink("https://example.com/session/a/b"))
         assertNull(ConversationKey.parseSessionLink(""))

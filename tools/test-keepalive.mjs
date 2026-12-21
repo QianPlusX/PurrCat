@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {MuxReplay, mayRedeliver} from "../runtime/mux-replay.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -55,7 +56,7 @@ function testShellAndManifestContracts() {
   assert.ok(keepaliveSrc.includes('CLIENT_DETACHED') && keepaliveSrc.includes('tempwhitelist'), "chroot-keepalive.sh must handle idle CLIENT_DETACHED revive with tempwhitelist");
   assert.ok(keepaliveSrc.includes('guard_ver_file') && keepaliveSrc.includes('script_fingerprint'), "chroot-keepalive.sh must auto-restart stale guard-loop after APK update");
   assert.ok(keepaliveSrc.includes('stop_guard_process_only'), "chroot-keepalive.sh must separate internal guard restart from explicit stop_power_guard");
-  assert.ok(keepaliveSrc.includes('modules_update_dir') && keepaliveSrc.includes('chmod 755 "$stage/system/priv-app/Solbraid/lib/"*/*.so') && keepaliveSrc.includes('u:object_r:system_file:s0'), "chroot-keepalive.sh must stage live updates into modules_update, preserve 0755 on native .so, and restore SELinux labels");
+  assert.ok(keepaliveSrc.includes('modules_update_dir') && keepaliveSrc.includes('chmod 755 "$stage/system/priv-app/Galiais/lib/"*/*.so') && keepaliveSrc.includes('u:object_r:system_file:s0'), "chroot-keepalive.sh must stage live updates into modules_update, preserve 0755 on native .so, and restore SELinux labels");
   assert.ok(keepaliveSrc.includes('runtime-target.state'), "chroot-keepalive.sh must respect explicit runtime-target.state before reviving VmRuntimeService");
   assert.ok(!keepaliveSrc.includes('/dev/cpuctl/top-app/cgroup.procs'), "chroot-keepalive.sh must never force background daemons into top-app cpuctl boost group");
   assert.ok(keepaliveSrc.includes('/dev/cpuset/system-background/cgroup.procs') && keepaliveSrc.includes('demote_build_daemons'), "chroot-keepalive.sh must pin background daemons to efficiency cpuset and demote build daemons");
@@ -69,7 +70,7 @@ function testShellAndManifestContracts() {
   assert.ok(keepaliveSrc.includes('read_proc_cmdline') && keepaliveSrc.includes('bs=4096 count=1'), "chroot-keepalive.sh must read /proc/<pid>/cmdline via bounded dd count=1 pipe");
   assert.ok(keepaliveSrc.includes('kill -TERM -- "-$_pg"') && keepaliveSrc.includes('kill -KILL -- "-$_pg"'), "stop_guard_process_only must terminate verified exclusive guard process groups and descendant trees");
   assert.ok(keepaliveSrc.includes('run_bounded') && keepaliveSrc.includes('timeout -k 2'), "run_bounded must enforce hard timeout with SIGKILL escalation");
-  assert.ok(keepaliveSrc.includes('guard_lifecycle_lock') && keepaliveSrc.includes('guard_meta_file') && keepaliveSrc.includes('SOLBRAID_GUARD_TOKEN'), "guard lifecycle must use cross-process mutex lock and persisted instance token");
+  assert.ok(keepaliveSrc.includes('guard_lifecycle_lock') && keepaliveSrc.includes('guard_meta_file') && keepaliveSrc.includes('GALIAIS_GUARD_TOKEN'), "guard lifecycle must use cross-process mutex lock and persisted instance token");
 
   // 3a. Behavioral POSIX sh tests for read_proc_cmdline, read_proc_int, and ps-based exact PKG matching
   const cmdlineOut = execFileSync("sh", ["-c", `
@@ -201,7 +202,7 @@ function connectMux(sockPath) {
 }
 
 async function testGuestMuxPowerGuardAndAutoHeal() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-keepalive-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-keepalive-"));
   const muxDir = path.join(tmpDir, "mux");
   fs.mkdirSync(muxDir, {recursive: true});
   const guardFifo = path.join(muxDir, "guard.ctl");
@@ -369,7 +370,7 @@ rl.on("line", line => {
 }
 
 async function testGuestMuxClaudeSessionsAndInitError() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-mux-p0-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-mux-p0-"));
   const muxDir = path.join(tmpDir, "mux");
   fs.mkdirSync(muxDir, {recursive: true});
   const guardFifo = path.join(muxDir, "guard.ctl");
@@ -491,7 +492,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     wake_lock_file="$tmp/wake_lock"
     : > "$wake_lock_file"
     acquire_kernel_wakelock 90
@@ -508,7 +509,7 @@ async function testKeepAliveFunctionsDirectly() {
   `], {encoding: "utf8"}).trim();
   assert.equal(
     wlRes,
-    "solbraid_chroot_turn 90000000000|solbraid_chroot_turn 90000000000|solbraid_chroot_turn 120000000000|solbraid_chroot_turn 30000000000",
+    "galiais_chroot_turn 90000000000|galiais_chroot_turn 90000000000|galiais_chroot_turn 120000000000|galiais_chroot_turn 30000000000",
     "acquire_kernel_wakelock must write exact positive nanosecond strings without 32-bit overflow",
   );
 
@@ -517,7 +518,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     guard_pid_file="$tmp/guard.pid"
     guard_meta_file="$tmp/guard.meta"
     guard_ver_file="$tmp/guard.ver"
@@ -571,7 +572,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     guard_pid_file="$tmp/guard.pid"
     guard_meta_file="$tmp/guard.meta"
     guard_ver_file="$tmp/guard.ver"
@@ -588,7 +589,7 @@ async function testKeepAliveFunctionsDirectly() {
         *) return 1 ;;
       esac
     }
-    proc_has_env_exact() { [ "$1" = "29981" ] && [ "$2" = "SOLBRAID_GUARD_TOKEN=sg-tok-abc" ]; }
+    proc_has_env_exact() { [ "$1" = "29981" ] && [ "$2" = "GALIAIS_GUARD_TOKEN=sg-tok-abc" ]; }
     ps() {
       printf '  PID  PPID  PGID ARGS\n'
       printf '29981     1   600 tr \\000  \n'
@@ -610,7 +611,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     guard_pid_file="$tmp/guard.pid"
     guard_meta_file="$tmp/guard.meta"
     guard_ver_file="$tmp/guard.ver"
@@ -642,7 +643,7 @@ async function testKeepAliveFunctionsDirectly() {
   const t0 = Date.now();
   const rbOut = execFileSync("sh", ["-c", `
     set -eu
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     if run_bounded 1 sh -c 'trap "" TERM; sleep 10'; then
       echo "UNEXPECTED_OK"
       exit 1
@@ -659,7 +660,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     base="$tmp"
     mux_dir="$tmp/mux"
     mkdir -p "$mux_dir"
@@ -674,7 +675,7 @@ async function testKeepAliveFunctionsDirectly() {
     sys_mod_update_dir="$tmp/no_sysmod_upd"
     sys_wl_mounted="$tmp/no_wl_mounted"
     wake_lock_file="$tmp/wake_lock"
-    printf 'other_lock solbraid_chroot_turn\n' > "$wake_lock_file"
+    printf 'other_lock galiais_chroot_turn\n' > "$wake_lock_file"
     run_bounded() { return 1; }
     find_android_app_pid() { return 1; }
     print_status
@@ -689,7 +690,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     ld="$tmp/.test.lock"
     acquire_dir_lock "$ld" 0
     if acquire_dir_lock "$ld" 0; then echo "STOLEN"; exit 1; fi
@@ -704,7 +705,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     d="$tmp/real"
     mkdir -p "$d"
     ln -s "$d" "$tmp/sym"
@@ -742,18 +743,29 @@ EOF
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     adb_dir="$tmp/adb"
-    boot_script="$adb_dir/service.d/99-solbraid-chroot.sh"
+    boot_script="$adb_dir/service.d/99-galiais-chroot.sh"
     modules_dir="$adb_dir/modules"
-    sys_mod_dir="$modules_dir/solbraid_systemize"
-    sys_mod_update_dir="$adb_dir/modules_update/solbraid_systemize"
+    sys_mod_dir="$modules_dir/galiais_systemize"
+    sys_mod_update_dir="$adb_dir/modules_update/galiais_systemize"
     local_dir="$tmp/local"
-    host_dir="$local_dir/solbraid-keepalive"
+    host_dir="$local_dir/galiais-keepalive"
     script_dir="$host_dir"
     mkdir -p "$adb_dir" "$modules_dir" "$host_dir"
     : > "$host_dir/chroot-keepalive.sh"
     : > "$host_dir/run-linux.sh"
+    : > "$host_dir/host-identity.sh"
+
+    # Case 0: symlinked host-identity.sh must be rejected by verify_host_entries
+    stat() {
+      case "$2" in %u) echo 0 ;; %g) echo 0 ;; %a) echo 700 ;; %u:%g:%a) echo "0:0:700" ;; esac
+    }
+    rm -f "$host_dir/host-identity.sh"
+    ln -s "$host_dir/chroot-keepalive.sh" "$host_dir/host-identity.sh"
+    if verify_host_entries 2>/dev/null; then echo "EXPECTED_HOST_ID_SYMLINK_FAIL"; exit 1; fi
+    rm -f "$host_dir/host-identity.sh"
+    : > "$host_dir/host-identity.sh"
 
     # Case A: no legacy boot script or module -> returns 0 even if /data/adb is world-writable
     stat() {
@@ -768,7 +780,7 @@ EOF
       _fmt=$2 _p=$3
       case "$_p" in
         */local) _u=0 _g=2000 _m=751 ;;
-        */adb|*/modules|*/solbraid_systemize) _u=0 _g=0 _m=770 ;;
+        */adb|*/modules|*/galiais_systemize) _u=0 _g=0 _m=770 ;;
         *) _u=0 _g=0 _m=700 ;;
       esac
       case "$_fmt" in
@@ -798,10 +810,567 @@ EOF
     echo "MIGRATE_OK"
   `], {encoding: "utf8"}).trim();
   assert.equal(migrateOut, "MIGRATE_OK");
+
+  // 10. Direct execution of revive_app_service_if_needed: dead host fast-path (2s gap, direct am without tempwhitelist) + fallback tempwhitelist on attempt 1 failure + live host 8s/120s throttle
+  const reviveOut = execFileSync("sh", ["-c", `
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    hardening_disabled_file="$tmp/disabled"
+    stop_stamp_file="$tmp/stop"
+    target_state_file="$tmp/target.state"
+    revive_lock_dir="$tmp/.revive.lock"
+    revive_stamp_file="$tmp/revive.stamp"
+    revive_fail_file="$tmp/revive.fail"
+    user_id=0
+    PKG="com.galiais.agent"
+    printf 'running\n' > "$target_state_file"
+    calls="$tmp/calls.log"
+    : > "$calls"
+    escape_pid_cgroups() { :; }
+    set_pid_oom() { :; }
+    sleep() { :; }
+    now_t=1000
+    date() { printf '%s\n' "$now_t"; }
+    mock_apid=""
+    find_android_app_pid() { [ -n "$mock_apid" ] && printf '%s' "$mock_apid"; }
+    fail_first_am=0
+    run_bounded() {
+      shift
+      printf '%s\n' "$*" >> "$calls"
+      if [ "$1" = "am" ] && [ "$fail_first_am" = 1 ]; then
+        fail_first_am=0
+        return 1
+      fi
+      return 0
+    }
+
+    # Case A: Dead host PID -> attempt 1 invokes am directly without tempwhitelist
+    revive_app_service_if_needed immediate
+    grep -q '^am start-foreground-service' "$calls"
+    ! grep -q 'tempwhitelist' "$calls"
+
+    # Case B: Dead host PID at +1s is throttled (<2s), at +2s succeeds immediately (no 8s blind delay)
+    : > "$calls"
+    now_t=1001
+    revive_app_service_if_needed immediate
+    [ ! -s "$calls" ]
+    now_t=1002
+    revive_app_service_if_needed immediate
+    grep -q '^am start-foreground-service' "$calls"
+
+    # Case C: Live host PID still enforces 8s gap for immediate and 120s gap for lease
+    mock_apid="$$"
+    : > "$calls"
+    now_t=1006
+    revive_app_service_if_needed immediate
+    [ ! -s "$calls" ]
+    now_t=1010
+    revive_app_service_if_needed lease
+    [ ! -s "$calls" ]
+    now_t=1010
+    revive_app_service_if_needed immediate
+    grep -q '^am start-foreground-service' "$calls"
+
+    # Case D: Attempt 1 am failure triggers tempwhitelist fallback then retries am and clears fail counter
+    mock_apid=""
+    : > "$calls"
+    now_t=1020
+    fail_first_am=1
+    revive_app_service_if_needed immediate
+    am_cnt=$(grep -c '^am start-foreground-service' "$calls")
+    wl_cnt=$(grep -c '^cmd deviceidle tempwhitelist' "$calls")
+    [ "$am_cnt" = 2 ] && [ "$wl_cnt" = 1 ] && [ ! -f "$revive_fail_file" ]
+    echo "REVIVE_OK"
+  `], {encoding: "utf8"}).trim();
+  assert.equal(reviveOut, "REVIVE_OK");
+}
+
+async function testUpdateReplay() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pc-replay-"));
+  const backend = path.join(home, "fixture.cjs");
+  const socket = path.join(home, "test.sock");
+  fs.writeFileSync(backend, `
+    const send = obj => console.log(JSON.stringify(obj));
+    require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") send({id:msg.id, result:{pid:process.pid}});
+      if (msg.method === "turn/start") {
+        send({id:msg.id,result:{}});
+        send({method:"turn/started",params:{threadId:"a",turnId:"turn-1"}});
+        send({method:"mobileUse/execute",id:"host-1"});
+        setTimeout(() => {
+          for (let i=0;i<2200;i++) send({method:"item/delta",params:{i}});
+          send({method:"turn/completed",params:{threadId:"a",turnId:"turn-1"}});
+          require("node:fs").writeFileSync(process.env.HOME+"/finished","1");
+        }, 250);
+      }
+      if (msg.id === "host-1" && msg.error) send({method:"fixture/unknown",params:{code:msg.error.code}});
+    });
+  `);
+  const env = {HOME:home,PATH:process.env.PATH,GALIAIS_MUX_DIR:home,GALIAIS_MUX_TEST_SCRIPT:backend,GALIAIS_RUNTIME_GENERATION:"old"};
+  const mux = path.join(ROOT, "runtime/guest-mux.mjs");
+  const daemon = spawn(process.execPath, [mux, "--daemon", "test"], {env, stdio:"ignore"});
+  let c;
+  async function connect() {
+    c = await connectMux(socket);
+    c.send({id:1,method:"initialize",params:{galiaisReplay:1}});
+    return (await c.waitForMsg(m => m.id === 1, "initialize")).result.pid;
+  }
+  async function probeReloadState() {
+    const s = net.createConnection(socket);
+    try {
+      s.write('{"method":"galiais/reloadState"}\n');
+      let reply = "";
+      for await (const chunk of s) {
+        reply += chunk;
+        if (reply.includes("\n")) break;
+      }
+      return JSON.parse(reply.trim());
+    } finally { s.destroy(); }
+  }
+  try {
+    await waitFor(() => fs.existsSync(socket));
+    const pid = await connect();
+    c.send({id:2,method:"turn/start",params:{threadId:"a"}});
+    await c.waitForMsg(m => m.id === "host-1");
+    c.close();
+    await waitFor(() => fs.existsSync(path.join(home,"finished")));
+    await sleep(100);
+    const pendingState = await probeReloadState();
+    assert.equal(pendingState.busy, true);
+    assert.equal(pendingState.activeWork, true);
+    assert.equal(pendingState.hasReplay, true);
+    assert.equal(pendingState.hasClient, false);
+    assert.equal(await connect(), pid);
+    const end = await c.waitForMsg(m => m.method === "turn/completed");
+    assert.equal(c.messages.filter(m => m.method === "item/delta").length, 2200);
+    assert.equal(c.messages.some(m => m.id === "host-1"), false, "ambiguous operation must not run twice");
+    await c.waitForMsg(m => m.method === "fixture/unknown" && m.params.code === -32009);
+    c.close();
+    await sleep(50);
+    const replayOnlyState = await probeReloadState();
+    assert.equal(replayOnlyState.busy, true);
+    assert.equal(replayOnlyState.activeWork, false);
+    assert.equal(replayOnlyState.hasReplay, true);
+    assert.equal(replayOnlyState.hasClient, false);
+    assert.equal(await connect(), pid);
+    const repeated = await c.waitForMsg(m => m.method === "turn/completed");
+    assert.deepEqual(repeated.galiaisDelivery, end.galiaisDelivery);
+    assert.ok(end.galiaisDelivery.seq > 0);
+    const delivered = c.messages.filter(m => m.galiaisDelivery);
+    assert.deepEqual(delivered.filter(m => m.method === "item/delta").map(m => m.params.i), Array.from({length:2200},(_,i)=>i));
+    c.send({method:"galiais/ack",params:delivered.at(-1).galiaisDelivery});
+    c.send({id:4,method:"galiais/powerState",params:{}});
+    assert.equal((await c.waitForMsg(m => m.id === 4)).result.unconfirmed, 0);
+    c.close();
+    await sleep(50);
+    const idleState = await probeReloadState();
+    assert.equal(idleState.busy, false);
+    assert.equal(idleState.activeWork, false);
+    assert.equal(idleState.hasReplay, false);
+    assert.equal(idleState.hasClient, false);
+    assert.equal(await connect(), pid);
+    c.send({id:5,method:"galiais/powerState",params:{}});
+    await c.waitForMsg(m => m.id === 5);
+    assert.equal(c.messages.some(m => m.method === "turn/completed"), false);
+    const clientOnlyState = await probeReloadState();
+    assert.equal(clientOnlyState.busy, true);
+    assert.equal(clientOnlyState.activeWork, false);
+    assert.equal(clientOnlyState.hasReplay, false);
+    assert.equal(clientOnlyState.hasClient, true);
+    const replacement = spawn(process.execPath, [mux,"test"], {env:{...env,GALIAIS_RUNTIME_GENERATION:"new"},stdio:"ignore",timeout:4000});
+    assert.equal(await new Promise(resolve => replacement.once("exit", resolve)), 1);
+    assert.equal(daemon.exitCode,null);
+  } finally {
+    c?.close();
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      daemon.kill();
+      await new Promise(resolve => daemon.once("exit",resolve));
+    }
+    fs.rmSync(home,{force:true,recursive:true});
+  }
+}
+
+function testReplayWindow() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pc-replay-window-"));
+  const replay = new MuxReplay(home);
+  const received = [];
+  const send = line => { received.push(JSON.parse(line).galiaisDelivery.seq); return true; };
+  try {
+    replay.reconnect(96);
+    for (let i = 1; i <= 201; i++) assert.ok(replay.append(JSON.stringify({method:"item/delta",params:{i}})));
+    assert.deepEqual(fs.readdirSync(home), []);
+    replay.pump(send);
+    assert.equal(received.length, 96);
+    replay.ack({epoch:"wrong",seq:96});
+    replay.ack({epoch:replay.epoch,seq:97});
+    assert.equal(replay.size, 201);
+    replay.ack({epoch:replay.epoch,seq:70});
+    replay.reconnect(96);
+    replay.pump(send);
+    assert.deepEqual(received.slice(96), Array.from({length:96}, (_,i) => i + 71));
+    replay.ack({epoch:replay.epoch,seq:166});
+    replay.pump(send);
+    assert.equal(received.at(-1),201);
+    replay.ack({epoch:replay.epoch,seq:201});
+    assert.equal(replay.size,0);
+    assert.equal(replay.fd,null);
+    replay.markGap("test");
+    replay.markGap("test");
+    assert.equal(replay.size,1);
+    replay.pump(send);
+    replay.reconnect(96);
+    replay.pump(line => {
+      const msg = JSON.parse(line);
+      assert.equal(msg.method,"galiais/replayGap");
+      assert.equal(msg.galiaisDelivery.seq,202);
+      return true;
+    });
+    replay.ack({epoch:replay.epoch,seq:202});
+    assert.equal(replay.size,0);
+    assert.ok(mayRedeliver("agent/requestElicitation"));
+    assert.equal(mayRedeliver("mobileUse/execute"),false);
+  } finally {
+    replay.close();
+    fs.rmSync(home,{force:true,recursive:true});
+  }
+}
+
+function testGuardIsolationBetweenPackages() {
+  const scriptPath = path.join(ROOT, "runtime/chroot-keepalive.sh");
+  const out = execFileSync("sh", ["-c", `
+    set -eu
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    host_dir="/data/local/galiais-keepalive"
+    base="/data/user/0/com.galiais.agent/files"
+    PKG="com.galiais.agent"
+    host_suffix=""
+    is_guard_cmdline "/system/bin/sh /data/local/galiais-keepalive/chroot-keepalive.sh --guard-loop" && echo "P_OWN"
+    is_guard_cmdline "/system/bin/sh /data/local/galiais-keepalive-com.galiais.agent.acceptance-10200/chroot-keepalive.sh --guard-loop" && echo "P_LEAK" || echo "P_SAFE"
+    host_dir="/data/local/galiais-keepalive-com.galiais.agent.acceptance-10200"
+    base="/data/user/0/com.galiais.agent.acceptance/files"
+    PKG="com.galiais.agent.acceptance"
+    host_suffix="-com.galiais.agent.acceptance-10200"
+    is_guard_cmdline "/system/bin/sh /data/local/galiais-keepalive-com.galiais.agent.acceptance-10200/chroot-keepalive.sh --guard-loop" && echo "A_OWN"
+    is_guard_cmdline "/system/bin/sh /data/local/galiais-keepalive/chroot-keepalive.sh --guard-loop" && echo "A_LEAK" || echo "A_SAFE"
+  `], {encoding: "utf8"}).trim().split(/\r?\n/);
+  assert.deepEqual(out, ["P_OWN", "P_SAFE", "A_OWN", "A_SAFE"]);
+}
+
+async function testOversizedRpcGuardAndStopDetached() {
+  const {guardOversizedRpcLine} = await import("../runtime/guest-mux.mjs");
+  // 1. plugin/list 超限响应应优先裁剪 keywords 并保住连接
+  const bigPlugins = Array.from({length: 250}, (_, i) => ({
+    id: `p_${i}`,
+    name: `Plugin ${i}`,
+    release: {display_name: `Plugin ${i}`, keywords: "x".repeat(400)},
+  }));
+  const pluginMsg = {jsonrpc: "2.0", id: "req-plugins", result: {marketplaces: [{name: "remote", plugins: bigPlugins}]}};
+  const pluginLine = JSON.stringify(pluginMsg);
+  const compacted = guardOversizedRpcLine(pluginLine, pluginMsg, 50_000);
+  const parsedCompacted = JSON.parse(compacted);
+  assert.equal(parsedCompacted.id, "req-plugins");
+  assert.ok(Array.isArray(parsedCompacted.result.marketplaces));
+  assert.equal(parsedCompacted.result.marketplaces[0].plugins.length, 200);
+  assert.equal(parsedCompacted.result.marketplaces[0].plugins[0].release.keywords, undefined);
+
+  // 2. 无法压缩的超限响应应转为 -32009 单请求错误，不破坏整条连接
+  const giantMsg = {jsonrpc: "2.0", id: "req-giant", result: {blob: "z".repeat(40_000)}};
+  const errLine = guardOversizedRpcLine(JSON.stringify(giantMsg), giantMsg, 10_000);
+  const parsedErr = JSON.parse(errLine);
+  assert.equal(parsedErr.id, "req-giant");
+  assert.equal(parsedErr.error.code, -32009);
+
+  // 3. 超限通知应单条丢弃（返回 null）
+  const giantNotif = {method: "app/list/updated", params: {blob: "n".repeat(40_000)}};
+  assert.equal(guardOversizedRpcLine(JSON.stringify(giantNotif), giantNotif, 10_000), null);
+
+  // 4. --stop-detached 应能在 activeWork=false 且仅有积压 hasReplay=true 时停止断连守护，而不死锁重载
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-stop-detached-"));
+  const socket = path.join(home, "test.sock");
+  const backend = path.join(home, "backend.mjs");
+  fs.writeFileSync(backend, `
+    import readline from "node:readline";
+    const send = o => process.stdout.write(JSON.stringify(o) + "\\n");
+    readline.createInterface({input: process.stdin}).on("line", line => {
+      const m = JSON.parse(line);
+      if (m.method === "initialize") send({id: m.id, result: {ok: true}});
+      if (m.method === "emit/stale") {
+        setTimeout(() => send({method: "account/rateLimits/updated", params: {}}), 60);
+      }
+    });
+  `);
+  const env = {HOME: home, PATH: process.env.PATH, GALIAIS_MUX_DIR: home, GALIAIS_MUX_TEST_SCRIPT: backend};
+  const mux = path.join(ROOT, "runtime/guest-mux.mjs");
+  const daemon = spawn(process.execPath, [mux, "--daemon", "test"], {env, stdio: "ignore"});
+  const runMuxCli = (...args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [mux, ...args], {env, stdio: ["ignore", "pipe", "pipe"]});
+    let stdout = "", stderr = "";
+    child.stdout.on("data", d => { stdout += d.toString(); });
+    child.stderr.on("data", d => { stderr += d.toString(); });
+    child.once("error", reject);
+    child.once("exit", code => {
+      if (code === 0) resolve(stdout.trim());
+      else reject(new Error(`exit ${code}: ${stderr.trim() || stdout.trim()}`));
+    });
+  });
+  try {
+    await waitFor(() => fs.existsSync(socket));
+    const c = await connectMux(socket);
+    c.send({id: 1, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 1, "init");
+    c.send({method: "emit/stale", params: {}});
+    c.close();
+    await sleep(150);
+    // --stop-idle 仍保持严格：因 hasReplay=true 返回 busy
+    const idleOut = await runMuxCli("--stop-idle", "test");
+    assert.equal(idleOut, "busy");
+    // --stop-detached 放行无活跃任务且无客户端的断连守护
+    const detachedOut = await runMuxCli("--stop-detached", "test");
+    assert.equal(detachedOut, "");
+    await waitFor(() => daemon.exitCode !== null, 5000);
+  } finally {
+    try { daemon.kill("SIGKILL"); } catch {}
+    fs.rmSync(home, {force: true, recursive: true});
+  }
+
+  // 5. 冷启动首帧尚未 initialize 前发出的反向 RPC 请求（如插件首轮 mobileUse/execute），须在首次 initialize 完成后立即重放
+  const coldHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-cold-reverse-rpc-"));
+  const coldSock = path.join(coldHome, "test.sock");
+  const coldBackend = path.join(coldHome, "backend.mjs");
+  fs.writeFileSync(coldBackend, `
+    import readline from "node:readline";
+    const send = o => process.stdout.write(JSON.stringify(o) + "\\n");
+    // 在任何客户端连接之前即发出反向请求，模拟插件首轮 mobileHost 轮询
+    send({id: "hub-cold-1", method: "mobileUse/execute", params: {action: "host", params: {command: "id"}}});
+    readline.createInterface({input: process.stdin}).on("line", line => {
+      const m = JSON.parse(line);
+      if (m.method === "initialize") send({id: m.id, result: {ok: true}});
+      if (m.id === "hub-cold-1" && m.result?.uid === 0) {
+        send({method: "galiais/coldReverseVerified", params: {uid: 0}});
+      }
+    });
+  `);
+  const coldEnv = {HOME: coldHome, PATH: process.env.PATH, GALIAIS_MUX_DIR: coldHome, GALIAIS_MUX_TEST_SCRIPT: coldBackend};
+  const coldDaemon = spawn(process.execPath, [mux, "--daemon", "test"], {env: coldEnv, stdio: "ignore"});
+  try {
+    await waitFor(() => fs.existsSync(coldSock));
+    await sleep(120);
+    const c = await connectMux(coldSock);
+    c.send({id: 1, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 1 && m.result?.ok === true, "cold init");
+    const rev = await c.waitForMsg(m => m.id === "hub-cold-1" && m.method === "mobileUse/execute", "cold reverse rpc replay");
+    assert.equal(rev.params.action, "host");
+    c.send({id: rev.id, result: {ok: true, uid: 0}});
+    const ack = await c.waitForMsg(m => m.method === "galiais/coldReverseVerified", "cold reverse response roundtrip");
+    assert.equal(ack.params.uid, 0);
+    c.close();
+  } finally {
+    try { coldDaemon.kill("SIGKILL"); } catch {}
+    fs.rmSync(coldHome, {force: true, recursive: true});
+  }
+}
+
+async function testUpgradeDeadlockFixes() {
+  const mux = path.join(ROOT, "runtime/guest-mux.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-upgrade-deadlock-"));
+  const socket = path.join(home, "test.sock");
+  const backend = path.join(home, "backend.mjs");
+  fs.writeFileSync(backend, `
+    import readline from "node:readline";
+    const send = o => process.stdout.write(JSON.stringify(o) + "\\n");
+    readline.createInterface({input: process.stdin}).on("line", line => {
+      const m = JSON.parse(line);
+      if (m.method === "initialize") { send({id: m.id, result: {ok: true, pid: process.pid}}); return; }
+      if (m.method === "selfBuild/rollback") {
+        send({id: "rev-rollback", method: "selfBuild/hostRollback", params: {}});
+        send({id: "rev-apt", method: "toolchains/aptStatus", params: {}});
+        return;
+      }
+      if (m.id === "rev-rollback" && m.error) {
+        send({method: "fixture/evicted", params: {id: m.id, code: m.error.code}});
+        return;
+      }
+      if (m.id === "rev-apt" && m.error) {
+        send({method: "fixture/evicted", params: {id: m.id, code: m.error.code}});
+        return;
+      }
+      if (m.method === "sessions/prompt") {
+        send({id: m.id, result: {accepted: true, async: true, turnId: "t1"}});
+        send({method: "sessions/started", params: {agentId: "agy", sessionId: m.params.sessionId, turnId: "t1"}});
+        return;
+      }
+      if (m.method === "sessions/delete") {
+        // 模拟 agent-hub 删除运行中会话时不补发 sessions/completed
+        send({id: m.id, result: {deleted: true}});
+        return;
+      }
+      if (m.method === "turn/start") {
+        send({id: m.id, result: {messageId: "m1"}});
+        send({method: "turn/started", params: {sessionId: m.params.sessionId, threadId: m.params.threadId}});
+        return;
+      }
+      if (m.method === "session/close") {
+        // 模拟 claude-host 主动 closeSession 时不补发 claude/sessionClosed
+        send({id: m.id, result: {closed: true}});
+        return;
+      }
+      if (m.method === "emit/kindEnd") {
+        send({method: "agent/event", params: {agentId: "agy", sessionId: m.params.sessionId, kind: "turn_completed"}});
+        return;
+      }
+      if (m.method === "emit/threadArchived") {
+        send({method: "thread/archived", params: {threadId: m.params.threadId}});
+        return;
+      }
+      if (m.method === "emit/stale") {
+        setTimeout(() => send({method: "account/rateLimits/updated", params: {}}), 50);
+        return;
+      }
+      if (m.method === "emit/undeliveredSelfBuild") {
+        setTimeout(() => send({id: "rev-deferred", method: "selfBuild/installApk", params: {apkPath: "/tmp/a.apk"}}), 80);
+      }
+    });
+  `);
+  const env = {
+    HOME: home,
+    PATH: process.env.PATH,
+    GALIAIS_MUX_DIR: home,
+    GALIAIS_MUX_TEST_SCRIPT: backend,
+    GALIAIS_RUNTIME_GENERATION: "gen-old",
+  };
+  const runMuxCli = (args, extraEnv = {}) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [mux, ...args], {env: {...env, ...extraEnv}, stdio: ["ignore", "pipe", "pipe"]});
+    let stdout = "", stderr = "";
+    child.stdout.on("data", d => { stdout += d.toString(); });
+    child.stderr.on("data", d => { stderr += d.toString(); });
+    child.once("error", reject);
+    child.once("exit", code => {
+      if (code === 0) resolve(stdout.trim());
+      else reject(new Error(`exit ${code}: ${stderr.trim() || stdout.trim()}`));
+    });
+  });
+  const daemon = spawn(process.execPath, [mux, "--daemon", "test"], {env, stdio: "ignore"});
+  try {
+    await waitFor(() => fs.existsSync(socket));
+    // 1. 已投递给旧客户端的 selfBuild/* 与 toolchains/aptStatus 反向 RPC，在断连瞬间即回收，不再锁死 activeWork=true
+    let c = await connectMux(socket);
+    c.send({id: 1, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 1, "init");
+    c.send({id: 2, method: "selfBuild/rollback", params: {}});
+    await c.waitForMsg(m => m.id === "rev-rollback", "rev-rollback delivered");
+    await c.waitForMsg(m => m.id === "rev-apt", "rev-apt delivered");
+    c.close();
+    await sleep(100);
+    const probeAfterEvict = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeAfterEvict.activeWork, false, "selfBuild/* and aptStatus must evict immediately on detach");
+    assert.equal(probeAfterEvict.hasClient, false);
+
+    // 2. trackWork 防泄漏：sessions/delete、session/close、agent/event(kind)、thread/archived 均须清零 activeWork
+    c = await connectMux(socket);
+    c.send({id: 10, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 10, "reinit");
+    c.send({id: 11, method: "sessions/prompt", params: {agentId: "agy", sessionId: "s-del"}});
+    await c.waitForMsg(m => m.method === "sessions/started", "s-del started");
+    c.send({id: 12, method: "sessions/delete", params: {agentId: "agy", sessionId: "s-del"}});
+    await c.waitForMsg(m => m.id === 12, "s-del deleted");
+
+    c.send({id: 13, method: "turn/start", params: {sessionId: "c-close"}});
+    await c.waitForMsg(m => m.method === "turn/started", "c-close started");
+    c.send({id: 14, method: "session/close", params: {sessionId: "c-close"}});
+    await c.waitForMsg(m => m.id === 14, "c-close closed");
+
+    c.send({id: 15, method: "sessions/prompt", params: {agentId: "agy", sessionId: "s-kind"}});
+    await c.waitForMsg(m => m.method === "sessions/started" && m.params.sessionId === "s-kind", "s-kind started");
+    c.send({method: "emit/kindEnd", params: {sessionId: "s-kind"}});
+
+    c.send({id: 16, method: "turn/start", params: {threadId: "th-arch"}});
+    await c.waitForMsg(m => m.method === "turn/started" && m.params.threadId === "th-arch", "th-arch started");
+    c.send({method: "emit/threadArchived", params: {threadId: "th-arch"}});
+    await sleep(80);
+    const probeClientOnly = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeClientOnly.status, "client_only", `expected activeWork=false after session cleanup, got ${JSON.stringify(probeClientOnly)}`);
+    assert.equal(probeClientOnly.activeWork, false);
+    c.close();
+    await sleep(60);
+
+    // 3. runProxy 在 stdin 结束时立即销毁套接字退出，不残留 CLIENT_ONLY 孤儿代理
+    const proxy = spawn(process.execPath, [mux, "test"], {env, stdio: ["pipe", "pipe", "pipe"]});
+    const proxyLines = [];
+    proxy.stdout.on("data", d => proxyLines.push(d.toString()));
+    proxy.stdin.write(JSON.stringify({id: 20, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}}) + "\n");
+    await waitFor(() => proxyLines.join("").includes('"id":20'), 4000);
+    const probeWithProxy = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeWithProxy.status, "client_only");
+    proxy.stdin.end();
+    const proxyExit = await new Promise(resolve => proxy.once("exit", resolve));
+    assert.equal(proxyExit, 0);
+    await sleep(60);
+    const probeAfterProxy = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeAfterProxy.hasClient, false, "daemon must release activeClient immediately when proxy exits");
+
+    // 4. 跨版本 runProxy 升级应自动放行 REPLAY_ONLY 旧代（不再卡死在旧代重放队列）
+    c = await connectMux(socket);
+    c.send({id: 30, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 30, "init before stale replay");
+    c.send({method: "emit/stale", params: {}});
+    c.close();
+    await sleep(120);
+    const probeReplayOnly = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeReplayOnly.status, "replay_only");
+
+    const upgradeProxy = spawn(process.execPath, [mux, "test"], {
+      env: {...env, GALIAIS_RUNTIME_GENERATION: "gen-new"},
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const upgradeOut = [];
+    upgradeProxy.stdout.on("data", d => upgradeOut.push(d.toString()));
+    upgradeProxy.stdin.write(JSON.stringify({id: 31, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}}) + "\n");
+    await waitFor(() => upgradeOut.join("").includes('"id":31'), 6000);
+    assert.equal(fs.readFileSync(path.join(home, "test.generation"), "utf8"), "gen-new");
+    upgradeProxy.stdin.end();
+    await new Promise(resolve => upgradeProxy.once("exit", resolve));
+    await sleep(60);
+
+    // 5. 未投递的延后 selfBuild/installApk（断连后才由后端发出）仍须保留给重连客户端
+    c = await connectMux(socket);
+    c.send({id: 40, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 40, "init for deferred install");
+    c.send({method: "emit/undeliveredSelfBuild", params: {}});
+    c.close();
+    await sleep(140);
+    const probeDeferred = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeDeferred.activeWork, true, "undelivered selfBuild/installApk must stay queued until reconnect");
+
+    // 6. 缺失 .pid 文件但套接字存活时，--stop 仍能经 reloadState + /proc 找回 PID 干净停止
+    fs.unlinkSync(path.join(home, "test.pid"));
+    await runMuxCli(["--stop", "test"]);
+    assert.equal(fs.existsSync(socket), false);
+
+    // 7. 残留假 .sock + 死亡 .pid 必须被 --probe 识别为 unavailable（不再误判 unknown 死锁）
+    const fakeServer = net.createServer();
+    await new Promise(resolve => fakeServer.listen(socket, resolve));
+    fs.writeFileSync(path.join(home, "test.pid"), "999999\n");
+    fakeServer.close();
+    if (!fs.existsSync(socket)) fs.writeFileSync(socket, "");
+    const probeStale = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeStale.status, "unavailable");
+  } finally {
+    try { await runMuxCli(["--stop", "test"]); } catch {}
+    try { daemon.kill("SIGKILL"); } catch {}
+    fs.rmSync(home, {force: true, recursive: true});
+  }
 }
 
 async function main() {
+  testReplayWindow();
+  await testUpdateReplay();
+  await testOversizedRpcGuardAndStopDetached();
+  await testUpgradeDeadlockFixes();
   testShellAndManifestContracts();
+  testGuardIsolationBetweenPackages();
   await testKeepAliveFunctionsDirectly();
   await testGuestMuxPowerGuardAndAutoHeal();
   await testGuestMuxClaudeSessionsAndInitError();

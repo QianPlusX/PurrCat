@@ -176,7 +176,7 @@ fun CreateFileDialog(
                 busy = false
                 if (err is FileAlreadyExistsVfsException) {
                     existingRef = err.existingRef
-                    error = "目标文件已存在，为防清空原文件已拦截，请选择下方处理方式"
+                    error = "目标文件已存在，请选择下方处理方式"
                 } else {
                     error = err.message ?: "创建文件失败"
                 }

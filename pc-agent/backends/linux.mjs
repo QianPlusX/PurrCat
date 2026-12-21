@@ -56,7 +56,7 @@ async function resolveScreenSize() {
 
 export async function screenshot(params = {}) {
   const quality = Math.max(30, Math.min(95, Number(params.quality) || 75));
-  const tmpJpg = path.join(os.tmpdir(), `solbraid-lin-cap-${randomUUID()}.jpg`);
+  const tmpJpg = path.join(os.tmpdir(), `galiais-lin-cap-${randomUUID()}.jpg`);
   try {
     if (isWayland() && await hasCmd("grim")) {
       const args = ["-t", "jpeg", "-q", String(quality)];

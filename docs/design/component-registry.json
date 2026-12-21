@@ -1,7 +1,7 @@
 {
-  "schemaVersion": "2.1.0",
+  "schemaVersion": "3.0.0",
   "package": "com.galiais.agent.ui.ds",
-  "spec": "docs/design/SOLBRAID_UI_SPEC.md",
+  "spec": "docs/design/GALIAIS_UI_SPEC.md",
   "benchmark": "docs/design/UI_ECOSYSTEM_BENCHMARK.md",
   "count": 74,
   "components": [
@@ -34,7 +34,19 @@
       "inspiredBy": [
         "shadcn/ui",
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "跟随宿主，不增加焦点",
+      "fallbackRule": "使用静态值和平台默认样式",
+      "platformAdapters": {
+        "windows": "css",
+        "macos": "css",
+        "android": "compose",
+        "linux": "css"
+      }
     },
     {
       "id": "sol-ai-effect-policy",
@@ -58,7 +70,19 @@
       "narrowScreenRule": "动效不占布局空间",
       "inspiredBy": [
         "Libraries.dev"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "跟随宿主，不增加焦点",
+      "fallbackRule": "使用静态值和平台默认样式",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-hold-primitive",
@@ -84,7 +108,23 @@
         "Base UI",
         "beUI",
         "Inspora"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "绑定目标，失焦或松开取消，提供辅助确认操作",
+      "fallbackRule": "显示目标和后果，显式二次确认",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-disclosure-state",
@@ -104,7 +144,19 @@
       "narrowScreenRule": "折叠次要信息",
       "inspiredBy": [
         "Base UI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "跟随宿主，不增加焦点",
+      "fallbackRule": "使用静态值和平台默认样式",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-selection-state",
@@ -125,7 +177,23 @@
       "inspiredBy": [
         "Base UI",
         "Cilo"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键移动，空格选择",
+      "fallbackRule": "使用原生选择列表",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-single-line-text",
@@ -145,7 +213,19 @@
       "narrowScreenRule": "过长时显示省略号",
       "inspiredBy": [
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-adaptive-action-row",
@@ -171,7 +251,19 @@
       "inspiredBy": [
         "beUI",
         "Base UI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-surface",
@@ -202,7 +294,19 @@
       "narrowScreenRule": "宽度受父容器约束",
       "inspiredBy": [
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-button",
@@ -244,7 +348,23 @@
         "shadcn/ui",
         "beUI",
         "Base UI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-icon-button",
@@ -279,7 +399,23 @@
         "Base UI",
         "shadcn/ui",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-hold-action-button",
@@ -313,7 +449,23 @@
         "beUI",
         "Rare UI",
         "Inspora"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "绑定目标，失焦或松开取消，提供辅助确认操作",
+      "fallbackRule": "显示目标和后果，显式二次确认",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-badge",
@@ -342,7 +494,19 @@
       "narrowScreenRule": "保持单行",
       "inspiredBy": [
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-chip",
@@ -377,7 +541,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键移动，空格选择",
+      "fallbackRule": "使用原生选择列表",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-action-strip",
@@ -407,7 +587,19 @@
       "narrowScreenRule": "可横向滚动或换行",
       "inspiredBy": [
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-card",
@@ -448,7 +640,19 @@
         "shadcn/ui",
         "Base UI",
         "Cilo"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-disclosure",
@@ -479,7 +683,23 @@
       "inspiredBy": [
         "Base UI",
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-callout",
@@ -514,7 +734,19 @@
       "narrowScreenRule": "操作放在正文下方",
       "inspiredBy": [
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-kbd",
@@ -539,7 +771,19 @@
       "inspiredBy": [
         "shadcn/ui",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-empty-state",
@@ -566,7 +810,19 @@
       "inspiredBy": [
         "shadcn/ui",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-meter",
@@ -598,7 +854,19 @@
         "Base UI",
         "Cilo",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-border-beam",
@@ -619,7 +887,19 @@
       "inspiredBy": [
         "Libraries.dev",
         "Cilo"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-thinking-indicator",
@@ -650,7 +930,19 @@
         "Cilo",
         "Beautiful UI",
         "Rare UI"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-tool-chip",
@@ -683,7 +975,23 @@
       "inspiredBy": [
         "Beautiful UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-task-row",
@@ -721,7 +1029,23 @@
       "inspiredBy": [
         "Beautiful UI",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-approval-frame",
@@ -750,7 +1074,23 @@
       "inspiredBy": [
         "Beautiful UI",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "绑定目标，失焦或松开取消，提供辅助确认操作",
+      "fallbackRule": "显示目标和后果，显式二次确认",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-citation-strip",
@@ -778,7 +1118,23 @@
         "Beautiful UI",
         "Rare UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-field",
@@ -808,7 +1164,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 切换，保留输入法组合文本",
+      "fallbackRule": "保留可编辑文本和错误说明",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-text-input",
@@ -840,7 +1212,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 切换，保留输入法组合文本",
+      "fallbackRule": "保留可编辑文本和错误说明",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-number-field",
@@ -867,7 +1255,23 @@
       "inspiredBy": [
         "Base UI",
         "Cilo"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 切换，保留输入法组合文本",
+      "fallbackRule": "保留可编辑文本和错误说明",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-otp-field",
@@ -893,7 +1297,23 @@
         "Base UI",
         "Rare UI",
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 切换，保留输入法组合文本",
+      "fallbackRule": "保留可编辑文本和错误说明",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-combobox",
@@ -929,7 +1349,23 @@
         "Base UI",
         "beUI",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 切换，保留输入法组合文本",
+      "fallbackRule": "保留可编辑文本和错误说明",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-popover",
@@ -954,7 +1390,23 @@
       "inspiredBy": [
         "Base UI",
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "焦点留在顶层，Esc 关闭后还给原入口",
+      "fallbackRule": "切换为独立页面，保留取消入口",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-toast-stack",
@@ -985,7 +1437,23 @@
       "inspiredBy": [
         "beUI",
         "Base UI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-command-palette",
@@ -1014,7 +1482,23 @@
         "shadcn/ui",
         "beUI",
         "Beautiful UI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "焦点留在顶层，Esc 关闭后还给原入口",
+      "fallbackRule": "切换为独立页面，保留取消入口",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-swipe-reveal-row",
@@ -1040,7 +1524,23 @@
       "inspiredBy": [
         "beUI",
         "Base UI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "提供与拖动等价的独立操作",
+      "fallbackRule": "提供移动、排序或展开按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-sortable-list",
@@ -1065,7 +1565,23 @@
       "inspiredBy": [
         "Cilo",
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "提供与拖动等价的独立操作",
+      "fallbackRule": "提供移动、排序或展开按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-compare-slider",
@@ -1093,7 +1609,23 @@
       "narrowScreenRule": "两侧至少各保留 5%",
       "inspiredBy": [
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键按步长调节，遵循布局方向",
+      "fallbackRule": "提供增减和数值输入",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-agent-branch-graph",
@@ -1120,7 +1652,19 @@
       "narrowScreenRule": "泳道宽度随分支数量调整",
       "inspiredBy": [
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-trace-waterfall",
@@ -1148,7 +1692,19 @@
       "inspiredBy": [
         "affectUI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-flowchart-canvas",
@@ -1174,7 +1730,23 @@
       "inspiredBy": [
         "Beautiful UI",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "提供与拖动等价的独立操作",
+      "fallbackRule": "提供移动、排序或展开按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-fluid-orb",
@@ -1201,7 +1773,19 @@
         "Rare UI",
         "Libraries.dev",
         "Inspora"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-voice-ring",
@@ -1227,7 +1811,19 @@
       "inspiredBy": [
         "Libraries.dev",
         "Cilo"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-grid-reveal",
@@ -1250,7 +1846,19 @@
       "inspiredBy": [
         "Rare UI",
         "Libraries.dev"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-liquid-sheen",
@@ -1271,7 +1879,19 @@
       "inspiredBy": [
         "Libraries.dev",
         "beUI"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-gooey-indicator",
@@ -1292,7 +1912,19 @@
       "inspiredBy": [
         "Libraries.dev",
         "Rare UI"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-sound-kit",
@@ -1323,7 +1955,19 @@
       "narrowScreenRule": "不占界面空间",
       "inspiredBy": [
         "beUI"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-switch",
@@ -1347,7 +1991,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键移动，空格选择",
+      "fallbackRule": "使用原生选择列表",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-checkbox",
@@ -1373,7 +2033,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键移动，空格选择",
+      "fallbackRule": "使用原生选择列表",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-radio",
@@ -1398,7 +2074,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键移动，空格选择",
+      "fallbackRule": "使用原生选择列表",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-slider",
@@ -1421,7 +2113,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键按步长调节，遵循布局方向",
+      "fallbackRule": "提供增减和数值输入",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-segmented-control",
@@ -1449,7 +2157,23 @@
       "inspiredBy": [
         "Base UI",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键移动，空格选择",
+      "fallbackRule": "使用原生选择列表",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-tabs",
@@ -1475,7 +2199,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键移动，空格选择",
+      "fallbackRule": "使用原生选择列表",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-stepper",
@@ -1501,7 +2241,23 @@
         "Cilo",
         "beUI",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-breadcrumb",
@@ -1526,7 +2282,23 @@
       "inspiredBy": [
         "shadcn/ui",
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-menu",
@@ -1551,7 +2323,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "焦点留在顶层，Esc 关闭后还给原入口",
+      "fallbackRule": "切换为独立页面，保留取消入口",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-avatar",
@@ -1577,7 +2365,19 @@
         "Base UI",
         "shadcn/ui",
         "beUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-skeleton",
@@ -1600,7 +2400,19 @@
       "inspiredBy": [
         "shadcn/ui",
         "affectUI"
-      ]
+      ],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "装饰不占焦点",
+      "fallbackRule": "禁用音效和着色器，使用静态图形及文字",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-context-meter",
@@ -1627,7 +2439,19 @@
       "inspiredBy": [
         "beUI",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-banner",
@@ -1661,7 +2485,19 @@
       "inspiredBy": [
         "shadcn/ui",
         "affectUI"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-dialog-frame",
@@ -1690,7 +2526,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "焦点留在顶层，Esc 关闭后还给原入口",
+      "fallbackRule": "切换为独立页面，保留取消入口",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-sheet-frame",
@@ -1719,7 +2571,23 @@
       "inspiredBy": [
         "Base UI",
         "shadcn/ui"
-      ]
+      ],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "焦点留在顶层，Esc 关闭后还给原入口",
+      "fallbackRule": "切换为独立页面，保留取消入口",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-linear-progress",
@@ -1742,7 +2610,19 @@
       ],
       "reducedMotionRule": "用静态短条表示等待",
       "narrowScreenRule": "按容器宽度绘制",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-scroll-edge-fade",
@@ -1764,7 +2644,19 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "仅跟随手势变化",
       "narrowScreenRule": "渐变限制在视口边缘",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "跟随宿主，不增加焦点",
+      "fallbackRule": "使用静态值和平台默认样式",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-copy-action",
@@ -1789,7 +2681,23 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "保留结果文字",
       "narrowScreenRule": "多项操作可换行",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "S0",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "执行期间阻止重入，失败可重试",
+      "fallbackRule": "保留原文，允许手动复制",
+      "platformAdapters": {
+        "windows": "web-clipboard",
+        "macos": "web-clipboard",
+        "android": "compose",
+        "linux": "web-clipboard"
+      }
     },
     {
       "id": "sol-action-state",
@@ -1810,7 +2718,19 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "状态切换立即生效",
       "narrowScreenRule": "加载时保留原标签",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "跟随宿主，不增加焦点",
+      "fallbackRule": "使用静态值和平台默认样式",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-text",
@@ -1850,7 +2770,19 @@
       ],
       "reducedMotionRule": "文字保持静止",
       "narrowScreenRule": "按行数换行或省略",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-progress-arc",
@@ -1873,7 +2805,19 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "等待时显示静态圆弧",
       "narrowScreenRule": "在给定尺寸内绘制",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-label-block",
@@ -1896,7 +2840,19 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "文字保持静止",
       "narrowScreenRule": "为标题和说明分别限制行数",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-card-header",
@@ -1923,7 +2879,19 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "状态变化保持布局稳定",
       "narrowScreenRule": "额外操作另起一行",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-settings-link",
@@ -1948,7 +2916,23 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "跳转服从系统动效设置",
       "narrowScreenRule": "限制右侧标记宽度",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 移入，回车或空格执行一次",
+      "fallbackRule": "提供带名称的普通按钮",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-settings-toggle",
@@ -1977,7 +2961,23 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "开关立即切换",
       "narrowScreenRule": "说明最多显示三行",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "方向键移动，空格选择",
+      "fallbackRule": "使用原生选择列表",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-search-field",
@@ -2001,7 +3001,23 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "焦点颜色立即切换",
       "narrowScreenRule": "保留清除操作，提示限制为一行",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "app",
+      "inputModes": [
+        "touch",
+        "pen",
+        "mouse",
+        "keyboard",
+        "assistive"
+      ],
+      "focusRule": "Tab 切换，保留输入法组合文本",
+      "fallbackRule": "保留可编辑文本和错误说明",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-workspace-frame",
@@ -2022,7 +3038,19 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "模板不添加动画",
       "narrowScreenRule": "在有限高度内容器中使用权重布局",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     },
     {
       "id": "sol-page-frame",
@@ -2047,7 +3075,19 @@
       "sduiNodeTypes": [],
       "reducedMotionRule": "滚动仅跟随输入",
       "narrowScreenRule": "滚动内容保留底部安全间距",
-      "inspiredBy": []
+      "inspiredBy": [],
+      "scope": "S0",
+      "inputModes": [
+        "presentation"
+      ],
+      "focusRule": "按阅读顺序呈现，不增加焦点",
+      "fallbackRule": "显示可读文本和状态名称",
+      "platformAdapters": {
+        "windows": "web-reference",
+        "macos": "web-reference",
+        "android": "compose",
+        "linux": "web-reference"
+      }
     }
   ]
 }

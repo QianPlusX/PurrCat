@@ -29,23 +29,22 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -53,12 +52,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
-import com.galiais.agent.engine.ArtifactKind
 import com.galiais.agent.engine.ChatArtifact
-import com.galiais.agent.engine.HostPluginSduiPayload
-import com.galiais.agent.engine.HostPluginUiSlot
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 import kotlin.math.roundToInt
 
 private fun parseOverlayAlignment(name: String): Alignment = when (name.trim()) {
@@ -78,6 +73,7 @@ private fun parseOverlayAlignment(name: String): Alignment = when (name.trim()) 
  * 无插件挂载时直接 return（零节点、零触摸拦截）；挂载后可在任意页面任意位置渲染可拖动胶囊、FAB 或迷你 SDUI 浮窗。
  */
 @Composable
+@androidx.compose.ui.UiComposable
 fun PluginGlobalOverlayLayer(
     app: GaliaisApplication,
     currentRoute: String,
@@ -95,8 +91,6 @@ fun PluginGlobalOverlayLayer(
 
     if (runtime.ready && overlaySlots.isNotEmpty()) {
         val density = LocalDensity.current
-        val scope = rememberCoroutineScope()
-        val pluginNav = LocalPluginNavigator.current
         val bottomChrome = LocalBottomChromeInset.current
         BoxWithConstraints(
             modifier = Modifier
@@ -107,55 +101,40 @@ fun PluginGlobalOverlayLayer(
         ) {
             val containerW = constraints.maxWidth.toFloat()
             val containerH = constraints.maxHeight.toFloat()
+            val alignCounts = mutableMapOf<String, Int>()
             overlaySlots.forEach { slot ->
-                val slotKey = "${slot.pluginId}:${slot.id}"
-                var dragX by remember(slotKey) { mutableFloatStateOf(0f) }
-                var dragY by remember(slotKey) { mutableFloatStateOf(0f) }
-                var itemSize by remember(slotKey) { mutableStateOf(IntSize.Zero) }
-                var collapsed by remember(slotKey) { mutableStateOf(false) }
-                var cardRefreshSeq by remember(slotKey) { mutableIntStateOf(0) }
-                var cardPayload by remember(slotKey) { mutableStateOf<HostPluginSduiPayload?>(null) }
+                val owner = hostPlugins.pluginSurfaceKey(runtime, slot.pluginId, "", cwd, slot.id)
+                if (owner.unavailable != null) return@forEach
+                val stackIdx = alignCounts[slot.alignment] ?: 0
+                alignCounts[slot.alignment] = stackIdx + 1
+                key(slot.pluginId, slot.id) {
+                    val slotKey = "${slot.pluginId}:${slot.id}"
+                    var dragX by remember(slotKey) { mutableFloatStateOf(app.hostOps.readOverlayFloat("x:$slotKey", 0f)) }
+                    var dragY by remember(slotKey) { mutableFloatStateOf(app.hostOps.readOverlayFloat("y:$slotKey", 0f)) }
+                    var itemSize by remember(slotKey) { mutableStateOf(IntSize.Zero) }
+                    var collapsed by remember(slotKey) { mutableStateOf(app.hostOps.readOverlayBoolean("c:$slotKey", false)) }
+                    fun persistOverlayState(x: Float = dragX, y: Float = dragY, c: Boolean = collapsed) {
+                        app.hostOps.writeOverlayState(slotKey, x, y, c)
+                    }
+                var cardRefreshSeq by remember(owner) { mutableIntStateOf(0) }
                 val isCardMode = slot.displayMode == "card" || (slot.displayMode.isBlank() && slot.hasRender)
-
-                LaunchedEffect(runtime.ready, slotKey, isCardMode, hostPlugins.generationId, cwd, cardRefreshSeq) {
-                    if (!isCardMode || !slot.hasRender) {
-                        cardPayload = null
-                        return@LaunchedEffect
-                    }
-                    cardPayload = runCatching { app.extensions.renderHostPluginSlot(slot.pluginId, slot.id, cwd) }
-                        .getOrNull()
-                        ?.takeIf { !it.hidden && it.nodes.isNotEmpty() }
-                }
-
+                val cardPayload = if (isCardMode && slot.hasRender) {
+                    rememberPluginCards(app, listOf(slot), cwd, cardRefreshSeq).firstOrNull()?.third
+                } else null
+                val dispatch = pluginActionHandler(
+                    app, owner, remember(owner) { mutableStateMapOf() }, { cardRefreshSeq++ },
+                    onOpenSurface = { pid, sid -> openingSurface = pid to sid },
+                    onOpenPanel = { pid, panel -> openingPanel = pid to panel },
+                )
                 fun triggerOverlay() {
-                    scope.launch {
-                        try {
-                            when {
-                                !slot.surfaceId.isNullOrBlank() -> {
-                                    if (slot.displayMode == "fab" && pluginNav != null) pluginNav(slot.pluginId, slot.surfaceId)
-                                    else openingSurface = slot.pluginId to slot.surfaceId
-                                }
-                                !slot.panelId.isNullOrBlank() -> openingPanel = slot.pluginId to app.extensions.renderHostPluginPanel(slot.pluginId, slot.panelId, cwd)
-                                !slot.command.isNullOrBlank() -> {
-                                    val res = app.extensions.runHostPluginCommand(slot.pluginId, slot.command, cwd = cwd)
-                                    if (res.kind == "artifact" && res.content.isNotBlank()) {
-                                        val k = ArtifactKind.fromMimeOrLang(res.artifactKind, res.artifactKind)
-                                        openingPanel = slot.pluginId to ChatArtifact("hostcmd:${slot.pluginId}:${slot.command}", "hostcmd-${slot.pluginId}-${slot.command}", res.title.ifBlank { slot.label }, k, k.extension, res.content)
-                                    } else {
-                                        app.conversations.notify(res.message.ifBlank { "${slot.label} 已执行" })
-                                    }
-                                }
-                                else -> collapsed = !collapsed
-                            }
-                        } catch (e: Exception) {
-                            app.conversations.notify("执行悬浮插件失败：${e.message}")
-                        }
-                    }
+                    val action = slot.launchAction(fullScreen = slot.displayMode == "fab")
+                    if (action != null) dispatch(action) else { collapsed = !collapsed; persistOverlayState(c = collapsed) }
                 }
 
                 val align = parseOverlayAlignment(slot.alignment)
+                val staggerDp = if (stackIdx > 0) (if (slot.alignment.startsWith("top")) stackIdx * 56 else -stackIdx * 56) else 0
                 val baseOffsetX = with(density) { slot.offsetX.dp.toPx() }
-                val baseOffsetY = with(density) { slot.offsetY.dp.toPx() }
+                val baseOffsetY = with(density) { (slot.offsetY + staggerDp).dp.toPx() }
                 val itemW = itemSize.width.toFloat().coerceAtLeast(1f)
                 val itemH = itemSize.height.toFloat().coerceAtLeast(1f)
                 val availW = (containerW - itemW).coerceAtLeast(0f)
@@ -184,6 +163,7 @@ fun PluginGlobalOverlayLayer(
                                     val snap = if (cur - minX < maxX - cur) minX else maxX
                                     dragX = snap - baseOffsetX
                                 }
+                                persistOverlayState(dragX, dragY, collapsed)
                             },
                         ) { change, dragAmount ->
                             change.consume()
@@ -193,16 +173,17 @@ fun PluginGlobalOverlayLayer(
                     }
                 } else Modifier
 
+                val liveCard = cardPayload
+                val expandedCard = isCardMode && liveCard != null && !collapsed
                 Box(
                     modifier = Modifier
                         .align(align)
                         .offset { IntOffset(clampedX.roundToInt(), clampedY.roundToInt()) }
                         .onSizeChanged { itemSize = it }
-                        .then(dragMod),
+                        .then(if (expandedCard) Modifier else dragMod),
                 ) {
-                    val liveCard = cardPayload
                     when {
-                        isCardMode && liveCard != null && !collapsed -> {
+                        expandedCard -> {
                             Surface(
                                 modifier = Modifier.widthIn(min = 180.dp, max = 280.dp),
                                 shape = D.shape(16.dp),
@@ -211,7 +192,11 @@ fun PluginGlobalOverlayLayer(
                                 shadowElevation = 0.dp,
                             ) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().then(dragMod),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
                                         SolIcon(GaliaisIcons.Sparkles, contentDescription = null, tint = G.accent, modifier = Modifier.size(13.dp))
                                         Text(
                                             liveCard.title.ifBlank { slot.label },
@@ -222,7 +207,7 @@ fun PluginGlobalOverlayLayer(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
-                                        CompactActionButton(text = "收起", onClick = { collapsed = true })
+                                        CompactActionButton(text = "收起", onClick = { collapsed = true; persistOverlayState(c = true) })
                                     }
                                     PluginSduiBannerCard(
                                         app = app,
@@ -259,7 +244,7 @@ fun PluginGlobalOverlayLayer(
                         }
                         else -> {
                             Surface(
-                                onClick = { if (isCardMode && collapsed) collapsed = false else triggerOverlay() },
+                                onClick = { if (isCardMode && collapsed) { collapsed = false; persistOverlayState(c = false) } else triggerOverlay() },
                                 shape = CircleShape,
                                 color = G.surfaceElevated.copy(alpha = 0.98f),
                                 border = BorderStroke(0.9.dp, G.accent.copy(alpha = 0.45f)),
@@ -283,6 +268,7 @@ fun PluginGlobalOverlayLayer(
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -299,6 +285,7 @@ fun PluginGlobalOverlayLayer(
 
 /** 方案 A 配套：无限层级全屏原生插件路由页（`plugin://<pluginId>/<surfaceId>`）。 */
 @Composable
+@UiComposable
 fun PluginFullPageRouteScreen(
     app: GaliaisApplication,
     pluginId: String,
@@ -306,91 +293,17 @@ fun PluginFullPageRouteScreen(
     cwd: String?,
     onBack: () -> Unit,
 ) {
-    val runtime by app.runtime.snapshot.collectAsState()
-    val hostPlugins by app.extensions.hostPlugins.collectAsState()
-    val activePlugin = remember(hostPlugins, pluginId) {
-        if (hostPlugins.safeMode) null
-        else hostPlugins.plugins.firstOrNull { it.id == pluginId && it.status == "active" }
-    }
-    val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboard.current
-    val pluginNav = LocalPluginNavigator.current
-    var payload by remember(pluginId, surfaceId) { mutableStateOf<HostPluginSduiPayload?>(null) }
-    var loading by remember(pluginId, surfaceId) { mutableStateOf(true) }
-    var error by remember(pluginId, surfaceId) { mutableStateOf<String?>(null) }
-    var reloadSeq by remember(pluginId, surfaceId) { mutableIntStateOf(0) }
-    val formState = remember(pluginId, surfaceId) { mutableStateMapOf<String, Any>() }
-    var openingSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var openingPanel by remember { mutableStateOf<Pair<String, ChatArtifact>?>(null) }
-
-    LaunchedEffect(runtime.ready, pluginId, surfaceId, hostPlugins.generationId, cwd, reloadSeq) {
-        if (!runtime.ready) {
-            loading = false
-            return@LaunchedEffect
-        }
-        if (hostPlugins.generationId.isNotEmpty() && activePlugin == null) {
-            loading = false
-            payload = null
-            error = "所属插件「$pluginId」已卸载、停用或处于安全模式。"
-            return@LaunchedEffect
-        }
-        loading = true
-        error = null
-        try {
-            payload = app.extensions.renderHostPluginSurface(pluginId, surfaceId, cwd)
-        } catch (e: Exception) {
-            error = e.message ?: "渲染插件全屏页面失败"
-        } finally {
-            loading = false
-        }
-    }
-
-    fun dispatchPageAction(action: JSONObject) {
-        scope.launch {
-            try {
-                when (action.optString("type")) {
-                    "refresh" -> reloadSeq += 1
-                    "rpc" -> {
-                        val method = action.optString("method").trim()
-                        if (SAFE_RPC_METHOD_RE.matches(method)) {
-                            val params = JSONObject(action.optJSONObject("params")?.toString() ?: "{}")
-                            formState.forEach { (k, v) -> if (!params.has(k)) params.put(k, v) }
-                            val res = app.runtime.hubRequest("plugin.$pluginId.$method", params, timeoutMs = 15_000)
-                            val msg = res.optString("notice").ifBlank { res.optString("message") }
-                            if (msg.isNotBlank()) app.conversations.notify(msg)
-                            reloadSeq += 1
-                        }
-                    }
-                    "command" -> {
-                        val cmd = action.optString("command").trim()
-                        if (cmd.isNotBlank()) {
-                            val res = app.extensions.runHostPluginCommand(pluginId, cmd, action.optString("args"), cwd)
-                            if (res.kind == "artifact" && res.content.isNotBlank()) {
-                                val k = ArtifactKind.fromMimeOrLang(res.artifactKind, res.artifactKind)
-                                openingPanel = pluginId to ChatArtifact("hostcmd:$pluginId:$cmd", "hostcmd-$pluginId-$cmd", res.title.ifBlank { "/$cmd" }, k, k.extension, res.content)
-                            } else {
-                                app.conversations.notify(res.message.ifBlank { "/$cmd 已执行" })
-                            }
-                            reloadSeq += 1
-                        }
-                    }
-                    "panel" -> action.optString("panelId").takeIf { it.isNotBlank() }?.let { pid ->
-                        openingPanel = pluginId to app.extensions.renderHostPluginPanel(pluginId, pid, cwd)
-                    }
-                    "surface" -> action.optString("surfaceId").takeIf { it.isNotBlank() }?.let { sid ->
-                        if (action.optBoolean("fullScreen", false) && pluginNav != null) pluginNav(pluginId, sid)
-                        else openingSurface = pluginId to sid
-                    }
-                    "navigate" -> parsePluginNavigateTarget(action, pluginId)?.let { (pid, sid) ->
-                        if (pluginNav != null) pluginNav(pid, sid) else openingSurface = pid to sid
-                    }
-                    else -> applySduiFormAction(action, formState, clipboard, app.conversations::notify)
-                }
-            } catch (e: Exception) {
-                app.conversations.notify("执行插件页面交互失败：${e.message}")
-            }
-        }
-    }
+    val state = rememberPluginSurface(app, pluginId, surfaceId, cwd)
+    val payload = state.payload
+    val error = state.error
+    val loading = state.loading
+    var openingSurface by remember(state.owner) { mutableStateOf<Pair<String, String>?>(null) }
+    var openingPanel by remember(state.owner) { mutableStateOf<Pair<String, ChatArtifact>?>(null) }
+    val dispatch = pluginActionHandler(
+        app, state.owner, state.form, { state.reload++ },
+        onOpenSurface = { pid, sid -> openingSurface = pid to sid },
+        onOpenPanel = { pid, panel -> openingPanel = pid to panel },
+    )
 
     Column(
         Modifier
@@ -424,7 +337,7 @@ fun PluginFullPageRouteScreen(
                     Text(it, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            IconButton(onClick = { reloadSeq += 1 }, enabled = !loading) {
+            IconButton(onClick = { state.reload++ }, enabled = !loading && state.owner.unavailable == null) {
                 SolIcon(GaliaisIcons.Refresh, contentDescription = "刷新", tint = if (loading) G.inkSubtle else G.inkMuted, modifier = Modifier.size(19.dp))
             }
         }
@@ -437,14 +350,23 @@ fun PluginFullPageRouteScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             when {
-                error != null -> Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
+                error != null && payload == null -> Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(error ?: "", style = SolTheme.typography.bodySmall, color = G.danger)
+                        Text(error, style = SolTheme.typography.bodySmall, color = G.danger)
                         SecondaryPillButton("返回上一页", onClick = onBack)
                     }
                 }
-                payload != null -> payload!!.nodes.forEach { node ->
-                    PluginSduiNode(node = node, formState = formState, onAction = ::dispatchPageAction)
+                payload != null -> {
+                    if (error != null) {
+                        Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
+                            Text(error, style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.padding(10.dp))
+                        }
+                    }
+                    payload.nodes.forEachIndexed { idx, node ->
+                        androidx.compose.runtime.key(sduiNodeKey(node, idx)) {
+                            PluginSduiNode(node = node, formState = state.form, onAction = dispatch)
+                        }
+                    }
                 }
                 loading -> Text("正在加载插件页面…", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
             }
@@ -467,6 +389,7 @@ fun PluginFullPageRouteScreen(
  * 无插件接管时直接透传 `originalContent()` 零开销；有插件接管时自带顶部安全条，随时 1 键切换原版/插件版，永不锁死界面。
  */
 @Composable
+@androidx.compose.ui.UiComposable
 fun PluginPageTakeoverHost(
     app: GaliaisApplication,
     replaceSlotName: String,
@@ -477,25 +400,36 @@ fun PluginPageTakeoverHost(
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
-    val activeSlot = remember(hostPlugins, replaceSlotName) {
-        app.extensions.activePluginUiSlots(replaceSlotName).firstOrNull()
+    val activeSlots = remember(hostPlugins, replaceSlotName) {
+        app.extensions.activePluginUiSlots(replaceSlotName)
     }
-    if (!runtime.ready || activeSlot == null) {
+    if (!runtime.ready || activeSlots.isEmpty()) {
         originalContent()
         return
     }
-    var bypassTakeover by remember(activeSlot.pluginId, activeSlot.id) { mutableStateOf(false) }
-    val bottomChrome = LocalBottomChromeInset.current
+    var selectedSlotKey by remember(replaceSlotName) {
+        mutableStateOf(app.hostOps.readOverlayString("takeover_pick:$replaceSlotName"))
+    }
+    val activeSlot = remember(activeSlots, selectedSlotKey) {
+        activeSlots.firstOrNull { "${it.pluginId}:${it.id}" == selectedSlotKey } ?: activeSlots.first()
+    }
+    var bypassTakeover by remember(replaceSlotName) {
+        mutableStateOf(app.hostOps.readOverlayBoolean("takeover_bypass:$replaceSlotName", false))
+    }
+    val bottomChrome = maxOf(LocalBottomChromeInset.current, LocalFloatingNavBottomInset.current)
 
     if (bypassTakeover) {
         Box(Modifier.fillMaxSize()) {
             originalContent()
             Surface(
-                onClick = { bypassTakeover = false },
+                onClick = {
+                    bypassTakeover = false
+                    app.hostOps.writeOverlayBoolean("takeover_bypass:$replaceSlotName", false)
+                },
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(bottom = bottomChrome + 10.dp),
+                    .padding(end = 14.dp, bottom = bottomChrome + 10.dp),
                 shape = CircleShape,
                 color = G.accentContainer,
                 border = BorderStroke(D.borderWidth, G.accent.copy(alpha = 0.5f)),
@@ -516,15 +450,26 @@ fun PluginPageTakeoverHost(
     Column(
         modifier
             .fillMaxSize()
-            .let { if (onBack != null) it.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)) else it },
+            .let { if (onBack != null) it.galiaisCanvasBackground().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)) else it },
     ) {
         GaliaisTopBar(
             title = activeSlot.label.ifBlank { activeSlot.pluginId },
-            subtitle = "由插件接管本页",
+            subtitle = if (activeSlots.size > 1) "由插件接管本页 · ${activeSlots.indexOf(activeSlot) + 1}/${activeSlots.size}" else "由插件接管本页",
             onBack = onBack,
             applyStatusBarPadding = onBack != null,
             actions = {
-                CompactActionButton(text = "切回原版", onClick = { bypassTakeover = true })
+                if (activeSlots.size > 1) {
+                    CompactActionButton(text = "切换插件", tonal = true, onClick = {
+                        val nextIdx = (activeSlots.indexOf(activeSlot) + 1) % activeSlots.size
+                        val nextKey = "${activeSlots[nextIdx].pluginId}:${activeSlots[nextIdx].id}"
+                        selectedSlotKey = nextKey
+                        app.hostOps.writeOverlayString("takeover_pick:$replaceSlotName", nextKey)
+                    })
+                }
+                CompactActionButton(text = "切回原版", onClick = {
+                    bypassTakeover = true
+                    app.hostOps.writeOverlayBoolean("takeover_bypass:$replaceSlotName", true)
+                })
             },
         )
         PluginFullTabScreen(

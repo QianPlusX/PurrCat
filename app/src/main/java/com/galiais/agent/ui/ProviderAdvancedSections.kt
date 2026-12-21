@@ -215,7 +215,7 @@ internal fun ProviderBalanceConfigSection(
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     if (activeMode == "auto") {
                         Text(
-                            "自动识别 DeepSeek、Kimi、OpenRouter、SiliconFlow 和 StepFun，并尝试通过 /v1/usage 或 /api/usage/token 查询余额。",
+                            "自动识别 DeepSeek、Kimi、OpenRouter、SiliconFlow、StepFun 并查询余额",
                             style = SolTheme.typography.labelSmall,
                             color = G.inkMuted,
                         )

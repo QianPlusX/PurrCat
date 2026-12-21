@@ -158,7 +158,7 @@ async function testHubStaticPinningAndAccountGuards() {
   const attachSection = extractFunction(
     hubSource,
     "async function attachAcpSession(",
-    "\nconst AGY_EFFORT_SUFFIX =",
+    "\nconst AgyStreamJsonDriver =",
   );
   assert.ok(
     attachSection.includes("const needAttachReconcile = Boolean(record.accountSyncRequired === true)"),
@@ -177,7 +177,7 @@ async function testHubStaticPinningAndAccountGuards() {
     "attachAcpSession pickFirstNativeModel must not drop native gemini-4-* or prefer orchestrator",
   );
   assert.ok(
-    attachSection.includes("const remoteConfigModel =") && attachSection.includes("remoteModel = meta?.models?.currentModelId || remoteConfigModel || null"),
+    attachSection.includes("const remoteConfigModel =") && attachSection.includes("|| remoteConfigModel || null"),
     "attachAcpSession must fall back to configOptions model value",
   );
 

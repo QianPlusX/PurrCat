@@ -16,18 +16,18 @@ param(
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$installRoot = Join-Path $HOME ".solbraid-pc-agent"
+$installRoot = Join-Path $HOME ".galiais-pc-agent"
 $binDir = Join-Path $installRoot "bin"
-$nativeTarget = Join-Path $binDir "solbraid-desktop.exe"
-$trayPs1Path = Join-Path $binDir "solbraid-node-tray.ps1"
-$taskName = "SolbraidDesktopAgent"
+$nativeTarget = Join-Path $binDir "galiais-desktop.exe"
+$trayPs1Path = Join-Path $binDir "galiais-node-tray.ps1"
+$taskName = "GaliaisDesktopAgent"
 $runRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 
 function Find-NativeExe {
     $candidates = @(
-        (Join-Path $scriptDir "solbraid-desktop.exe"),
-        (Join-Path $scriptDir "solbraid-desktop-windows-amd64.exe"),
-        (Join-Path $scriptDir "solbraid-desktop-windows-arm64.exe"),
+        (Join-Path $scriptDir "galiais-desktop.exe"),
+        (Join-Path $scriptDir "galiais-desktop-windows-amd64.exe"),
+        (Join-Path $scriptDir "galiais-desktop-windows-arm64.exe"),
         $nativeTarget
     )
     foreach ($c in $candidates) {
@@ -43,11 +43,11 @@ if ($Uninstall) {
     }
     schtasks.exe /End /TN $taskName 2>$null | Out-Null
     schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
-    schtasks.exe /End /TN "SolbraidPcAgent" 2>$null | Out-Null
-    schtasks.exe /Delete /TN "SolbraidPcAgent" /F 2>$null | Out-Null
+    schtasks.exe /End /TN "GaliaisPcAgent" 2>$null | Out-Null
+    schtasks.exe /Delete /TN "GaliaisPcAgent" /F 2>$null | Out-Null
     Remove-ItemProperty -Path $runRegPath -Name $taskName -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path $runRegPath -Name "SolbraidPcAgent" -ErrorAction SilentlyContinue
-    Stop-Process -Name "solbraid-desktop" -Force -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $runRegPath -Name "GaliaisPcAgent" -ErrorAction SilentlyContinue
+    Stop-Process -Name "galiais-desktop" -Force -ErrorAction SilentlyContinue
     Write-Host "已卸载 PurrCat 电脑代理开机自启并停止后台进程." -ForegroundColor Green
     exit 0
 }
@@ -58,7 +58,7 @@ New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $foundNative = Find-NativeExe
 if ($foundNative) {
     if ($foundNative -ne $nativeTarget) {
-        Stop-Process -Name "solbraid-desktop" -Force -ErrorAction SilentlyContinue
+        Stop-Process -Name "galiais-desktop" -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
         Copy-Item -Path $foundNative -Destination $nativeTarget -Force
     }
@@ -76,9 +76,9 @@ if ($foundNative) {
 # 2. 若未提供原生 exe，则为 Node 代理生成内置 WinForms 系统托盘驻留宿主 + 开机自启.
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if (-not $nodeCmd) {
-    throw "未找到 solbraid-desktop.exe，也未检测到 Node.js. 请先在手机「电脑操控 -> 构建部署」编译原生 exe 或安装 Node.js 18+."
+    throw "未找到 galiais-desktop.exe，也未检测到 Node.js. 请先在手机「电脑操控 -> 构建部署」编译原生 exe 或安装 Node.js 18+."
 }
-$agentScript = Join-Path $scriptDir "solbraid-pc-agent.mjs"
+$agentScript = Join-Path $scriptDir "galiais-pc-agent.mjs"
 if (-not (Test-Path $agentScript)) {
     throw "未找到 $agentScript"
 }
@@ -109,7 +109,7 @@ param([string]$NodeExe, [string]$AgentPath, [string]$BindHost, [int]$Port, [stri
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$cfgDir = Join-Path $HOME ".solbraid-pc-agent"
+$cfgDir = Join-Path $HOME ".galiais-pc-agent"
 $stopFile = Join-Path $cfgDir "STOP"
 $logFile = Join-Path $cfgDir "agent.log"
 
@@ -212,7 +212,7 @@ $xml = @"
   </Actions>
 </Task>
 "@
-$tmpXml = Join-Path $env:TEMP "solbraid-tray-task.xml"
+$tmpXml = Join-Path $env:TEMP "galiais-tray-task.xml"
 Set-Content -Path $tmpXml -Value $xml -Encoding UTF8
 schtasks.exe /Create /TN $taskName /XML $tmpXml /F 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {

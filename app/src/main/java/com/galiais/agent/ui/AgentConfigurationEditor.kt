@@ -1,6 +1,7 @@
 package com.galiais.agent.ui
 
-import androidx.compose.foundation.lazy.items
+
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
@@ -40,6 +41,25 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
     var selectedTiers by remember(provider.id, model) {
         mutableStateOf(provider.serviceTiersFor(model, extraCustomTiers = settings.customServiceTiers).map { it.id })
     }
+    val initialCapability = remember(provider.id, model) { provider.capabilityFor(model) }
+    var contextDraft by remember(provider.id, model, initialCapability.contextWindow) {
+        mutableStateOf(initialCapability.contextWindow?.toString().orEmpty())
+    }
+    var maxOutputDraft by remember(provider.id, model, initialCapability.maxOutputTokens) {
+        mutableStateOf(initialCapability.maxOutputTokens?.toString().orEmpty())
+    }
+    var inputTypes by remember(provider.id, model, initialCapability.inputTypes) {
+        mutableStateOf(initialCapability.inputTypes)
+    }
+    var supportsReasoning by remember(provider.id, model, initialCapability.supportsReasoning) {
+        mutableStateOf(initialCapability.supportsReasoning)
+    }
+    fun currentCapability(): ModelCapability = ModelCapability(
+        contextWindow = contextDraft.toLongOrNull()?.takeIf { it > 0 },
+        maxOutputTokens = maxOutputDraft.toLongOrNull()?.takeIf { it > 0 },
+        inputTypes = ModelCapability.normalizeInputTypes(inputTypes),
+        supportsReasoning = supportsReasoning,
+    )
     var edited by remember(provider.id, model) { mutableStateOf(false) }
     var showCustomEffortDialog by remember { mutableStateOf(false) }
     var showCustomTierDialog by remember { mutableStateOf(false) }
@@ -85,6 +105,60 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
                     selectedEfforts = if (value in selectedEfforts) selectedEfforts - value else selectedEfforts + value
                 }
             }
+            Hairline()
+            Text("上下文与输入", style = SolTheme.typography.labelMedium, color = G.inkMuted, fontWeight = FontWeight.SemiBold)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GaliaisTextField(
+                    value = contextDraft,
+                    onValueChange = {
+                        contextDraft = it.filter(Char::isDigit).take(10)
+                        edited = true
+                    },
+                    label = { Text("上下文窗口 tokens") },
+                    placeholder = { Text("自动") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                    modifier = Modifier.weight(1f),
+                )
+                GaliaisTextField(
+                    value = maxOutputDraft,
+                    onValueChange = {
+                        maxOutputDraft = it.filter(Char::isDigit).take(10)
+                        edited = true
+                    },
+                    label = { Text("最大输出 tokens") },
+                    placeholder = { Text("自动") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ModelCapability.INPUT_TYPES.forEach { kind ->
+                    val active = kind in inputTypes
+                    SelectableChip(
+                        text = kind,
+                        selected = active,
+                        onClick = {
+                            inputTypes = ModelCapability.normalizeInputTypes(if (active) inputTypes - kind else inputTypes + kind)
+                            edited = true
+                        },
+                    )
+                }
+            }
+            AgentOptionChips(
+                title = "推理支持",
+                options = listOf(null to "自动", "true" to "支持", "false" to "不支持"),
+                selected = supportsReasoning?.toString(),
+                onSelect = {
+                    supportsReasoning = it?.toBooleanStrictOrNull()
+                    edited = true
+                },
+            )
             if (kind.isCodexFamily) {
                 ModelOptionGroup("速度档位", GaliaisIcons.Activity, onManageCustom = { showCustomTierDialog = true }) {
                     SolChoiceGrid(
@@ -98,14 +172,13 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
             }
             SolActionStrip(wrap = true) {
                 SecondaryPillButton("保存模型能力", onClick = {
-                    val updated = if (kind.isCodexFamily) {
-                        provider.copy(
-                            modelEfforts = provider.modelEfforts + (model to selectedEfforts),
-                            modelServiceTiers = provider.modelServiceTiers + (model to selectedTiers),
-                        )
-                    } else {
-                        provider.copy(modelEfforts = provider.modelEfforts + (model to selectedEfforts))
-                    }
+                    val capability = currentCapability()
+                    val updated = provider.copy(
+                        modelEfforts = provider.modelEfforts + (model to selectedEfforts),
+                        modelServiceTiers = if (kind.isCodexFamily) provider.modelServiceTiers + (model to selectedTiers) else provider.modelServiceTiers,
+                        modelCapabilities = if (capability.isEmpty) provider.modelCapabilities - model
+                            else provider.modelCapabilities + (model to capability),
+                    )
                     runCatching { app.settings.saveProvider(updated) }
                         .onSuccess {
                             edited = false
@@ -117,6 +190,7 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
                     val updated = provider.copy(
                         modelEfforts = provider.modelEfforts - model,
                         modelServiceTiers = provider.modelServiceTiers - model,
+                        modelCapabilities = provider.modelCapabilities - model,
                     )
                     runCatching { app.settings.saveProvider(updated) }
                         .onSuccess {
@@ -191,10 +265,7 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
     LaunchedEffect(agentId, runtimeReady, navSettled, openControl) {
         if (!runtimeReady || !navSettled || openControl) return@LaunchedEffect
         val latest = runCatching {
-            app.runtime.hubRequest(
-                "agentControl/read",
-                jsonOf("agentId" to agentId, "lightweight" to true),
-            ).optBoolean("enabled", false)
+            app.hostOps.readAgentControl(agentId, lightweight = true).optBoolean("enabled", false)
         }.getOrNull() ?: return@LaunchedEffect
         AgentControlBadgeCache.put(agentId, latest)
         if (controlEnabled != latest) controlEnabled = latest
@@ -231,16 +302,22 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
             Text("全局与项目配置 · SYSTEM.md · 可视化／源码编辑 · 校验与恢复", style = SolTheme.typography.bodySmall, color = G.inkMuted)
         }
     }
-    if (openControl) Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
-        SyncFullscreenDialogWindow(G.canvas)
-        InWindowModalHost {
-            AgentControlCenterDialog(app, agentId) { openControl = false }
+    if (openControl) {
+        val dialogOrder = remember { nextModalLayerOrder() }
+        Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
+            InWindowModalHost(layerOrder = dialogOrder) {
+                SyncFullscreenDialogWindow(G.canvas)
+                AgentControlCenterDialog(app, agentId) { openControl = false }
+            }
         }
     }
-    if (openConfig) Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
-        SyncFullscreenDialogWindow(G.canvas)
-        InWindowModalHost {
-            AgentConfigurationEditor(app, agentId) { openConfig = false }
+    if (openConfig) {
+        val dialogOrder = remember { nextModalLayerOrder() }
+        Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
+            InWindowModalHost(layerOrder = dialogOrder) {
+                SyncFullscreenDialogWindow(G.canvas)
+                AgentConfigurationEditor(app, agentId) { openConfig = false }
+            }
         }
     }
 }
@@ -250,6 +327,9 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     val runtime by app.runtime.snapshot.collectAsState()
     val coroutineScope = rememberCoroutineScope()
     var scope by remember { mutableStateOf("global") }
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads[agentId]
+    val queued = reload?.phase == com.galiais.agent.engine.ReloadPhase.Waiting
     var cwd by remember { mutableStateOf("/home/agent/workspace") }
     var cwdDraft by remember { mutableStateOf(cwd) }
     var files by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -296,7 +376,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     }
     fun openFile(name: String) = change {
         run {
-            val result = app.runtime.hubRequest("agentConfig/read", params().put("file", name))
+            val result = app.hostOps.agentConfigRequest("read", params().put("file", name))
             file = name; fileDraft = name; accept(result)
         }
     }
@@ -306,7 +386,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
         if (!runtime.ready) return@LaunchedEffect
         busy = true; error = ""
         try {
-            val result = app.runtime.hubRequest("agentConfig/list", params())
+            val result = app.hostOps.agentConfigRequest("list", params())
             files = result.arr("files").objects()
             directories = result.arr("directories").strings().joinToString("、")
             if (loadedLocation != "$scope:$cwd") {
@@ -342,7 +422,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                 }
                 SectionLabel("配置文件")
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 220.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(files, key = { it.optString("file") }, contentType = { "config-file" }) { entry ->
+                    itemsIndexed(files, key = { idx, it -> "$idx:${it.optString("file")}" }, contentType = { _, _ -> "config-file" }) { _, entry ->
                         val name = entry.optString("file")
                         SecondaryPillButton((if (name == file) "✓ " else "") + name + if (entry.optBoolean("exists")) "" else " · 新建",
                             enabled = !busy, onClick = { openFile(name) }, modifier = Modifier.fillMaxWidth())
@@ -368,7 +448,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                 if (doc.optString("format") != "text") {
                     AgentOptionChips("编辑方式", listOf("source" to "源码", "visual" to "可视化"), if (visual) "visual" else "source") { mode ->
                         if (mode == "visual") run {
-                            val result = app.runtime.hubRequest("agentConfig/validate", params())
+                            val result = app.hostOps.agentConfigRequest("validate", params())
                             fields = result.arr("fields").objects(); visual = true
                         } else visual = false
                     }
@@ -376,7 +456,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                 if (visual && doc.optString("format") != "text") {
                     Text("表单修改会重排格式；保留注释请在源码模式编辑。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(fields, key = { it.optString("pointer") }, contentType = { "config-field" }) { field ->
+                        itemsIndexed(fields, key = { idx, it -> "$idx:${it.optString("pointer")}" }, contentType = { _, _ -> "config-field" }) { _, field ->
                             CrispCard(onClick = { if (!busy) fieldEditor = field }) {
                                 Text(field.optString("pointer"), style = SolTheme.typography.labelMedium, color = G.ink)
                                 val sensitive = SENSITIVE_CONFIG_KEY_RE.containsMatchIn(field.optString("pointer"))
@@ -404,7 +484,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                         solid = true,
                         enabled = !busy && (dirty || !doc.optBoolean("exists")),
                         onClick = {
-                            run { accept(app.runtime.hubRequest("agentConfig/write", params())); message = "已保存并备份旧版，新会话生效。" }
+                            run { accept(app.hostOps.agentConfigRequest("write", params())); message = "已保存并备份旧版。" }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -413,7 +493,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                             text = "校验",
                             enabled = !busy,
                             onClick = {
-                                run { app.runtime.hubRequest("agentConfig/validate", params()); message = "格式校验通过。" }
+                                run { app.hostOps.agentConfigRequest("validate", params()); message = "格式校验通过。" }
                             },
                             variant = SolButtonVariant.Tonal,
                             tone = SolTone.Neutral,
@@ -437,18 +517,11 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                         )
                     }
                     SecondaryPillButton(
-                        text = "重新加载 Agent 使配置生效",
-                        enabled = !busy && !dirty,
+                        text = if (queued) "取消排队" else if (reload?.pending == true) "重启中" else "重启 Agent",
+                        enabled = queued || !busy && !dirty && runtime.ready && reload?.pending != true,
                         onClick = {
-                            val base = resolveControlBaseEngine(agentId)
-                            when {
-                                base == "antigravity" || base == "pi" -> run {
-                                    app.runtime.hubRequest("agentConfig/reload", jsonOf("agentId" to agentId))
-                                    message = "已释放旧进程，下次发送消息读取新配置"
-                                }
-                                agentId == "codex" || agentId == "claude" -> app.conversations.cliUpdates.reloadEngine(agentId)
-                                else -> message = "配置已保存，新建或重开会话即可生效"
-                            }
+                            if (queued) app.conversations.cliUpdates.cancelReload(agentId)
+                            else app.conversations.cliUpdates.reloadEngine(agentId, cwd.takeIf { scope == "project" })
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -474,7 +547,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
             confirmText = "恢复",
             onConfirm = {
                 restorePrompt = false
-                run { accept(app.runtime.hubRequest("agentConfig/restore", params())); message = "已恢复上一个版本" }
+                run { accept(app.hostOps.agentConfigRequest("restore", params())); message = "已恢复上一个版本" }
             },
             onDismiss = { restorePrompt = false },
         )
@@ -482,7 +555,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     fieldEditor?.let { field ->
         ConfigFieldDialog(field, busy, error, onDismiss = { fieldEditor = null }) { pointer, kind, value, remove ->
             run {
-                val result = app.runtime.hubRequest("agentConfig/editField", params().put("pointer", pointer).put("kind", kind).put("value", value).put("remove", remove))
+                val result = app.hostOps.agentConfigRequest("editField", params().put("pointer", pointer).put("kind", kind).put("value", value).put("remove", remove))
                 draft = result.optString("content"); fields = result.arr("fields").objects(); fieldEditor = null
             }
         }

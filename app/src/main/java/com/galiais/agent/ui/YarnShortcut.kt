@@ -14,7 +14,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.galiais.agent.MainActivity
 import com.galiais.agent.R
 
-private const val SHORTCUT_ID = "solbraid.yarn"
+private const val SHORTCUT_ID = "galiais.yarn"
 
 @Composable
 internal fun YarnShortcutButton() {

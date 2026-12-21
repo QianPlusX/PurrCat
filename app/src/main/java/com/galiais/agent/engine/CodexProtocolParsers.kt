@@ -6,7 +6,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val REMOVED_CODEX_FEATURES = setOf("js_repl", "undo")
+private val REMOVED_CODEX_FEATURES = setOf("js_repl", "undo", "defer_environment_context")
 private val DESKTOP_ONLY_CODEX_FEATURES = setOf("respect_system_proxy", "elevated_windows_sandbox", "windows_sandbox")
 
 private data class CuratedCodexFeatureMeta(
@@ -16,6 +16,8 @@ private data class CuratedCodexFeatureMeta(
 
 private val CURATED_CODEX_FEATURES: Map<String, CuratedCodexFeatureMeta> = linkedMapOf(
     "memories" to CuratedCodexFeatureMeta("长期记忆", "跨会话沉淀项目经验与偏好，并在新会话中自动参考"),
+    "external_agent_memory_import" to CuratedCodexFeatureMeta("导入外部 Agent 记忆", "支持将 Claude Code / Antigravity 等外部 Agent 记忆导入 Codex"),
+    "prefer_search_mcp" to CuratedCodexFeatureMeta("优先搜索 MCP 工具", "在工具发现阶段优先检索已接入的 MCP 工具定义"),
     "multi_agent_v2" to CuratedCodexFeatureMeta("多代理协作 v2", "允许 Codex 派生并协同多个子代理并行处理复杂任务"),
     "guardian_approval" to CuratedCodexFeatureMeta("Guardian 自动审校", "由专用安全模型自动评估高风险命令与权限请求"),
     "ultrafast_mode" to CuratedCodexFeatureMeta("Ultrafast 模式", "在支持的模型上启用更高吞吐的服务档位"),
@@ -23,7 +25,7 @@ private val CURATED_CODEX_FEATURES: Map<String, CuratedCodexFeatureMeta> = linke
     "unified_exec" to CuratedCodexFeatureMeta("统一终端执行", "使用持久化 PTY 终端会话执行命令，支持交互与后台任务"),
     "shell_snapshot" to CuratedCodexFeatureMeta("Shell 环境快照", "缓存工作区 Shell 环境变量以加速重复命令执行"),
     "sleep_tool" to CuratedCodexFeatureMeta("定时等待工具", "允许模型在轮询构建或后台任务时执行可控等待"),
-    "goals" to CuratedCodexFeatureMeta("会话目标锚点", "为长任务设置目标与进度追踪"),
+    "goals" to CuratedCodexFeatureMeta("持续模式", "围绕目标自动推进多轮任务"),
     "image_generation" to CuratedCodexFeatureMeta("图像生成工具", "允许在对话中直接调用原生图像生成能力"),
     "network_proxy" to CuratedCodexFeatureMeta("受管网络代理", "在沙盒内启用域名策略过滤与网络规则审批"),
     "secret_auth_storage" to CuratedCodexFeatureMeta("系统密钥环存储", "将登录凭证保存至安全密钥存储"),
@@ -283,15 +285,6 @@ internal fun parseCodexBackgroundTerminals(res: JSONObject): List<BackgroundTask
         )
     }
 
-internal fun parseCodexGoalText(obj: JSONObject?): String? {
-    if (obj == null) return null
-    val goalObj = obj.obj("goal")
-    if (goalObj != null) {
-        return (goalObj.str("objective") ?: goalObj.str("text"))?.takeIf { it.isNotBlank() }
-    }
-    return (obj.str("objective") ?: obj.str("goal"))?.takeIf { it.isNotBlank() }
-}
-
 /** 线程标识来自链接/引用时可能夹带反引号、urn 前缀或正文；只保留合法字符并去掉 urn:uuid: 前缀。 */
 internal fun normalizeCodexThreadId(raw: String?): String? {
     val cleaned = raw?.trim().orEmpty()
@@ -355,9 +348,11 @@ internal fun parseCodexPredictionText(obj: JSONObject?): String? {
     return (obj.str("prediction") ?: obj.str("text"))?.takeIf { it.isNotBlank() }
 }
 
-internal fun parseCodexAccountSessions(res: JSONObject): List<CodexAccountSessionItem> {
+internal fun parseCodexAccountSessionState(res: JSONObject): CodexAccountSessionsSnapshot {
     val activeSessionId = res.str("activeSessionId")
-    val arr = res.optJSONArray("sessions") ?: res.optJSONArray("data") ?: return emptyList()
+    val supportsSwitching = res.optBoolean("supportsChatgptAccountSwitching", false)
+    val arr = res.optJSONArray("sessions") ?: res.optJSONArray("data")
+        ?: return CodexAccountSessionsSnapshot(emptyList(), supportsSwitching)
     val out = mutableListOf<CodexAccountSessionItem>()
     for (item in arr.objects()) {
         val sid = item.str("sessionId") ?: item.str("id") ?: continue
@@ -381,7 +376,10 @@ internal fun parseCodexAccountSessions(res: JSONObject): List<CodexAccountSessio
             workspaces.forEach { ws ->
                 val accId = ws.str("accountId") ?: return@forEach
                 val wsName = ws.str("name")?.takeIf { it.isNotBlank() }
-                val wsActive = isActiveSession && (selectedWs == null || selectedWs == accId)
+                val wsActive = isActiveSession && (selectedWs == accId || (selectedWs == null && workspaces.size == 1))
+                val canAccess = if (ws.has("canAccessWithSession") && !ws.isNull("canAccessWithSession")) {
+                    ws.optBoolean("canAccessWithSession")
+                } else null
                 out += CodexAccountSessionItem(
                     id = sid,
                     label = display,
@@ -389,12 +387,18 @@ internal fun parseCodexAccountSessions(res: JSONObject): List<CodexAccountSessio
                     active = wsActive,
                     accountId = accId,
                     workspaceName = if (workspaces.size > 1) wsName ?: ws.str("kind") else wsName,
+                    canAccessWithSession = canAccess,
+                    isDeactivated = ws.optBoolean("isDeactivated", false),
+                    isFedrampCompliantWorkspace = ws.optBoolean("isFedrampCompliantWorkspace", false),
                 )
             }
         }
     }
-    return out
+    return CodexAccountSessionsSnapshot(out, supportsSwitching)
 }
+
+internal fun parseCodexAccountSessions(res: JSONObject): List<CodexAccountSessionItem> =
+    parseCodexAccountSessionState(res).sessions
 
 internal fun parseCodexHooks(res: JSONObject): List<CodexHookSummary> {
     val out = mutableListOf<CodexHookSummary>()
@@ -740,3 +744,95 @@ internal fun parseCodexHookCompleted(params: JSONObject): Triple<String?, String
 
 internal fun formatCodexHookCompletedNotice(params: JSONObject): Pair<String, Boolean>? =
     parseCodexHookCompleted(params)?.let { (_, text, isErr) -> text to isErr }
+
+/** 格式化 Codex `PlanType`（覆盖 0.179.0 新增 `finserv`/`hc_consumption`/`law` 及既有企业/教育/科研方案）。 */
+internal fun formatCodexPlanType(raw: String?): String? {
+    val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return when (clean.lowercase(Locale.ROOT)) {
+        "free" -> "Free"
+        "go" -> "Go"
+        "plus" -> "Plus"
+        "pro" -> "Pro"
+        "prolite" -> "Pro Lite"
+        "promax" -> "Pro Max"
+        "team" -> "Team"
+        "business" -> "Business"
+        "enterprise", "ent26" -> "Enterprise"
+        "enterprise_cbp_automation" -> "Enterprise Automation"
+        "enterprise_cbp_usage_based" -> "Enterprise Usage-Based"
+        "self_serve_business_prolite" -> "Business Pro Lite"
+        "self_serve_business_usage_based" -> "Business Usage-Based"
+        "edu" -> "Edu"
+        "edu_plus" -> "Edu Plus"
+        "edu_pro" -> "Edu Pro"
+        "sci" -> "Science"
+        "sci_plus" -> "Science Plus"
+        "finserv" -> "FinServ"
+        "hc_consumption" -> "Healthcare Consumption"
+        "law" -> "Legal"
+        else -> clean
+    }
+}
+
+/** 格式化 Codex `TurnError` 与 `CodexErrorInfo`（覆盖 0.179.0 新增 `gatewaySpendLimitExceeded` 及对象形态网络错误码）。 */
+internal fun formatCodexTurnError(error: JSONObject, errorMsg: String): String {
+    var codeInfo: String? = null
+    var httpStatus: Int? = null
+    error.opt("codexErrorInfo")?.let { raw ->
+        when (raw) {
+            is String -> codeInfo = raw.takeIf { it.isNotBlank() }
+            is JSONObject -> {
+                val key = raw.keys().asSequence().firstOrNull()
+                codeInfo = key?.takeIf { it.isNotBlank() }
+                if (key != null) {
+                    val nested = raw.optJSONObject(key)
+                    val st = nested?.optInt("httpStatusCode", nested.optInt("http_status_code", -1)) ?: -1
+                    if (st > 0) httpStatus = st
+                }
+            }
+        }
+    }
+    val codeHint = when (codeInfo) {
+        "gatewaySpendLimitExceeded" -> "网关消费上限已触顶"
+        "apiKeySpendLimitExceeded" -> "API Key 消费上限已触顶"
+        "organizationSpendLimitExceeded" -> "组织消费上限已触顶"
+        "projectSpendLimitExceeded" -> "项目消费上限已触顶"
+        "sessionBudgetExceeded" -> "当前会话预算已耗尽"
+        "usageLimitExceeded" -> "订阅用量配额已触顶"
+        "rateLimitExceeded" -> "请求频率超出限额"
+        "contextWindowExceeded" -> "上下文窗口已超出上限"
+        "flexUnavailable" -> "Flex 档位当前不可用"
+        "inferenceHookDenied" -> "推理 Hook 拒绝了本次请求"
+        "tooManyDenials" -> "权限拒绝次数过多已中止"
+        "policyCapacityUnavailable" -> "策略审批服务容量不足"
+        "serverOverloaded" -> "服务端负载过高"
+        "internalServerError" -> "服务端内部异常"
+        "badRequest" -> "请求参数无效"
+        "unauthorized" -> "认证凭据无效或已过期"
+        "modelNotFound" -> "所选模型不可用或无权访问"
+        "threadRollbackFailed" -> "会话回退失败"
+        "sandboxError" -> "沙盒执行异常"
+        "bioPolicy", "cyberPolicy", "misalignmentPolicyViolation" -> "触发安全合规策略拦截"
+        "activeTurnNotSteerable" -> "当前轮次不支持实时插话引导"
+        "httpConnectionFailed" -> "HTTP 连接失败"
+        "responseStreamConnectionFailed" -> "响应流连接失败"
+        "responseStreamDisconnected" -> "响应流意外断开"
+        "responseTooManyFailedAttempts" -> "响应重试次数过多已停止"
+        else -> null
+    }
+    val extraDetail = error.str("additionalDetails")?.takeIf { it.isNotBlank() }
+    val statusTag = httpStatus?.let { "HTTP $it" }
+    val cleanCode = codeInfo?.takeIf { it != "other" }
+    return buildString {
+        if (codeHint != null && !errorMsg.contains(codeHint)) {
+            append(codeHint)
+            if (statusTag != null && !errorMsg.contains(statusTag, ignoreCase = true)) append("（$statusTag）")
+            if (errorMsg.isNotBlank()) append("：")
+        } else if (statusTag != null && !errorMsg.contains(statusTag, ignoreCase = true)) {
+            append("[$statusTag] ")
+        }
+        append(errorMsg)
+        if (!cleanCode.isNullOrBlank() && !errorMsg.contains(cleanCode, ignoreCase = true)) append(" [$cleanCode]")
+        if (!extraDetail.isNullOrBlank() && !errorMsg.contains(extraDetail)) append(" · $extraDetail")
+    }
+}

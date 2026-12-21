@@ -17,6 +17,191 @@ import org.junit.Test
 class SuperAgentDeliveryTest {
     @get:Rule val compose = createEmptyComposeRule()
 
+    @Test fun pinnedTestsDetectBrokenConfigurationAndRefuseReplacement() = runBlocking {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val app = inst.targetContext.applicationContext as GaliaisApplication
+        check(app.packageName == "com.galiais.agent.acceptance")
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("liveRuntime") == "true")
+        val runtime = app.runtime
+        val files = WorkspaceFiles(runtime, app.envSsh)
+        val root = "$DEFAULT_WORKSPACE/checks-" + System.nanoTime()
+        val manager = app.conversations.maintenance
+        val draft = MaintenancePlan(target = root, file = "config.json", charging = false,
+            regression = RegressionSpec("contract.test.cjs"))
+        fun state() = manager.plans.value.firstOrNull { it.plan.id == draft.id }
+        suspend fun git(vararg args: String): String {
+            val result = files.exec(listOf("git", *args), root)
+            check(result.exitCode == 0) { result.stderr }
+            return result.stdout.trim()
+        }
+        IsolatedTestDisplay().use {
+            withTimeout(180_000) {
+                while (!runtime.snapshot.value.bound) delay(100)
+                withContext(Dispatchers.Main) {
+                    runtime.switchMode(RUNTIME_MODE_PROOT)
+                    if (runtime.snapshot.value.idle) runtime.start()
+                }
+                while (!runtime.snapshot.value.ready || !app.conversations.initialSyncDone.value) {
+                    check(runtime.snapshot.value.state != "error") { runtime.snapshot.value.message }
+                    delay(150)
+                }
+            }
+            files.createDirectory(root)
+            try {
+                git("init", "-b", "main")
+                git("config", "user.name", "Acceptance")
+                git("config", "user.email", "acceptance@example.invalid")
+                val checker = checkNotNull(draft.regression).file
+                files.write("$root/config.json", """{"quota":{"floor":5,"limit":2},"workers":8}""")
+                files.write("$root/$checker", """
+                    const test=require('node:test'), assert=require('node:assert/strict'), cfg=require('./config.json');
+                    test('floor',()=>assert.ok(cfg.quota.limit>=cfg.quota.floor));
+                    test('capacity',()=>assert.ok(cfg.quota.limit<=cfg.workers));
+                    test('isolation',()=>assert.equal(require('fs').existsSync('unrelated'),false));
+                """.trimIndent())
+                files.write("$root/unrelated", "not part of this check")
+                git("add", ".")
+                git("commit", "-m", "broken fixture")
+                val pinned = withContext(Dispatchers.Main) {
+                    check(runCatching { manager.preview(draft) }.isFailure)
+                    app.settings.trust(root)
+                    check(runCatching { manager.enable(draft) }.isFailure)
+                    manager.preview(draft)
+                }
+                check(pinned.regression?.blob == git("rev-parse", "HEAD:$checker"))
+                files.write("$root/$checker", "throw Error('dirty checkout')")
+                withContext(Dispatchers.Main) {
+                    val red = manager.trial(pinned)
+                    check(red.repairable && red.regression?.tests == 3 && state() == null) { red.message }
+                    manager.enable(pinned)
+                }
+                withTimeout(30_000) {
+                    while (state()?.lastAt == 0L || draft.id in manager.running.value) {
+                        check(state()?.missedSince == 0L) { state()?.status.orEmpty() }
+                        delay(100)
+                    }
+                }
+                check(state()?.failures == 1 && state()?.repairTicket.isNullOrEmpty())
+                git("restore", checker)
+                files.write("$root/config.json", """{"quota":{"floor":5,"limit":5},"workers":8}""")
+                git("add", "config.json")
+                git("commit", "-m", "fix fixture")
+                withContext(Dispatchers.Main) { manager.runNow(draft.id) }
+                withTimeout(30_000) { while (state()?.lastPassed == 0L || draft.id in manager.running.value) delay(100) }
+                check(state()?.lastHead == git("rev-parse", "HEAD"))
+                files.write("$root/$checker", "require('node:test')('substitute',()=>{})")
+                git("add", checker)
+                git("commit", "-m", "replace test")
+                withContext(Dispatchers.Main) { manager.runNow(draft.id) }
+                withTimeout(30_000) { while (state()?.enabled == true) delay(100) }
+                check(state()?.status?.contains("重新授权") == true)
+                check(git("status", "--porcelain").isEmpty())
+            } finally {
+                withContext(Dispatchers.Main) { manager.pause(draft.id); app.settings.untrust(root) }
+                withTimeout(15_000) { while (state()?.enabled == true || draft.id in manager.running.value) delay(100) }
+                withContext(Dispatchers.Main) { manager.erase(draft.id) }
+                files.exec(listOf("rm", "-rf", "--", root), DEFAULT_WORKSPACE)
+            }
+        }
+    }
+
+    @Test fun linkPlanExportsOneVerifiedPatchWithoutChangingTheCheckout() = runBlocking {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val app = inst.targetContext.applicationContext as GaliaisApplication
+        check(app.packageName == "com.galiais.agent.acceptance")
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("liveRuntime") == "true")
+        val runtime = app.runtime
+        val files = WorkspaceFiles(runtime, app.envSsh)
+        val root = "$DEFAULT_WORKSPACE/links-" + System.nanoTime()
+        val manager = app.conversations.maintenance
+        val plan = MaintenancePlan(target = root, kind = CheckKind.LINKS, file = "docs", charging = false)
+        fun state() = manager.plans.value.firstOrNull { it.plan.id == plan.id }
+        suspend fun git(vararg args: String): String {
+            val result = files.exec(listOf("git", *args), root)
+            check(result.exitCode == 0) { result.stderr }
+            return result.stdout.trim()
+        }
+        IsolatedTestDisplay().use { display ->
+            withTimeout(180_000) {
+                while (!runtime.snapshot.value.bound) delay(100)
+                withContext(Dispatchers.Main) {
+                    runtime.switchMode(RUNTIME_MODE_PROOT)
+                    if (runtime.snapshot.value.idle) runtime.start()
+                }
+                while (!runtime.snapshot.value.ready || !app.conversations.initialSyncDone.value) {
+                    check(runtime.snapshot.value.state != "error") { runtime.snapshot.value.message }
+                    delay(150)
+                }
+            }
+            files.createDirectory(root)
+            try {
+                git("init", "-b", "main")
+                git("config", "user.name", "Acceptance")
+                git("config", "user.email", "acceptance@example.invalid")
+                files.createDirectory("$root/docs")
+                files.write("$root/docs/old.md", "# Intro\n")
+                files.write("$root/docs/a.md", "[one](old.md)\n")
+                files.write("$root/docs/b.md", "[two](old.md#intro)\n")
+                git("add", ".")
+                git("commit", "-m", "baseline")
+                git("mv", "docs/old.md", "docs/guide.md")
+                git("commit", "-m", "move")
+                withContext(Dispatchers.Main) {
+                    check(manager.trial(plan).links?.failures?.size == 2)
+                    check(state() == null)
+                    manager.enable(plan)
+                }
+                withTimeout(30_000) {
+                    while ((state()?.lastAt ?: 0) == 0L || plan.id in manager.running.value) {
+                        check(state()?.missedSince == 0L) { "文档巡检被延后 · " + state()?.status }
+                        delay(100)
+                    }
+                }
+                val saved = checkNotNull(state())
+                check(saved.lastPassed == 0L && saved.failures == 1) { saved.status }
+                val digest = withContext(Dispatchers.Main) {
+                    manager.noteLink(saved, "offline-12", "docs/old.md")
+                    val data = checkNotNull(manager.links(saved))
+                    check(data.audit.targets == setOf("docs/old.md") && data.notices.size == 1)
+                    checkNotNull(data.audit.digest)
+                }
+                inst.runOnMainSync {
+                    display.activity.setContent {
+                        GaliaisTheme(ThemeConfig.DEFAULT, dark = true, reducedMotion = true) {
+                            InWindowModalHost { MaintenanceBoard(app, root, {}, {}) }
+                        }
+                    }
+                }
+                fun await(label: String) = compose.waitUntil(10_000) {
+                    compose.onAllNodesWithText(label).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                await("链接与反馈")
+                compose.onNodeWithText("链接与反馈").performSemanticsAction(SemanticsActions.OnClick)
+                await("导出补丁包")
+                compose.onNodeWithText("复制回复草稿").assertExists()
+                val bytes = withContext(Dispatchers.Main) { manager.linkPackage(saved, digest) }
+                val entries = mutableMapOf<String, String>()
+                java.util.zip.ZipInputStream(bytes.inputStream()).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        entries[entry.name] = String(zip.readBytes())
+                    }
+                }
+                check(entries.getValue("drafts.txt").contains("offline-12"))
+                check(entries.getValue("evidence.json").contains(digest))
+                check(entries.getValue("fix.patch").contains("guide.md#intro"))
+                check(git("status", "--porcelain").isEmpty())
+                git("commit", "--allow-empty", "-m", "changed base")
+                withContext(Dispatchers.Main) { check(runCatching { manager.linkPackage(saved, digest) }.isFailure) }
+            } finally {
+                inst.runOnMainSync { display.activity.setContent {}; manager.pause(plan.id) }
+                withTimeout(15_000) { while (state()?.enabled == true || plan.id in manager.running.value) delay(100) }
+                withContext(Dispatchers.Main) { manager.erase(plan.id) }
+                files.exec(listOf("rm", "-rf", "--", root), DEFAULT_WORKSPACE)
+            }
+        }
+    }
+
     @Test fun verifiedIntegrationAndStaleConfirmation() = runBlocking {
         val inst = InstrumentationRegistry.getInstrumentation()
         val app = inst.targetContext.applicationContext as GaliaisApplication

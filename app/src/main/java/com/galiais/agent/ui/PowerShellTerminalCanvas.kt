@@ -70,7 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.engine.ssh.TerminalFontPack
 import com.galiais.agent.engine.terminal.SecretRedactionMode
-import com.galiais.agent.engine.terminal.SolbraidTerminalEngine
+import com.galiais.agent.engine.terminal.GaliaisTerminalEngine
 import com.galiais.agent.engine.terminal.TerminalBoxDrawing
 import com.galiais.agent.engine.terminal.TerminalChromePalette
 import com.galiais.agent.engine.terminal.TerminalColorScheme
@@ -128,7 +128,7 @@ internal data class TerminalSelection(
 }
 
 /**
- * Solbraid 纯 Jetpack Compose 自绘 PowerShell / Windows Terminal 渲染画布：
+ * Galiais 纯 Jetpack Compose 自绘 PowerShell / Windows Terminal 渲染画布：
  * - 零内置 AndroidView（全分屏共享顶层唯一 IME 视图，切换分屏/横竖屏永不断连或抢焦点）；
  * - 90ms Resize 防抖（首帧即时生效，键盘弹出动画不再引发 SIGWINCH 风暴）；
  * - 统一无冲突手势管线（零延迟单击、双击精确选词、长按即拖选区、单指回滚/SGR 1006 鼠标、双指平滑缩放）；
@@ -136,7 +136,7 @@ internal data class TerminalSelection(
  */
 @Composable
 internal fun PowerShellTerminalCanvas(
-    engine: SolbraidTerminalEngine,
+    engine: GaliaisTerminalEngine,
     fonts: TerminalFontPack,
     scheme: TerminalColorScheme,
     cursorStyle: TerminalCursorStyle,

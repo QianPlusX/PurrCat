@@ -1,6 +1,5 @@
 package com.galiais.agent
 
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.File
 import java.io.IOException
@@ -46,18 +45,6 @@ fun strictUtf8Decoder(): CharsetDecoder = Charsets.UTF_8.newDecoder()
     .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
 
 fun strictUtf8(bytes: ByteArray): String = strictUtf8Decoder().decode(ByteBuffer.wrap(bytes)).toString()
-
-fun InputStream.boundedBytes(limit: Int): ByteArray {
-    val output = ByteArrayOutputStream()
-    val buffer = ByteArray(8192)
-    while (true) {
-        val count = read(buffer)
-        if (count < 0) break
-        check(output.size() + count <= limit) { "内容超过 $limit 字节限制" }
-        output.write(buffer, 0, count)
-    }
-    return output.toByteArray()
-}
 
 /** 流式计算 SHA-256；每个缓冲区前调用 [checkpoint]，以便长时间校验可被取消。 */
 fun InputStream.sha256Hex(checkpoint: () -> Unit = {}): String {

@@ -1,5 +1,12 @@
 package com.galiais.agent.ui.ds
 
+import com.galiais.sol.solMoveIndex
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
+
 import com.galiais.agent.ui.SolTheme
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -64,7 +71,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.selected
@@ -83,12 +96,12 @@ import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.Hairline
 import com.galiais.agent.ui.LocalReducedMotion
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 
 /**
- * Solbraid 内置组件库补全包（Part 1）：
+ * Galiais 内置组件库补全包（Part 1）：
  * 开关/复选/单选控件、分段控制、标签栏、多步进度条、面包屑与结构化弹出菜单。
- * 全部原生消费 `G`、`D`、`LocalReducedMotion`、`SolbraidHaptics` 与 `SolSingleLineText`。
+ * 全部原生消费 `G`、`D`、`LocalReducedMotion`、`GaliaisHaptics` 与 `SolSingleLineText`。
  */
 
 @Immutable
@@ -174,7 +187,7 @@ fun SolSlider(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val isHardware = d.cardStyle == "hardware_tactile"
 
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -431,7 +444,7 @@ fun SolSwitchVisual(
     val borderWidthDp = if (isHardware) 1.dp else 0.75.dp
     val eyes = yarnStamp(
         if (checked) R.drawable.sol_yarn_awake else R.drawable.sol_yarn_sleep,
-        if (checked) solid.container else Color(0xFF333333),
+        if (checked) solid.container else g.inkMuted,
     )
     val thumbEdgeColor = if (!checked && !g.dark) Color.Black.copy(alpha = 0.10f) else Color.Transparent
 
@@ -496,7 +509,7 @@ fun SolSwitch(
     tone: SolTone = SolTone.Accent,
 ) {
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val trackShape = if (d.cardStyle == "hardware_tactile") d.shape(5.dp) else CircleShape
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -588,7 +601,7 @@ fun SolCheckbox(
     tone: SolTone = SolTone.Accent,
 ) {
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
 
     val standalone = label.isNullOrBlank()
@@ -698,7 +711,7 @@ fun SolRadio(
 ) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
 
     val standalone = label.isNullOrBlank()
@@ -748,7 +761,7 @@ data class SolSegmentItem<T>(
     val badge: String? = null,
 )
 
-/** 抗挤压分段控制器（对标 Base UI `ToggleGroup` + shadcn `Tabs`）：等宽态采用零子组合滑动指示器，滚动态采用零重组表面渐变。 */
+/** 抗挤压分段控制器（对标 Base UI `ToggleGroup` + shadcn `Tabs`）：等宽态与滚动态统一采用零子组合 `drawBehind` 滑动指示器与文本色彩同步过渡。 */
 @Composable
 fun <T> SolSegmentedControl(
     items: List<SolSegmentItem<T>>,
@@ -761,7 +774,7 @@ fun <T> SolSegmentedControl(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
     val outerShape = d.segmentedShape
     val innerShape = d.segmentedInnerShape
@@ -790,16 +803,7 @@ fun <T> SolSegmentedControl(
                             gapPx = gap.toPx(),
                             animatedIndex = animatedIndexState.value,
                         )
-                        if (slotW > 0f) {
-                            val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
-                            val cr = CornerRadius(rPx, rPx)
-                            val tl = Offset(tabSlotLeft(leftPx, slotW, size.width, layoutDirection), 0f)
-                            val sz = Size(slotW, size.height)
-                            drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
-                            if (activeBorder.alpha > 0f) {
-                                drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = d.hairline.toPx()))
-                            }
-                        }
+                        drawSolTabPillIndicator(leftPx, slotW, innerRadius, activeBg, activeBorder, d.hairline)
                     }
                 },
             verticalAlignment = Alignment.CenterVertically,
@@ -814,7 +818,6 @@ fun <T> SolSegmentedControl(
                         .weight(1f)
                         .defaultMinSize(minHeight = SolControlSpec.SegmentedItemHeight)
                         .clip(innerShape)
-                        .semantics { this.selected = isSelected }
                         .selectable(
                             selected = isSelected,
                             role = Role.Tab,
@@ -859,6 +862,76 @@ fun <T> SolSegmentedControl(
     val scrollAnimatedIndex = rememberTabIndicator(scrollSelectedIndex, items.size, reducedMotion)
     val scrollGeom = remember { SolVariableTabGeometry() }
     val scrollState = rememberTabScroll(scrollGeom, reducedMotion)
+    val viewportWidthRef = remember { IntArray(1) }
+    val viewportMeasurePolicy = remember {
+        object : MeasurePolicy {
+            override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+                viewportWidthRef[0] = if (constraints.hasBoundedWidth) constraints.maxWidth else constraints.minWidth
+                val child = measurables.firstOrNull()?.measure(constraints)
+                val w = (child?.width ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth)
+                val h = (child?.height ?: 0).coerceIn(constraints.minHeight, constraints.maxHeight)
+                return layout(w, h) { child?.placeRelative(0, 0) }
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int) =
+                measurables.firstOrNull()?.minIntrinsicWidth(height) ?: 0
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int) =
+                measurables.firstOrNull()?.maxIntrinsicWidth(height) ?: 0
+            override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int) =
+                measurables.firstOrNull()?.minIntrinsicHeight(width) ?: 0
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int) =
+                measurables.firstOrNull()?.maxIntrinsicHeight(width) ?: 0
+        }
+    }
+    val stripMeasurePolicy = remember(scrollSelectedIndex, gap) {
+        object : MeasurePolicy {
+            override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+                val gapPx = gap.roundToPx()
+                val loose = constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0)
+                val count = measurables.size
+                val minWidths = IntArray(count) { measurables[it].maxIntrinsicWidth(Constraints.Infinity) }
+                val plannedWidths = planScrollableTabWidths(
+                    minWidthsPx = minWidths,
+                    viewportWidthPx = viewportWidthRef[0].coerceAtLeast(constraints.minWidth),
+                    gapPx = gapPx,
+                    minSidePadPx = 6.dp.roundToPx(),
+                    extraPreferredPerTabPx = 8.dp.roundToPx(),
+                    minPeekTextPx = 18.dp.roundToPx(),
+                    fillViewport = false,
+                    maxFlushExpandPerTabPx = 12.dp.roundToPx(),
+                    fillTargetWidthPx = constraints.minWidth,
+                )
+                val placeables = measurables.mapIndexed { idx, m ->
+                    val w = plannedWidths[idx]
+                    m.measure(loose.copy(minWidth = w, maxWidth = w))
+                }
+                val rowH = placeables.maxOfOrNull { it.height } ?: 0
+                val totalW = scrollGeom.record(placeables, gapPx, scrollSelectedIndex).coerceAtLeast(constraints.minWidth)
+                return layout(totalW, rowH) {
+                    for (i in 0 until count) {
+                        val p = placeables[i]
+                        p.placeRelative(scrollGeom.lefts[i].roundToInt(), (rowH - p.height) / 2)
+                    }
+                }
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                if (count == 0) return 0
+                val totalGap = if (count > 1) gap.roundToPx() * (count - 1) else 0
+                return measurables.sumOf { it.minIntrinsicWidth(height) } + totalGap
+            }
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                if (count == 0) return 0
+                val prefExtraPx = 8.dp.roundToPx()
+                val totalGap = if (count > 1) gap.roundToPx() * (count - 1) else 0
+                return measurables.sumOf { it.maxIntrinsicWidth(height) + prefExtraPx } + totalGap
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.minIntrinsicHeight(Constraints.Infinity) } ?: 0
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.maxIntrinsicHeight(Constraints.Infinity) } ?: 0
+        }
+    }
 
     Layout(
         modifier = modifier
@@ -866,97 +939,74 @@ fun <T> SolSegmentedControl(
             .background(segTokens.trackBg)
             .border(d.hairline, segTokens.trackBorder, outerShape)
             .padding(SolControlSpec.SegmentedTrackPadding)
-            .horizontalScroll(scrollState)
-            .selectableGroup()
-            .drawBehind {
-                if (scrollSelectedIndex >= 0 && size.width > 0f && size.height > 0f) {
-                    val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
-                        itemLeftsPx = scrollGeom.lefts,
-                        itemWidthsPx = scrollGeom.widths,
-                        animatedIndex = scrollAnimatedIndex.value,
-                    )
-                    if (slotW > 0f) {
-                        val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
-                        val cr = CornerRadius(rPx, rPx)
-                        val tl = Offset(tabSlotLeft(leftPx, slotW, size.width, layoutDirection), 0f)
-                        val sz = Size(slotW, size.height)
-                        drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
-                        if (activeBorder.alpha > 0f) {
-                            drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = d.hairline.toPx()))
+            .clip(innerShape)
+            .solScrollableTabEdgeFade(scrollState = scrollState, trackBg = segTokens.trackBg),
+        measurePolicy = viewportMeasurePolicy,
+        content = {
+            Layout(
+                modifier = Modifier
+                    .horizontalScroll(scrollState)
+                    .selectableGroup()
+                    .drawBehind {
+                        if (scrollSelectedIndex >= 0 && size.width > 0f && size.height > 0f) {
+                            val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
+                                itemLeftsPx = scrollGeom.lefts,
+                                itemWidthsPx = scrollGeom.widths,
+                                animatedIndex = scrollAnimatedIndex.value,
+                            )
+                            drawSolTabPillIndicator(leftPx, slotW, innerRadius, activeBg, activeBorder, d.hairline)
+                        }
+                    },
+                measurePolicy = stripMeasurePolicy,
+                content = {
+                    items.forEach { item ->
+                        val isSelected = item.value == selected
+                        val fgState = animateColorAsState(if (isSelected) segTokens.activeFg else segTokens.inactiveFg, tween(dur), label = "solSegScrollFg")
+                        val badgeFgState = animateColorAsState(if (isSelected) g.accent else g.inkSubtle, tween(dur), label = "solSegScrollBadge")
+                        Row(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = SolControlSpec.SegmentedItemHeight)
+                                .clip(innerShape)
+                                .selectable(
+                                    selected = isSelected,
+                                    role = Role.Tab,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {
+                                        if (!isSelected) {
+                                            haptics.segmentTick()
+                                            onSelect(item.value)
+                                        }
+                                    },
+                                )
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                        ) {
+                            if (item.icon != null) {
+                                SolIcon(item.icon, contentDescription = null, tint = fgState.value, modifier = Modifier.size(14.dp))
+                            }
+                            SolAnimatedSingleLineText(
+                                text = item.label,
+                                colorState = fgState,
+                                style = SolTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            if (!item.badge.isNullOrBlank()) {
+                                SolAnimatedSingleLineText(
+                                    text = item.badge,
+                                    colorState = badgeFgState,
+                                    style = SolTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    tabularNumbers = true,
+                                )
+                            }
                         }
                     }
-                }
-            },
-        content = {
-            items.forEach { item ->
-                val isSelected = item.value == selected
-                val fgState = animateColorAsState(if (isSelected) segTokens.activeFg else segTokens.inactiveFg, tween(dur), label = "solSegScrollFg")
-                val badgeFgState = animateColorAsState(if (isSelected) g.accent else g.inkSubtle, tween(dur), label = "solSegScrollBadge")
-                Row(
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = SolControlSpec.SegmentedItemHeight)
-                        .clip(innerShape)
-                        .semantics { this.selected = isSelected }
-                        .selectable(
-                            selected = isSelected,
-                            role = Role.Tab,
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {
-                                if (!isSelected) {
-                                    haptics.segmentTick()
-                                    onSelect(item.value)
-                                }
-                            },
-                        )
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-                ) {
-                    if (item.icon != null) {
-                        SolIcon(item.icon, contentDescription = null, tint = fgState.value, modifier = Modifier.size(14.dp))
-                    }
-                    SolAnimatedSingleLineText(
-                        text = item.label,
-                        colorState = fgState,
-                        style = SolTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    if (!item.badge.isNullOrBlank()) {
-                        SolAnimatedSingleLineText(
-                            text = item.badge,
-                            colorState = badgeFgState,
-                            style = SolTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            tabularNumbers = true,
-                        )
-                    }
-                }
-            }
+                },
+            )
         },
-    ) { measurables, constraints ->
-        val gapPx = gap.roundToPx()
-        val loose = constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0)
-        val placeables = measurables.map { it.measure(loose) }
-        val count = placeables.size
-        val rowH = placeables.maxOfOrNull { it.height } ?: 0
-        val lefts = if (scrollGeom.lefts.size == count) scrollGeom.lefts else FloatArray(count).also { scrollGeom.lefts = it }
-        val widths = if (scrollGeom.widths.size == count) scrollGeom.widths else FloatArray(count).also { scrollGeom.widths = it }
-        var x = 0
-        for (i in 0 until count) {
-            lefts[i] = x.toFloat()
-            widths[i] = placeables[i].width.toFloat()
-            x += placeables[i].width
-            if (i < count - 1) x += gapPx
-        }
-        scrollGeom.updateSelection(scrollSelectedIndex)
-        layout(x.coerceAtLeast(constraints.minWidth), rowH) {
-            for (i in 0 until count) {
-                val p = placeables[i]
-                p.placeRelative(lefts[i].roundToInt(), (rowH - p.height) / 2)
-            }
-        }
-    }
+    )
 }
 
 /** 滚动标签仅在选中项被遮挡时移动。 */
@@ -966,18 +1016,73 @@ fun <T> SolTabs(
     selected: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
-    minTabWidth: Dp = SolControlSpec.TabMinWidth,
+    minTabWidth: Dp = Dp.Unspecified,
 ) {
     if (items.isEmpty()) return
     val g = G
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
     val selectedIndex = items.indexOfFirst { it.value == selected }
     val animatedIndex = rememberTabIndicator(selectedIndex, items.size, reducedMotion)
     val tabGeom = remember { SolVariableTabGeometry() }
     val scrollState = rememberTabScroll(tabGeom, reducedMotion)
     val gap = SolSpacing.Xxs
+    val explicitMinWidth = minTabWidth != Dp.Unspecified
+    val resolvedFloor = (if (explicitMinWidth) minTabWidth else SolControlSpec.TabMinWidth).coerceAtLeast(SolControlSpec.TabMinWidth)
+    val tabMinSidePad = if (explicitMinWidth) SolLayoutSpec.RowGap else 6.dp
+    val tabsMeasurePolicy = remember(selectedIndex, explicitMinWidth, resolvedFloor, tabMinSidePad, gap) {
+        object : MeasurePolicy {
+            override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+                val gapPx = gap.roundToPx()
+                val loose = constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0)
+                val count = measurables.size
+                val minWidths = IntArray(count) { measurables[it].maxIntrinsicWidth(Constraints.Infinity) }
+                val plannedWidths = planScrollableTabWidths(
+                    minWidthsPx = minWidths,
+                    viewportWidthPx = constraints.minWidth,
+                    gapPx = gapPx,
+                    minSidePadPx = tabMinSidePad.roundToPx(),
+                    extraPreferredPerTabPx = if (explicitMinWidth) 0 else ((SolLayoutSpec.RowGap - tabMinSidePad) * 2).roundToPx(),
+                    minPeekTextPx = 18.dp.roundToPx(),
+                    fillViewport = false,
+                    maxFlushExpandPerTabPx = if (explicitMinWidth) 0 else 12.dp.roundToPx(),
+                    floorWidthPx = resolvedFloor.roundToPx(),
+                )
+                val placeables = measurables.mapIndexed { idx, m ->
+                    val w = plannedWidths[idx]
+                    m.measure(loose.copy(minWidth = w, maxWidth = w))
+                }
+                val rowH = placeables.maxOfOrNull { it.height } ?: 0
+                val totalW = tabGeom.record(placeables, gapPx, selectedIndex).coerceAtLeast(constraints.minWidth)
+                return layout(totalW, rowH) {
+                    for (i in 0 until count) {
+                        val p = placeables[i]
+                        p.placeRelative(tabGeom.lefts[i].roundToInt(), (rowH - p.height) / 2)
+                    }
+                }
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                if (count == 0) return 0
+                val floorPx = resolvedFloor.roundToPx()
+                val totalGap = if (count > 1) gap.roundToPx() * (count - 1) else 0
+                return measurables.sumOf { maxOf(floorPx, it.minIntrinsicWidth(height)) } + totalGap
+            }
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                if (count == 0) return 0
+                val floorPx = resolvedFloor.roundToPx()
+                val prefExtraPx = if (explicitMinWidth) 0 else ((SolLayoutSpec.RowGap - tabMinSidePad) * 2).roundToPx()
+                val totalGap = if (count > 1) gap.roundToPx() * (count - 1) else 0
+                return measurables.sumOf { maxOf(floorPx, it.maxIntrinsicWidth(height) + prefExtraPx) } + totalGap
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.minIntrinsicHeight(Constraints.Infinity) } ?: 0
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.maxIntrinsicHeight(Constraints.Infinity) } ?: 0
+        }
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Layout(
@@ -1005,14 +1110,13 @@ fun <T> SolTabs(
                         }
                     }
                 },
+            measurePolicy = tabsMeasurePolicy,
             content = {
                 items.forEach { item ->
                     val isSelected = item.value == selected
-                    val fg by animateColorAsState(if (isSelected) g.ink else g.inkMuted, tween(dur), label = "solTabFg")
-                    val iconTint by animateColorAsState(if (isSelected) g.accent else g.inkMuted, tween(dur), label = "solTabIcon")
+                    val fgState = animateColorAsState(if (isSelected) g.ink else g.inkMuted, tween(dur), label = "solTabFg")
                     Row(
                         modifier = Modifier
-                            .semantics { this.selected = isSelected }
                             .selectable(
                                 selected = isSelected,
                                 role = Role.Tab,
@@ -1025,17 +1129,18 @@ fun <T> SolTabs(
                                     }
                                 },
                             )
-                            .defaultMinSize(minWidth = minTabWidth.coerceAtLeast(SolControlSpec.TabMinWidth), minHeight = SolControlSpec.TabMinHeight)
-                            .padding(horizontal = SolLayoutSpec.RowGap, vertical = 7.dp),
+                            .defaultMinSize(minHeight = SolControlSpec.TabMinHeight)
+                            .padding(horizontal = tabMinSidePad, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                     ) {
                         if (item.icon != null) {
-                            SolIcon(item.icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(14.dp))
+                            val iconTintState = animateColorAsState(if (isSelected) g.accent else g.inkMuted, tween(dur), label = "solTabIcon")
+                            SolIcon(item.icon, contentDescription = null, tint = iconTintState.value, modifier = Modifier.size(14.dp))
                         }
-                        SolSingleLineText(
+                        SolAnimatedSingleLineText(
                             text = item.label,
-                            color = fg,
+                            colorState = fgState,
                             style = SolTheme.typography.labelMedium,
                             fontWeight = FontWeight.Medium,
                         )
@@ -1049,29 +1154,7 @@ fun <T> SolTabs(
                     }
                 }
             },
-        ) { measurables, constraints ->
-            val gapPx = gap.roundToPx()
-            val loose = constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0)
-            val placeables = measurables.map { it.measure(loose) }
-            val count = placeables.size
-            val rowH = placeables.maxOfOrNull { it.height } ?: 0
-            val lefts = if (tabGeom.lefts.size == count) tabGeom.lefts else FloatArray(count).also { tabGeom.lefts = it }
-            val widths = if (tabGeom.widths.size == count) tabGeom.widths else FloatArray(count).also { tabGeom.widths = it }
-            var x = 0
-            for (i in 0 until count) {
-                lefts[i] = x.toFloat()
-                widths[i] = placeables[i].width.toFloat()
-                x += placeables[i].width
-                if (i < count - 1) x += gapPx
-            }
-            tabGeom.updateSelection(selectedIndex)
-            layout(x.coerceAtLeast(constraints.minWidth), rowH) {
-                for (i in 0 until count) {
-                    val p = placeables[i]
-                    p.placeRelative(lefts[i].roundToInt(), (rowH - p.height) / 2)
-                }
-            }
-        }
+        )
         Hairline()
     }
 }
@@ -1227,7 +1310,7 @@ fun SolMenu(
 ) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     SolPopover(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
@@ -1235,6 +1318,12 @@ fun SolMenu(
         alignment = alignment,
         offset = offset,
     ) {
+        val actions = items.map { it.enabled }
+        val targets = remember(items.map { it.id }) { List(items.size) { FocusRequester() } }
+        val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+        androidx.compose.runtime.LaunchedEffect(targets, actions, keyboard) {
+            if (keyboard) targets.getOrNull(solMoveIndex(-1, 1, actions))?.requestFocus()
+        }
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1243,7 +1332,7 @@ fun SolMenu(
                 .padding(SolControlSpec.MenuContainerPadding),
             verticalArrangement = Arrangement.spacedBy(SolControlSpec.MenuItemGap),
         ) {
-            items.forEach { item ->
+            items.forEachIndexed { index, item ->
                 if (item.dividerBefore) {
                     Hairline(Modifier.padding(horizontal = 10.dp, vertical = 3.dp))
                 }
@@ -1266,6 +1355,19 @@ fun SolMenu(
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = SolControlSpec.MenuRowMinHeight)
                         .alpha(if (item.enabled) 1f else 0.52f)
+                        .focusRequester(targets[index])
+                        .onPreviewKeyEvent { event ->
+                            val next = when (event.key) {
+                                Key.DirectionDown -> solMoveIndex(index, 1, actions)
+                                Key.DirectionUp -> solMoveIndex(index, -1, actions)
+                                Key.MoveHome -> solMoveIndex(-1, 1, actions)
+                                Key.MoveEnd -> solMoveIndex(-1, -1, actions)
+                                else -> return@onPreviewKeyEvent false
+                            }
+                            if (event.type == KeyEventType.KeyDown) targets.getOrNull(next)?.requestFocus()
+                            true
+                        }
+                        .solFocusIndicator(interaction, d.menuRowShape, fg, item.enabled)
                         .semantics { if (item.checked) selected = true }
                         .solAnimatedSurface(shape = d.menuRowShape, backgroundColor = rowBgState)
                         .clickable(

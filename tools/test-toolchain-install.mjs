@@ -12,7 +12,7 @@ import {installToolchain, useToolchainVersion, uninstallToolchain, listToolchain
 import {runCompile, scanProjectDeps} from '../runtime/project-deps-hub.mjs';
 
 const exec = promisify(execFile);
-const home = await fs.mkdtemp(path.join(os.tmpdir(), 'solbraid-installer-test-'));
+const home = await fs.mkdtemp(path.join(os.tmpdir(), 'galiais-installer-test-'));
 const env = {HOME: home, PATH: '/usr/bin:/bin:' + path.dirname(process.execPath), LANG: 'C.UTF-8'};
 const requests = [];
 let archive;

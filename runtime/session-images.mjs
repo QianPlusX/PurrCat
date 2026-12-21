@@ -1,6 +1,9 @@
+import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {createHash, randomUUID} from "node:crypto";
+
+const IMAGE_REF = new RegExp(String.raw`\[\[(?:galiais|${legacyName})-image:([a-f0-9]{64}):(image/(?:jpeg|png|webp|gif|bmp))\]\]`, "gi");
 
 export const MAX_IMAGES_PER_MESSAGE = 9;
 
@@ -63,7 +66,7 @@ export function promptWithSessionImages(text, images) {
   return text + "\n" + images.map(image => {
     const hash = path.basename(image.path);
     if (!/^[a-f0-9]{64}$/.test(hash) || !/^image\/(jpeg|png|webp|gif|bmp)$/i.test(image.mimeType)) throw new Error("图片引用无效");
-    return `[[solbraid-image:${hash}:${image.mimeType}]]`;
+    return `[[galiais-image:${hash}:${image.mimeType}]]`;
   }).join("\n");
 }
 
@@ -79,7 +82,7 @@ export async function expandSessionImageReferences(body, root, legacyRoot) {
     let imageBytes = 0;
     for (const part of content.parts) {
       if (typeof part?.text !== "string") { parts.push(part); continue; }
-      const matches = [...part.text.matchAll(/\[\[solbraid-image:([a-f0-9]{64}):(image\/(?:jpeg|png|webp|gif|bmp))\]\]/gi)];
+      const matches = [...part.text.matchAll(IMAGE_REF)];
       if (!matches.length) { parts.push(part); continue; }
       let start = 0;
       for (const match of matches) {

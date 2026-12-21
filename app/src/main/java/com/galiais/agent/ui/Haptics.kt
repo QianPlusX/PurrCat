@@ -1,6 +1,9 @@
 package com.galiais.agent.ui
 
 import android.os.Build
+import com.galiais.agent.ui.ds.LocalSolPlatform
+import com.galiais.agent.ui.ds.SolPlatformAdapter
+import com.galiais.sol.SolHaptic
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.runtime.Composable
@@ -9,7 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalView
 
 /**
- * Solbraid 语义化分级触觉反馈体系（对标 Android 14+ 原生线性马达语义常量）：
+ * Galiais 语义化分级触觉反馈体系（对标 Android 14+ 原生线性马达语义常量）：
  * - [confirm]: 发送消息、批准操作、复制/保存成功等正向确认；
  * - [reject]: 中断生成、拒绝审批、错误拦截等反向拒止；
  * - [segmentTick]: 模型/档位/权限模式/标签页切换等精密刻度；
@@ -17,14 +20,20 @@ import androidx.compose.ui.platform.LocalView
  * - [clockTick]: 引用、编辑、重生成、折叠展开等轻触微反馈。
  */
 @Immutable
-class SolbraidHaptics(private val view: View) {
+class GaliaisHaptics(private val view: View, private val host: SolPlatformAdapter? = null) {
+    private fun play(effect: SolHaptic, code: Int) {
+        runCatching {
+            if (host != null) host.haptic(effect) else view.performHapticFeedback(code)
+        }
+    }
+
     fun confirm() {
         val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             HapticFeedbackConstants.CONFIRM
         } else {
             HapticFeedbackConstants.CONTEXT_CLICK
         }
-        view.performHapticFeedback(code)
+        play(SolHaptic.CONFIRM, code)
     }
 
     fun reject() {
@@ -33,7 +42,7 @@ class SolbraidHaptics(private val view: View) {
         } else {
             HapticFeedbackConstants.LONG_PRESS
         }
-        view.performHapticFeedback(code)
+        play(SolHaptic.REJECT, code)
     }
 
     fun segmentTick() {
@@ -42,7 +51,7 @@ class SolbraidHaptics(private val view: View) {
         } else {
             HapticFeedbackConstants.CLOCK_TICK
         }
-        view.performHapticFeedback(code)
+        play(SolHaptic.SELECT, code)
     }
 
     fun threshold() {
@@ -51,11 +60,11 @@ class SolbraidHaptics(private val view: View) {
         } else {
             HapticFeedbackConstants.VIRTUAL_KEY
         }
-        view.performHapticFeedback(code)
+        play(SolHaptic.THRESHOLD, code)
     }
 
     fun clockTick() {
-        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        play(SolHaptic.TICK, HapticFeedbackConstants.CLOCK_TICK)
     }
 
     /** 流式输出逐字揭示专用超轻刻度（Android 14+ 原生高频分段微震，低版本回落 CLOCK_TICK）。 */
@@ -65,12 +74,13 @@ class SolbraidHaptics(private val view: View) {
         } else {
             HapticFeedbackConstants.CLOCK_TICK
         }
-        view.performHapticFeedback(code)
+        play(SolHaptic.STREAM, code)
     }
 }
 
 @Composable
-fun rememberSolbraidHaptics(): SolbraidHaptics {
+fun rememberGaliaisHaptics(): GaliaisHaptics {
     val view = LocalView.current
-    return remember(view) { SolbraidHaptics(view) }
+    val host = LocalSolPlatform.current
+    return remember(view, host) { GaliaisHaptics(view, host) }
 }

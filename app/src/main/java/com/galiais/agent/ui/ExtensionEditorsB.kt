@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+
 import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -48,7 +49,7 @@ internal fun InstructionEditorSheet(
     var content by remember { mutableStateOf(initial?.content ?: "") }
     var scopeVal by remember { mutableStateOf(initial?.scope ?: "global") }
     var targetAll by remember { mutableStateOf(initial == null || "all" in initial.targets) }
-    var selectedTargets by remember { mutableStateOf((initial?.targets ?: listOf("codex", "claude", "antigravity", "pi")).filterNot { it == "all" }.toSet()) }
+    var selectedTargets by remember { mutableStateOf((initial?.targets ?: ALL_AGENT_TARGETS.map { it.first }).filterNot { it == "all" }.toSet()) }
     var error by remember { mutableStateOf<String?>(null) }
 
     val estTokens = remember(content) { ManagedInstruction(id = "_", title = "", content = content).estimatedTokens }
@@ -107,7 +108,7 @@ internal fun InstructionEditorSheet(
             textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-        TargetAgentsPicker(targetAll, selectedTargets) { all, set -> targetAll = all; selectedTargets = set }
+        TargetAgentsPicker(targetAll, selectedTargets, ALL_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
         error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
@@ -132,7 +133,9 @@ internal fun InstructionsMergedPreviewDialog(
     val targetFile = when (target) {
         "codex" -> "~/.codex/AGENTS.md"
         "antigravity" -> "~/.gemini/config/GEMINI.md"
+        "opencode2" -> "~/.config/opencode/AGENTS.md"
         "pi" -> "~/.pi/agent/AGENTS.md"
+        "omp" -> "~/.omp/agent/AGENTS.md"
         else -> "~/.claude/CLAUDE.md"
     }
     GaliaisSheetScaffold(
@@ -149,13 +152,20 @@ internal fun InstructionsMergedPreviewDialog(
         },
     ) {
         SegmentedPillBar(
-            options = listOf("claude" to "CLAUDE.md", "codex" to "Codex AGENTS.md", "antigravity" to "GEMINI.md", "pi" to "Pi AGENTS.md"),
+            options = listOf(
+                "claude" to "CLAUDE.md",
+                "codex" to "AGENTS.md",
+                "antigravity" to "GEMINI.md",
+                "opencode2" to "OpenCode",
+                "pi" to "Pi",
+                "omp" to "OMP",
+            ),
             selected = target,
             onSelect = { target = it },
         )
         AnimatedTabContent(
             targetState = target,
-            tabOrder = listOf("claude", "codex", "antigravity", "pi"),
+            tabOrder = listOf("claude", "codex", "antigravity", "opencode2", "pi", "omp"),
             modifier = Modifier.fillMaxWidth(),
             label = "mergedInstTab",
         ) { activeTarget ->
@@ -194,7 +204,7 @@ internal fun SubagentEditorSheet(
     var maxTurnsText by remember { mutableStateOf(if ((initial?.maxTurns ?: 0) > 0) initial!!.maxTurns.toString() else "") }
     var scopeVal by remember { mutableStateOf(initial?.scope ?: "global") }
     var targetAll by remember { mutableStateOf(initial == null || "all" in initial.targets) }
-    var selectedTargets by remember { mutableStateOf((initial?.targets ?: listOf("codex", "claude", "antigravity", "pi")).filterNot { it == "all" }.toSet()) }
+    var selectedTargets by remember { mutableStateOf((initial?.targets ?: SUBAGENT_AGENT_TARGETS.map { it.first }).filterNot { it == "all" }.toSet()) }
     var previewMd by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -321,7 +331,8 @@ internal fun SubagentEditorSheet(
                         textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
                     )
                     ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-                    TargetAgentsPicker(targetAll, selectedTargets) { all, set -> targetAll = all; selectedTargets = set }
+                    TargetAgentsPicker(targetAll, selectedTargets, SUBAGENT_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
+                    Text("同步至 Codex、Claude Code、Antigravity、OpenCode 与 OMP（Pi 不支持原生子代理）", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 } else {
                     CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
                         SelectionContainer {
@@ -341,6 +352,8 @@ internal val HOOK_EVENT_SPECS = listOf(
     "PostToolUseFailure" to "工具执行失败后触发，适合告警与记录",
     "PermissionRequest" to "触发权限确认前执行，支持自定义审批逻辑",
     "PermissionDenied" to "权限被拒绝后触发审计与记录",
+    "PreSkillShellCommand" to "Claude Skill 内联 Shell 命令执行前触发，可审计或拦截",
+    "Interrupt" to "用户中断、权限被拒或回退中止当前轮次时触发",
     "UserPromptSubmit" to "用户提交消息前触发，可注入上下文或校验",
     "PreInvocation" to "Antigravity 模型调用前触发",
     "PostInvocation" to "Antigravity 模型调用后触发",
@@ -352,6 +365,27 @@ internal val HOOK_EVENT_SPECS = listOf(
     "SessionStart" to "新会话启动时触发，用于环境初始化",
     "SessionEnd" to "会话结束时触发清理与收尾",
     "Notification" to "产生待确认或通知事件时触发",
+)
+
+internal val HOOK_EVENT_TARGETS: Map<String, Set<String>> = mapOf(
+    "PreToolUse" to setOf("codex", "claude", "antigravity"),
+    "PostToolUse" to setOf("codex", "claude", "antigravity"),
+    "PostToolUseFailure" to setOf("claude"),
+    "PermissionRequest" to setOf("codex", "claude"),
+    "PermissionDenied" to setOf("claude"),
+    "PreSkillShellCommand" to setOf("claude"),
+    "Interrupt" to setOf("codex", "claude"),
+    "UserPromptSubmit" to setOf("codex", "claude"),
+    "PreInvocation" to setOf("antigravity"),
+    "PostInvocation" to setOf("antigravity"),
+    "PreCompact" to setOf("codex", "claude"),
+    "PostCompact" to setOf("codex", "claude"),
+    "Stop" to setOf("codex", "claude", "antigravity"),
+    "SubagentStart" to setOf("codex", "claude"),
+    "SubagentStop" to setOf("codex", "claude"),
+    "SessionStart" to setOf("codex", "claude", "antigravity"),
+    "SessionEnd" to setOf("codex", "claude"),
+    "Notification" to setOf("claude"),
 )
 
 @Composable
@@ -373,7 +407,7 @@ internal fun HookEditorSheet(
     var timeoutText by remember { mutableStateOf((initial?.timeoutSec ?: 30).toString()) }
     var scopeVal by remember { mutableStateOf(initial?.scope ?: "global") }
     var targetAll by remember { mutableStateOf(initial == null || "all" in initial.targets) }
-    var selectedTargets by remember { mutableStateOf((initial?.targets ?: listOf("codex", "claude", "antigravity", "pi")).filterNot { it == "all" }.toSet()) }
+    var selectedTargets by remember { mutableStateOf((initial?.targets ?: HOOK_AGENT_TARGETS.map { it.first }).filterNot { it == "all" }.toSet()) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<HookTestResult?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -397,7 +431,7 @@ internal fun HookEditorSheet(
 
     GaliaisSheetScaffold(
         title = if (initial == null) "新建生命周期钩子" else "编辑钩子 · ${initial.name}",
-        subtitle = "同步至 Claude Code / Codex / Antigravity；Stdin 传入事件 JSON，退出码 2 表示阻断",
+        subtitle = "同步至 Claude Code / Codex / Antigravity；Stdin 传 JSON，退出码 2 阻断",
         onDismiss = onDismiss,
         footer = {
             SecondaryPillButton(
@@ -448,7 +482,7 @@ internal fun HookEditorSheet(
                 })
                 CompactActionButton(text = "编辑后记录变更", tonal = true, onClick = {
                     name = "记录文件改动日志"; event = "PostToolUse"; matcher = "Edit|Write"; description = "在工作区追加修改时间戳"
-                    command = "echo \"[hook \$(date +%H:%M:%S)] file edited\" >> /tmp/solbraid-hook.log"
+                    command = "echo \"[hook \$(date +%H:%M:%S)] file edited\" >> /tmp/galiais-hook.log"
                 })
                 CompactActionButton(text = "完成时检查 Git 状态", tonal = true, onClick = {
                     name = "会话结束汇总 Git"; event = "Stop"; matcher = "*"; description = "本轮结束后输出简洁 git status"
@@ -469,21 +503,30 @@ internal fun HookEditorSheet(
         Text("触发事件", style = SolTheme.typography.labelMedium, color = G.inkMuted)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             HOOK_EVENT_SPECS.forEach { (ev, _) ->
-                SelectableChip(ev, selected = event == ev, onClick = { event = ev })
+                SelectableChip(ev, selected = event == ev, onClick = {
+                    event = ev
+                    if (initial == null) {
+                        val supported = HOOK_EVENT_TARGETS[ev]
+                        if (supported != null && supported.size < HOOK_AGENT_TARGETS.size) {
+                            targetAll = false
+                            selectedTargets = supported
+                        }
+                    }
+                })
             }
         }
         HOOK_EVENT_SPECS.firstOrNull { it.first == event }?.second?.let { hint ->
-            Text(hint, style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+            val engineHint = HOOK_EVENT_TARGETS[event]?.let { supported ->
+                val labels = HOOK_AGENT_TARGETS.filter { it.first in supported }.map { it.second }
+                if (labels.isNotEmpty()) "（支持：${labels.joinToString(" / ")}）" else ""
+            }.orEmpty()
+            Text("$hint$engineHint", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
         }
         Text("工具匹配规则", style = SolTheme.typography.labelMedium, color = G.inkMuted)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("*", "Bash", "Edit|Write", "Read", "mcp__*").forEach { preset ->
-                SelectableChip(preset, selected = matcher == preset, onClick = { matcher = preset })
-            }
-        }
         GaliaisTextField(
             value = matcher, onValueChange = { matcher = it.trim() },
-            label = { Text("自定义匹配规则，支持正则表达式") }, singleLine = true,
+            label = { Text("自定义匹配规则，支持正则表达式") },
+            placeholder = { Text("如 *、Bash、Edit|Write、mcp__*") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(),
             textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
@@ -500,7 +543,8 @@ internal fun HookEditorSheet(
             textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-        TargetAgentsPicker(targetAll, selectedTargets) { all, set -> targetAll = all; selectedTargets = set }
+        TargetAgentsPicker(targetAll, selectedTargets, HOOK_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
+        Text("Shell 钩子仅同步至 Codex、Claude Code 与 Antigravity", style = SolTheme.typography.bodySmall, color = G.inkMuted)
         error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
@@ -608,10 +652,12 @@ internal fun PluginPackEditorSheet(
 @Composable
 internal fun ExtensionSyncTargetsDialog(onDismiss: () -> Unit) {
     val rows = listOf(
-        Triple("Codex", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.codex/config.toml\n~/.codex/AGENTS.md\n~/.agents/skills/solbraid-*\n~/.codex/agents/solbraid-*.toml\n~/.codex/hooks.json"),
-        Triple("Claude Code", "MCP / 指令 / 技能 / 子代理 / 钩子", "SDK 运行时动态注入 mcpServers\n~/.claude/CLAUDE.md\n~/.claude/skills/solbraid-*\n~/.claude/agents/solbraid-*.md\n~/.claude/settings.json"),
-        Triple("Antigravity", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.gemini/config/mcp_config.json\n~/.gemini/config/GEMINI.md\n~/.gemini/config/skills/solbraid-*\n~/.agents/agents/solbraid-*.md\n~/.gemini/config/hooks.json"),
-        Triple("Pi", "MCP / 指令 / 技能 / 扩展包", "~/.pi/agent/mcp.json\n~/.pi/agent/AGENTS.md\n~/.pi/agent/skills/solbraid-*\n~/.pi/agent/settings.json · packages"),
+        Triple("Codex", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.codex/config.toml\n~/.codex/AGENTS.md\n~/.agents/skills/galiais-*\n~/.codex/agents/galiais-*.toml\n~/.codex/hooks.json"),
+        Triple("Claude Code", "MCP / 指令 / 技能 / 子代理 / 钩子", "SDK 运行时动态注入 mcpServers\n~/.claude/CLAUDE.md\n~/.claude/skills/galiais-*\n~/.claude/agents/galiais-*.md\n~/.claude/settings.json"),
+        Triple("Antigravity", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.gemini/config/mcp_config.json\n~/.gemini/config/GEMINI.md\n~/.gemini/config/skills/galiais-*\n~/.agents/agents/galiais-*.md\n~/.gemini/config/hooks.json"),
+        Triple("OpenCode", "MCP（ACP 注入）/ 指令 / 技能 / 子代理", "ACP session/new mcpServers\n~/.config/opencode/AGENTS.md\n~/.agents/skills/galiais-*\n~/.config/opencode/agents/galiais-*.md"),
+        Triple("Pi", "MCP / 指令 / 技能", "~/.pi/agent/mcp.json\n~/.pi/agent/AGENTS.md\n~/.pi/agent/skills/galiais-*\n~/.agents/skills/galiais-*"),
+        Triple("OMP", "MCP（ACP 注入）/ 指令 / 技能 / 子代理", "ACP session/new mcpServers\n~/.omp/agent/AGENTS.md\n~/.agents/skills/galiais-*\n~/.omp/agent/agents/galiais-*.md"),
         Triple("本地插件", "本地源码与快照", "~/.galiais/plugins/<plugin-id>/\n~/.galiais/plugin-snapshots/"),
     )
     GaliaisSheetScaffold(
@@ -631,5 +677,10 @@ internal fun ExtensionSyncTargetsDialog(onDismiss: () -> Unit) {
                 }
             }
         }
+        Text(
+            "项目级指令共享 <project>/AGENTS.md（OMP 为 .omp/AGENTS.md）；Shell 钩子仅同步至 Codex、Claude Code 与 Antigravity。",
+            style = SolTheme.typography.bodySmall,
+            color = G.inkMuted,
+        )
     }
 }

@@ -2,7 +2,7 @@
 # 全离线免 Root (PRoot) 环境极速装配脚本：直接关联内置原生二进制，零网络下载、零 apt-get。
 set -eu
 umask 022
-base="${GALIAIS_APP_FILES:-/data/user/0/com.galiais.agent/files}"
+base="${GALIAIS_APP_FILES:?缺少应用目录}"
 nlib="${GALIAIS_NATIVE_LIB:?missing GALIAIS_NATIVE_LIB}"
 root="$base/linux-proot"
 source="$base/vm-runtime"
@@ -22,8 +22,8 @@ ln -sf /opt/galiais-native/libbin_rg.so "$resources/rg"
 /system/bin/sh "$source/prepare-vm-runtime.sh" --prepare-npm "$root" "$nlib/libpayload_npm.so"
 printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/usr/lib/chatgpt/resources/lib/node_modules/npm/bin/npm-cli.js "$@"' > "$resources/npm"
 chmod 755 "$resources/npm"
-printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"' > "$resources/solbraid"
-chmod 755 "$resources/solbraid"
+printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/galiais-cli.mjs "$@"' > "$resources/galiais"
+chmod 755 "$resources/galiais"
 /system/bin/sh "$source/prepare-installer-tools.sh" "$root" "$nlib" "$source"
 
 echo "GALIAIS_PROGRESS 85 正在配置本地运行服务"
@@ -42,6 +42,8 @@ while IFS= read -r name; do
     case "$name" in *.sh) chmod 755 "$root/opt/galiais-codex/android/$name.next" ;; *) chmod 644 "$root/opt/galiais-codex/android/$name.next" ;; esac
     mv "$root/opt/galiais-codex/android/$name.next" "$root/opt/galiais-codex/android/$name"
 done < "$source/guest-runtime.list"
+. "$source/runtime-migration.sh"
+remove_previous_launchers "$root"
 # 跳过指向 /opt/galiais-native 的 PRoot 符号链接，避免 Android toybox chmod -R 跟随悬空链接报 Permission denied
 find "$root/opt/galiais-codex" ! -type l -exec chmod a+rX {} + 2>/dev/null || true
 

@@ -193,7 +193,7 @@ internal fun ClaudeEcosystemSection(
     app: GaliaisApplication,
     cwd: String,
     runtimeReady: Boolean,
-    onOpenExtensions: () -> Unit,
+    onOpenExtensions: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var refreshTick by remember { mutableStateOf(0) }
@@ -248,7 +248,9 @@ internal fun ClaudeEcosystemSection(
                         }
                     }
                 })
-                CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                if (onOpenExtensions != null) {
+                    CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                }
             }
             AgentSkillsListBlock(
                 app = app,
@@ -432,7 +434,7 @@ internal fun UniversalAgentEcosystemSection(
     isPi: Boolean,
     runtimeReady: Boolean,
     installed: Boolean,
-    onOpenExtensions: () -> Unit,
+    onOpenExtensions: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var refreshTick by remember { mutableStateOf(0) }
@@ -473,7 +475,9 @@ internal fun UniversalAgentEcosystemSection(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("MCP 服务器 · ${eco.mcpServers.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                 CompactActionButton(text = "刷新", onClick = { refreshTick++ })
-                CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                if (onOpenExtensions != null) {
+                    CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                }
             }
             val isAgyAgent = eco.baseEngineId == "antigravity"
             AgentMcpListBlock(
@@ -526,12 +530,11 @@ internal fun UniversalAgentEcosystemSection(
                     checked = piSettings.autoRetry,
                     onCheckedChange = { patchPi("autoRetry" to it) },
                 )
-                SettingsToggleRow(
-                    title = "JS Codemode 工具编排",
-                    subtitle = "允许 Pi 通过脚本组合调用多个 MCP 工具，减少上下文占用",
-                    checked = piSettings.codemode == "on",
-                    onCheckedChange = { patchPi("codemode" to if (it) "on" else "off") },
-                )
+                AgentOptionChips(
+                    "JS Codemode 工具模式",
+                    listOf("on" to "混合（直调 + 脚本）", "only" to "仅脚本编排"),
+                    if (piSettings.codemode == "only") "only" else "on",
+                ) { v -> if (v != null) patchPi("codemode" to v) }
                 SettingsToggleRow(
                     title = "启用技能斜杠指令",
                     subtitle = "将已发现的 SKILL.md 自动暴露为 /skill 快捷指令",
@@ -675,7 +678,9 @@ internal fun UniversalAgentEcosystemSection(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Hooks · ${eco.hooks.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
-                CompactActionButton(text = "管理钩子", tonal = true, onClick = onOpenExtensions)
+                if (onOpenExtensions != null) {
+                    CompactActionButton(text = "管理钩子", tonal = true, onClick = onOpenExtensions)
+                }
             }
             AgentHooksListBlock(
                 hooks = eco.hooks,

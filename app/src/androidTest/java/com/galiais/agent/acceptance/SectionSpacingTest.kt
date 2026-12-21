@@ -4,6 +4,12 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
@@ -49,6 +55,74 @@ class SectionSpacingTest {
     }
 
     private fun bounds(text: String) = compose.onNodeWithText(text).assertIsDisplayed().getUnclippedBoundsInRoot()
+
+    @Test fun settingsFocusScrollsOnceAndEachTabKeepsItsPosition() {
+        show({
+            GaliaisTheme(ThemeConfig.DEFAULT.copy(fontScale = 1.3f), dark = true, reducedMotion = false) {
+                Box(Modifier.width(320.dp).height(480.dp)) {
+                    CompositionLocalProvider(LocalSettingsTarget provides SettingsTarget.AUDIT) {
+                        SettingsTabs(
+                            "手机操控", listOf("驱动与权限", "能力与策略", "检查与记录"), {},
+                            remember { SnackbarHostState() },
+                            pinned = { CompactActionButton("立即停止", onClick = {}) },
+                            first = { repeat(24) { Text("驱动 $it") } },
+                            second = { Text("能力") },
+                            third = {
+                                repeat(24) { Text("记录 $it") }
+                                SectionLabel("操作记录", Modifier.settingsAnchor(SettingsTarget.AUDIT))
+                            },
+                        )
+                    }
+                }
+            }
+        }) {
+            compose.onNodeWithText("操作记录").assertIsDisplayed()
+            val stopTop = bounds("立即停止").top
+            compose.onNodeWithText("记录 0").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("驱动与权限").performScrollTo().performClick()
+            compose.onNodeWithText("驱动 23").performScrollTo().assertIsDisplayed()
+            check(bounds("立即停止").top == stopTop)
+            compose.onNodeWithText("检查与记录").performScrollTo().performClick()
+            compose.onNodeWithText("记录 0").assertIsDisplayed()
+            compose.onNodeWithText("操作记录").assertIsNotDisplayed()
+            compose.onNodeWithText("驱动与权限").performScrollTo().performClick()
+            compose.onNodeWithText("驱动 23").assertIsDisplayed()
+            check(bounds("立即停止").top == stopTop)
+        }
+    }
+
+    @Test fun inboxDeepLinkSelectsDropModeWithoutStartingServers() {
+        val app = inst.targetContext.applicationContext as GaliaisApplication
+        check(app.packageName == "com.galiais.agent.acceptance")
+        val before = app.mobileServers.snapshot.value
+        show({
+            GaliaisTheme(ThemeConfig.DEFAULT.copy(fontScale = 1.3f), dark = false, reducedMotion = true) {
+                val nav = rememberNavController()
+                val messages = remember { SnackbarHostState() }
+                NavHost(nav, startDestination = "menu", modifier = Modifier.width(320.dp)) {
+                    composable("menu") {
+                        CompactActionButton("搜索投递箱", onClick = {
+                            nav.navigate(searchSettingsDestinations("投递箱").first().destination)
+                        })
+                    }
+                    settingsDestination("settings/mobile-server") {
+                        MobileServerConsoleScreen(app, messages, onBack = { nav.popBackStack() })
+                    }
+                }
+            }
+        }) {
+            compose.onNodeWithText("搜索投递箱").performClick()
+            compose.onNodeWithTag("settings-anchor-INBOX", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithText("生成来宾投递箱链接").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("MCP 服务").performScrollTo().performClick()
+            compose.onNodeWithTag("settings-anchor-MCP", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithText("分享与投递").performScrollTo().performClick()
+            compose.onNodeWithText("生成来宾投递箱链接").assertIsDisplayed()
+            val after = app.mobileServers.snapshot.value
+            check(before.webRunning == after.webRunning && before.mcpRunning == after.mcpRunning)
+            check(before.quickTransfers == after.quickTransfers)
+        }
+    }
 
     @Test fun projectChipsClearTheWorkspaceCardEvenWhenWrapped() {
         val root = "/home/agent/workspace"

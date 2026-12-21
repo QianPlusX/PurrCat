@@ -2,36 +2,25 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
-import {spawn} from "node:child_process";
-import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
-import {agyFailureMessage, agyToolDetails} from "../runtime/tool-details.mjs";
-import {agyModelOptions} from "../runtime/agent-model-options.mjs";
-import {AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, isSoftAgentErrorReply, parseAgyInternalRetryLine} from "../runtime/acp-driver.mjs";
-import {parsePlanSteps} from "../runtime/plan-progress.mjs";
+import {extractStepUpdateDelta} from "../runtime/acp-driver.mjs";
+import {createAgyStepRecovery, createAgyStreamDriverClass} from "../runtime/agy-stream-driver.mjs";
 
 export async function testStreamCompletion() {
   if (process.platform === "win32") return;
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-stream-completion-"));
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-stream-completion-"));
   let driver;
   try {
-    const source = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
-    const start = source.indexOf("function inferModelContextWindow(");
-    const end = source.indexOf("\nasync function queryAgyCatalog(", start);
-    assert.ok(start >= 0 && end > start);
     // Execute the actual Stream-JSON parser and subprocess lifecycle with a local CLI fixture.
     let releaseSettings;
     const settingsGate = new Promise(resolve => { releaseSettings = resolve; });
-    const {Driver, createRecovery} = vm.runInNewContext(source.slice(start, end) +
-      "\n({Driver: AgyStreamJsonDriver, createRecovery: createAgyStepRecovery})", {
-      fs, path, process, HOME: home, spawn, createInterface,
-      setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs,
-        acpStallClock: () => ({monotonicMs: 0}),
-      extractStepUpdateDelta, isSoftAgentErrorReply, parseAgyInternalRetryLine,
-      agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps, resolveAgyConcreteModel: model => model, hubDelegateTokenMap: new Map(),
+    const Driver = createAgyStreamDriverClass({
+      home,
+      resolveAgyConcreteModel: model => model,
+      hubDelegateTokenMap: new Map(),
       writeAgyCustomSettings: () => settingsGate,
     });
+    const createRecovery = createAgyStepRecovery;
     // Force the cross-pipe ordering that can occur when a new step starts before
     // stderr reports the preceding failure. Do not rely on subprocess timing.
     const notices = [];

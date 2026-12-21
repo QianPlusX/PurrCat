@@ -10,7 +10,7 @@ import {createDevToolsHub} from "../runtime/dev-tools-hub.mjs";
 import {createComputerUseHub} from "../runtime/computer-use-hub.mjs";
 
 async function temp(t) {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-debug-"));
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-debug-"));
   t.after(() => fs.rm(home, {recursive: true, force: true}));
   return home;
 }

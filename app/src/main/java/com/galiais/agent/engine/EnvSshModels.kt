@@ -52,12 +52,22 @@ data class GitIdentityConfig(
     val userEmail: String = "",
     val defaultBranch: String = "",
     val autoCrlf: String = "",
+    val signingKey: String = "",
+    val gpgFormat: String = "", // "" | "ssh" | "openpgp"
+    val commitGpgSign: String = "", // "" | "true" | "false"
 ) {
+    val isEmpty: Boolean
+        get() = userName.isBlank() && userEmail.isBlank() && defaultBranch.isBlank() &&
+            autoCrlf.isBlank() && signingKey.isBlank() && gpgFormat.isBlank() && commitGpgSign.isBlank()
+
     fun toJson(): JSONObject = JSONObject()
         .put("userName", userName)
         .put("userEmail", userEmail)
         .put("defaultBranch", defaultBranch)
         .put("autoCrlf", autoCrlf)
+        .put("signingKey", signingKey)
+        .put("gpgFormat", gpgFormat)
+        .put("commitGpgSign", commitGpgSign)
 
     companion object {
         fun fromJson(obj: JSONObject?) = if (obj == null) GitIdentityConfig() else GitIdentityConfig(
@@ -65,6 +75,9 @@ data class GitIdentityConfig(
             userEmail = obj.optString("userEmail", ""),
             defaultBranch = obj.optString("defaultBranch", ""),
             autoCrlf = obj.optString("autoCrlf", ""),
+            signingKey = obj.optString("signingKey", ""),
+            gpgFormat = obj.optString("gpgFormat", ""),
+            commitGpgSign = obj.optString("commitGpgSign", ""),
         )
     }
 }
@@ -105,21 +118,272 @@ data class EnvironmentHubConfig(
 }
 
 @Immutable
-data class RuntimeEnvEntry(val key: String, val value: String, val masked: Boolean)
+data class RuntimeEnvEntry(
+    val key: String,
+    val value: String,
+    val masked: Boolean,
+    val source: String = "system", // "global" | "project" | "local_file" | "toolchain" | "system"
+    val sourceDetail: String = "",
+    val overridden: Boolean = false,
+    val overriddenFrom: String = "",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = RuntimeEnvEntry(
+            key = obj.getString("key"),
+            value = obj.optString("value", ""),
+            masked = obj.optBoolean("masked", false),
+            source = obj.optString("source", "system").ifBlank { "system" },
+            sourceDetail = obj.optString("sourceDetail", ""),
+            overridden = obj.optBoolean("overridden", false),
+            overriddenFrom = obj.optString("overriddenFrom", ""),
+        )
+    }
+}
+
+@Immutable
+data class RuntimePathEntry(
+    val dir: String,
+    val exists: Boolean,
+    val source: String = "system", // "user" | "toolchain" | "system"
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = RuntimePathEntry(
+            dir = obj.optString("dir", ""),
+            exists = obj.optBoolean("exists", false),
+            source = obj.optString("source", "system").ifBlank { "system" },
+        )
+    }
+}
+
+@Immutable
+data class RuntimeEnvSummary(
+    val total: Int = 0,
+    val global: Int = 0,
+    val project: Int = 0,
+    val localFile: Int = 0,
+    val toolchain: Int = 0,
+    val system: Int = 0,
+    val secretCount: Int = 0,
+    val overriddenCount: Int = 0,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?) = if (obj == null) RuntimeEnvSummary() else RuntimeEnvSummary(
+            total = obj.optInt("total", 0),
+            global = obj.optInt("global", 0),
+            project = obj.optInt("project", 0),
+            localFile = obj.optInt("localFile", 0),
+            toolchain = obj.optInt("toolchain", 0),
+            system = obj.optInt("system", 0),
+            secretCount = obj.optInt("secretCount", 0),
+            overriddenCount = obj.optInt("overriddenCount", 0),
+        )
+    }
+}
+
+@Immutable
+data class RuntimeEnvSnapshotResult(
+    val entries: List<RuntimeEnvEntry> = emptyList(),
+    val pathEntries: List<RuntimePathEntry> = emptyList(),
+    val summary: RuntimeEnvSummary = RuntimeEnvSummary(),
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): RuntimeEnvSnapshotResult {
+            val entries = obj.arr("entries").objects().mapNotNull { runCatching { RuntimeEnvEntry.fromJson(it) }.getOrNull() }
+            val pathEntries = obj.arr("pathEntries").objects().mapNotNull { runCatching { RuntimePathEntry.fromJson(it) }.getOrNull() }
+            val summary = if (obj.has("summary")) RuntimeEnvSummary.fromJson(obj.optJSONObject("summary"))
+            else RuntimeEnvSummary(total = entries.size, secretCount = entries.count { it.masked })
+            return RuntimeEnvSnapshotResult(entries = entries, pathEntries = pathEntries, summary = summary)
+        }
+    }
+}
+
+@Immutable
+data class LocalEnvVarDiscovery(
+    val key: String,
+    val secret: Boolean,
+    val preview: String,
+    val alreadyManaged: Boolean,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = LocalEnvVarDiscovery(
+            key = obj.getString("key"),
+            secret = obj.optBoolean("secret", false),
+            preview = obj.optString("preview", ""),
+            alreadyManaged = obj.optBoolean("alreadyManaged", false),
+        )
+    }
+}
+
+@Immutable
+data class LocalEnvFileDiscovery(
+    val name: String,
+    val path: String,
+    val trusted: Boolean,
+    val reason: String = "",
+    val skippedCount: Int = 0,
+    val vars: List<LocalEnvVarDiscovery> = emptyList(),
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = LocalEnvFileDiscovery(
+            name = obj.optString("name", ""),
+            path = obj.optString("path", ""),
+            trusted = obj.optBoolean("trusted", false),
+            reason = obj.optString("reason", ""),
+            skippedCount = obj.optInt("skippedCount", 0),
+            vars = obj.arr("vars").objects().mapNotNull { runCatching { LocalEnvVarDiscovery.fromJson(it) }.getOrNull() },
+        )
+    }
+}
+
+@Immutable
+data class LocalEnvDiscoveryResult(
+    val files: List<LocalEnvFileDiscovery> = emptyList(),
+    val git: GitIdentityConfig = GitIdentityConfig(),
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = LocalEnvDiscoveryResult(
+            files = obj.arr("files").objects().mapNotNull { runCatching { LocalEnvFileDiscovery.fromJson(it) }.getOrNull() },
+            git = GitIdentityConfig.fromJson(obj.optJSONObject("git")),
+        )
+    }
+}
+
+@Immutable
+data class DotEnvImportPreview(
+    val total: Int = 0,
+    val added: Int = 0,
+    val updated: Int = 0,
+    val secretCount: Int = 0,
+    val error: String? = null,
+)
 
 data class ProjectDotEnvSnapshot(val exists: Boolean, val content: String, val revision: String)
 
-@Immutable
-data class EnvPresetTemplate(val title: String, val key: String, val defaultValue: String, val secret: Boolean, val note: String)
-
-val curatedEnvPresets: List<EnvPresetTemplate> = listOf(
-    EnvPresetTemplate("GitHub PAT", "GITHUB_TOKEN", "", true, "供 gh CLI、Git 与 MCP 访问 GitHub"),
-    EnvPresetTemplate("Go 模块镜像", "GOPROXY", "https://goproxy.cn,direct", false, "国内加速 go get / go mod"),
-    EnvPresetTemplate("Rust 工具链镜像", "RUSTUP_DIST_SERVER", "https://rsproxy.cn", false, "加速 rustup 与 crates.io"),
-    EnvPresetTemplate("Node 内存上限", "NODE_OPTIONS", "--max-old-space-size=2048", false, "防止大型前端构建 OOM"),
-    EnvPresetTemplate("数据库 URL", "DATABASE_URL", "", true, "后端开发与迁移脚本连接串"),
-    EnvPresetTemplate("时区 TZ", "TZ", "Asia/Shanghai", false, "统一日志与容器时间为东八区"),
+val PROTECTED_ENV_KEYS: Set<String> = setOf(
+    "HOME", "USER", "LOGNAME", "SHELL", "PWD", "SHLVL",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+    "GALIAIS_DELEGATE_SOCKET", "GALIAIS_DELEGATE_TOKEN", "GALIAIS_DELEGATE_DISABLED",
+    "GALIAIS_PLUGIN_CTL_SOCKET", "GALIAIS_PLUGIN_CTL_TOKEN",
 )
+
+private val SENSITIVE_ENV_KEY_RE = Regex(
+    "(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|SIGNING_KEY|SESSION_KEY|AUTH_KEY|CLIENT_KEY|ENCRYPTION_KEY|MASTER_KEY|CREDENTIAL|CREDENTIALS|AUTH|COOKIE|BEARER|PAT|DSN)(?:$|_)|(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|SIGNING_KEY|CREDENTIAL|DATABASE_URL|REDIS_URL|MONGO_URI|MONGODB_URI)",
+    RegexOption.IGNORE_CASE,
+)
+
+private val SYSTEM_KNOWN_ENV_KEYS: Set<String> = setOf(
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "PWD", "TMPDIR", "LANG", "LC_ALL", "TERM",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "no_proxy",
+)
+
+fun isSensitiveEnvKey(key: String): Boolean = SENSITIVE_ENV_KEY_RE.containsMatchIn(key.trim())
+
+fun envVarMirrorPartner(key: String): String? = when (key.trim()) {
+    "GITHUB_TOKEN" -> "GH_TOKEN"
+    "GH_TOKEN" -> "GITHUB_TOKEN"
+    else -> null
+}
+
+fun findEnvVarReferences(value: String, secret: Boolean = false): List<String> {
+    if (value.isEmpty() || '$' !in value) return emptyList()
+    val pattern = if (secret) {
+        Regex("""(\\)?\$\{([A-Za-z_][A-Za-z0-9_]*)\}""")
+    } else {
+        Regex("""(\\)?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))""")
+    }
+    val refs = linkedSetOf<String>()
+    for (match in pattern.findAll(value)) {
+        if (match.groupValues[1].isNotEmpty()) continue
+        val ref = match.groupValues[2].ifEmpty { if (!secret) match.groupValues[3] else "" }
+        if (ref.isNotEmpty()) refs += ref
+    }
+    return refs.toList()
+}
+
+fun detectEnvReferenceIssues(
+    vars: List<EnvVarEntry>,
+    editingId: String?,
+    editingKey: String,
+    editingValue: String,
+    editingScope: String,
+    editingSecret: Boolean = false,
+): List<String> {
+    val cleanKey = editingKey.trim()
+    val refs = findEnvVarReferences(editingValue, secret = editingSecret)
+    if (refs.isEmpty()) return emptyList()
+    val issues = mutableListOf<String>()
+    val visible = linkedMapOf<String, EnvVarEntry>()
+    val projectPrefix = editingScope.takeIf { it.startsWith("project:") }?.removePrefix("project:")?.trimEnd('/')
+    vars.filter { it.enabled && it.id != editingId && it.scope == "global" }.forEach { visible[it.key] = it }
+    if (projectPrefix != null) {
+        vars.filter { it.enabled && it.id != editingId && it.scope.startsWith("project:") }
+            .sortedBy { it.scope.length }
+            .forEach { v ->
+                val target = v.scope.removePrefix("project:").trimEnd('/')
+                if (projectPrefix == target || projectPrefix.startsWith("$target/")) visible[v.key] = v
+            }
+    }
+    val graph = mutableMapOf<String, List<String>>()
+    visible.forEach { (k, v) ->
+        if (!v.secret) graph[k] = findEnvVarReferences(v.value, secret = false)
+    }
+    if (cleanKey.isNotEmpty()) graph[cleanKey] = refs
+
+    if (cleanKey.isNotEmpty() && cleanKey in refs) {
+        issues += "变量引用了自身（\${$cleanKey}），展开时将保留原样"
+    } else if (cleanKey.isNotEmpty()) {
+        val path = mutableListOf(cleanKey)
+        val visited = hashSetOf<String>()
+        fun findCycle(node: String): List<String>? {
+            for (next in graph[node].orEmpty()) {
+                if (next == cleanKey) return path + cleanKey
+                if (next in path || !visited.add(next)) continue
+                path += next
+                findCycle(next)?.let { return it }
+                path.removeAt(path.lastIndex)
+            }
+            return null
+        }
+        findCycle(cleanKey)?.let { cycle ->
+            issues += "检测到循环引用：${cycle.joinToString(" → ")}"
+        }
+    }
+    val missing = refs.filter { it != cleanKey && it !in visible && it !in SYSTEM_KNOWN_ENV_KEYS }
+    if (missing.isNotEmpty()) {
+        issues += "引用了未托管变量：${missing.joinToString("、") { "\${$it}" }}（系统未定义时保留原样）"
+    }
+    return issues
+}
+
+fun previewDotEnvImport(
+    raw: String,
+    existing: List<EnvVarEntry>,
+    scopeTag: String,
+    autoSecret: Boolean,
+): DotEnvImportPreview {
+    if (raw.isBlank()) return DotEnvImportPreview()
+    return try {
+        val pairs = parseDotEnvLines(raw)
+        pairs.forEach { (k, v) ->
+            validateEnvEntry(EnvVarEntry("", k, v, scope = scopeTag))
+            if (autoSecret && isSensitiveEnvKey(k) && v.length > 8192) {
+                throw IllegalArgumentException("敏感值不能超过 8192 字符：$k")
+            }
+        }
+        val existingKeys = existing.filter { it.scope == scopeTag }.mapTo(hashSetOf()) { it.key }
+        val updated = pairs.count { (k, _) -> k in existingKeys }
+        val secretCount = if (autoSecret) pairs.count { (k, _) -> isSensitiveEnvKey(k) } else 0
+        DotEnvImportPreview(
+            total = pairs.size,
+            added = pairs.size - updated,
+            updated = updated,
+            secretCount = secretCount,
+        )
+    } catch (e: Exception) {
+        DotEnvImportPreview(error = e.message ?: "格式无效")
+    }
+}
 
 fun parseDotEnvLines(raw: String): List<Pair<String, String>> {
     require(raw.toByteArray(Charsets.UTF_8).size <= 1024 * 1024 && '\u0000' !in raw) { ".env 内容无效或超过 1 MB" }
@@ -193,7 +457,7 @@ fun encodeDotEnvValue(value: String): String = "\"" + value
 
 fun validateEnvEntry(entry: EnvVarEntry) {
     require(Regex("^[A-Za-z_][A-Za-z0-9_]{0,127}$").matches(entry.key)) { "环境变量名无效" }
-    require(entry.key !in setOf("HOME", "USER", "LOGNAME", "SHELL", "PWD", "SHLVL", "GALIAIS_DELEGATE_SOCKET", "GALIAIS_DELEGATE_TOKEN")) { "${entry.key} 由运行环境管理，不能覆盖" }
+    require(entry.key !in PROTECTED_ENV_KEYS) { "${entry.key} 由运行环境管理，不能覆盖" }
     require(entry.scope == "global" || entry.scope.startsWith("project:/")) { "请选择有效的生效范围" }
     require('\u0000' !in entry.value && entry.scope.none { it in "\r\n\u0000" }) { "环境变量包含无效字符" }
 }
@@ -240,9 +504,6 @@ data class SftpTransfer(
         )
     }
 }
-
-@Immutable
-data class SftpTextDocument(val content: String, val revision: String)
 
 @androidx.compose.runtime.Immutable
 data class SshHostConfig(

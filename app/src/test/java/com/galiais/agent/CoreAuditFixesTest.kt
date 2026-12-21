@@ -261,7 +261,7 @@ class CoreAuditFixesTest {
 
         // Antigravity 统一去掉 CLI 后缀并与 Codex / Claude Code / Pi 同列内置 Agent
         assertEquals("Antigravity", BuiltInAgents.ANTIGRAVITY.name)
-        assertEquals(listOf("codex", "claude", "antigravity", "pi"), BuiltInAgents.ALL.map { it.id })
+        assertEquals(listOf("codex", "claude", "antigravity", "opencode2", "pi", "omp"), BuiltInAgents.ALL.map { it.id })
         assertTrue(BuiltInAgents.ALL.all { it.builtIn })
         assertTrue(BuiltInAgents.ALL.none { it.preinstalled })
         assertEquals(listOf("codex", "claude", "antigravity"), BuiltInAgents.ALL.filter { it.managedCli }.map { it.id })

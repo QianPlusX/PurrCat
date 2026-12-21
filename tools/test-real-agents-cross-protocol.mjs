@@ -12,8 +12,8 @@ const BINS = {
   agy: process.env.TEST_AGY_BIN || "/opt/galiais-codex/usr/lib/chatgpt/resources/agy",
 };
 const PROTOCOLS = ["openai_responses", "openai_chat", "anthropic_messages", "google_gemini"];
-const CANARY = "SOLBRAID_REAL_CANARY_99";
-const CANARY2 = "SOLBRAID_PARALLEL_CANARY_77";
+const CANARY = "GALIAIS_REAL_CANARY_99";
+const CANARY2 = "GALIAIS_PARALLEL_CANARY_77";
 const frame = (data, event) => (event ? `event: ${event}\n` : "") + `data: ${JSON.stringify(data)}\n\n`;
 
 function pickReadTools(protocol, body, agent, p1, p2) {
@@ -275,11 +275,11 @@ async function runCodex(gwPort, gwToken, protocol) {
   const child = spawn(BINS.codex, [
     "app-server", "--listen", "stdio://",
     "-c", 'model="gpt-5.4"',
-    "-c", 'model_provider="solbraid"',
-    "-c", `model_providers.solbraid={name="Solbraid",base_url="${gwUrl}",wire_api="responses",requires_openai_auth=false,env_key="SOLBRAID_GW_TOKEN",request_max_retries=0,stream_max_retries=0}`,
+    "-c", 'model_provider="galiais"',
+    "-c", `model_providers.galiais={name="Galiais",base_url="${gwUrl}",wire_api="responses",requires_openai_auth=false,env_key="GALIAIS_GW_TOKEN",request_max_retries=0,stream_max_retries=0}`,
     "-c", 'history.persistence="none"',
     "-c", "mcp_servers={}",
-  ], {cwd: tmp, env: {...baseEnv, SOLBRAID_GW_TOKEN: gwToken}, stdio: ["pipe", "pipe", "pipe"]});
+  ], {cwd: tmp, env: {...baseEnv, GALIAIS_GW_TOKEN: gwToken}, stdio: ["pipe", "pipe", "pipe"]});
   const rl = createInterface({input: child.stdout});
   const pending = new Map();
   let output = "", stderr = "";
@@ -300,7 +300,7 @@ async function runCodex(gwPort, gwToken, protocol) {
   try {
     await call("initialize", {clientInfo: {name: "e2e", version: "1"}, capabilities: {experimentalApi: true}});
     child.stdin.write(JSON.stringify({jsonrpc: "2.0", method: "initialized", params: {}}) + "\n");
-    const th = await call("thread/start", {cwd: tmp, ephemeral: true, useSearchMcp: false, model: "gpt-5.4", modelProvider: "solbraid", approvalPolicy: "never", sandbox: "danger-full-access"});
+    const th = await call("thread/start", {cwd: tmp, ephemeral: true, useSearchMcp: false, model: "gpt-5.4", modelProvider: "galiais", approvalPolicy: "never", sandbox: "danger-full-access"});
     await call("turn/start", {threadId: th.thread.id, summary: "detailed", input: [{type: "text", text: `Read ${canaryPath}`, text_elements: []}]});
     const completed = await Promise.race([donePromise, new Promise((_, rej) => setTimeout(() => rej(new Error(`codex->${protocol} timeout; stderr=${stderr.slice(-500)}`)), 25000))]);
     assert.equal(completed?.params?.turn?.status, "completed", `codex->${protocol} status=${completed?.params?.turn?.status} out=${output.slice(-600)}`);

@@ -43,7 +43,7 @@ function readManifest(file) {
       !/^[a-f0-9]{64}$/.test(data.magpie?.sha256)) throw new Error('Invalid bundled magpie component');
   if (!Array.isArray(data.runtimeFiles) || !data.runtimeFiles.length || new Set(data.runtimeFiles).size !== data.runtimeFiles.length ||
       data.runtimeFiles.some(name => typeof name !== 'string' || !filename.test(name))) throw new Error('Invalid runtime file list');
-  if (!Array.isArray(data.terminal) || data.terminal.length !== 4 || data.terminal.some(pkg =>
+  if (!Array.isArray(data.terminal) || data.terminal.length < 2 || data.terminal.length > 4 || data.terminal.some(pkg =>
     typeof pkg.name !== 'string' || !version.test(pkg.version) || !filename.test(pkg.archive) || !/^[A-Za-z0-9+/]{86}==$/.test(pkg.sha512) ||
     !pkg.files || Object.values(pkg.files).some(name => !filename.test(name)))) throw new Error('Invalid terminal component list');
   if (!data.native || Object.keys(data.native).sort().join(',') !== 'arm64-v8a,x86_64') throw new Error('Invalid runtime architectures');
@@ -103,19 +103,6 @@ function archiveFiles(archive, stripPrefix) {
   return files;
 }
 
-function sdkFiles(archive, spec, cliVersion) {
-  if (crypto.createHash('sha512').update(archive).digest('base64') !== spec.sha512)
-    throw new Error(`Claude Agent SDK checksum mismatch: ${spec.version}`);
-  const files = archiveFiles(archive, 'package/');
-  for (const required of ['sdk.mjs', 'core.mjs', 'package.json', 'manifest.json', 'LICENSE.md']) {
-    if (!files.has(required)) throw new Error(`Missing SDK component: ${required}`);
-  }
-  const packageInfo = JSON.parse(files.get('package.json').bytes.toString('utf8'));
-  if (packageInfo.version !== spec.version || packageInfo.claudeCodeVersion !== cliVersion)
-    throw new Error('Claude CLI and SDK versions do not match');
-  return files;
-}
-
 function planFiles(archive, spec) {
   if (crypto.createHash('sha256').update(archive).digest('hex') !== spec.sha256) throw new Error('Official Plan checksum mismatch');
   const files = archiveFiles(archive, '');
@@ -139,4 +126,4 @@ function terminalFiles(archive, spec) {
   });
 }
 
-module.exports = {readManifest, resolveNativeSource, digestFile, sdkFiles, planFiles, terminalFiles};
+module.exports = {readManifest, resolveNativeSource, digestFile, planFiles, terminalFiles};

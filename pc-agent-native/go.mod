@@ -1,3 +1,3 @@
-module solbraid/desktop
+module galiais/desktop
 
 go 1.22

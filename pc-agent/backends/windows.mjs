@@ -8,7 +8,7 @@ using System.Text;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-public static class SolbraidWin32 {
+public static class GaliaisWin32 {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
@@ -138,7 +138,7 @@ try { Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes } catch {}
 Add-Type -TypeDefinition @'
 ${WIN32_CSHARP}
 '@ -Language CSharp
-[SolbraidWin32]::InitDpi()
+[GaliaisWin32]::InitDpi()
 while ($true) {
   $line = [Console]::In.ReadLine()
   if ($null -eq $line) { break }
@@ -273,11 +273,11 @@ function runPsJson(bodyScript, payload = {}, timeoutMs = 25_000) {
 }
 
 const WIN32_BOOT = `
-if (-not ('SolbraidWin32' -as [type])) {
+if (-not ('GaliaisWin32' -as [type])) {
   Add-Type -TypeDefinition @'
 ${WIN32_CSHARP}
 '@ -Language CSharp
-  [SolbraidWin32]::InitDpi()
+  [GaliaisWin32]::InitDpi()
 }
 `;
 
@@ -317,7 +317,7 @@ $rx = 0; $ry = 0; $rw = 0; $rh = 0
 if ($payload.region -and $payload.region.width -gt 0 -and $payload.region.height -gt 0) {
   $rx = [int]$payload.region.x; $ry = [int]$payload.region.y; $rw = [int]$payload.region.width; $rh = [int]$payload.region.height
 } elseif ($payload.windowTitle) {
-  $wins = [SolbraidWin32]::ListWindows()
+  $wins = [GaliaisWin32]::ListWindows()
   $hit = $wins | Where-Object { $_.title -like "*$($payload.windowTitle)*" } | Select-Object -First 1
   if (-not $hit) { throw "未找到匹配标题的窗口：$($payload.windowTitle)" }
   $rx = [int]$hit.x; $ry = [int]$hit.y; $rw = [int]$hit.width; $rh = [int]$hit.height
@@ -371,7 +371,7 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 ${WIN32_BOOT}
 $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
 if ($null -eq $focused) { throw '无法读取当前焦点控件' }
-$names = [SolbraidWin32]::ListWindows() | ForEach-Object {
+$names = [GaliaisWin32]::ListWindows() | ForEach-Object {
   $_.process
   if ($_.title -eq 'Credential Manager') { 'credential manager' }
 }
@@ -385,12 +385,12 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 ${WIN32_BOOT}
 $root = $null
 if ($payload.windowTitle) {
-  $wins = [SolbraidWin32]::ListWindows()
+  $wins = [GaliaisWin32]::ListWindows()
   $hit = $wins | Where-Object { $_.title -like "*$($payload.windowTitle)*" } | Select-Object -First 1
   if ($hit) { $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]([long]$hit.hwnd)) }
 }
 if (-not $root) {
-  $fg = [SolbraidWin32]::GetForegroundWindow()
+  $fg = [GaliaisWin32]::GetForegroundWindow()
   if ($fg -ne [IntPtr]::Zero) { $root = [System.Windows.Automation.AutomationElement]::FromHandle($fg) }
 }
 if (-not $root) { $root = [System.Windows.Automation.AutomationElement]::RootElement }
@@ -437,9 +437,9 @@ $clicked = $null
 if ($clickName) {
   $target = $nodes | Where-Object { $_.name -and $_.name.ToLowerInvariant().Contains($clickName) } | Select-Object -First 1
   if ($target) {
-    [SolbraidWin32]::SetCursorPos([int]$target.cx, [int]$target.cy) | Out-Null
-    [SolbraidWin32]::MouseEvent(2, 0)
-    [SolbraidWin32]::MouseEvent(4, 0)
+    [GaliaisWin32]::SetCursorPos([int]$target.cx, [int]$target.cy) | Out-Null
+    [GaliaisWin32]::MouseEvent(2, 0)
+    [GaliaisWin32]::MouseEvent(4, 0)
     $clicked = $target
   }
 }
@@ -452,7 +452,7 @@ export async function windowAction(params = {}) {
   const ps = `
 ${WIN32_BOOT}
 $act = "$($payload.action)".ToLowerInvariant()
-$wins = [SolbraidWin32]::ListWindows()
+$wins = [GaliaisWin32]::ListWindows()
 if ($act -eq 'list' -or $act -eq '') {
   [ordered]@{ ok = $true; count = $wins.Count; windows = @($wins) } | ConvertTo-Json -Compress -Depth 4
   return
@@ -469,18 +469,18 @@ elseif ($payload.title) { $target = $wins | Where-Object { $_.title -like "*$($p
 if (-not $target) { throw "未匹配到目标窗口" }
 $h = [IntPtr]([long]$target.hwnd)
 switch ($act) {
-  'focus'    { if ([SolbraidWin32]::IsIconic($h)) { [SolbraidWin32]::ShowWindow($h, 9) | Out-Null }; [SolbraidWin32]::SetForegroundWindow($h) | Out-Null }
-  'restore'  { [SolbraidWin32]::ShowWindow($h, 9) | Out-Null }
-  'minimize' { [SolbraidWin32]::ShowWindow($h, 6) | Out-Null }
-  'maximize' { [SolbraidWin32]::ShowWindow($h, 3) | Out-Null }
+  'focus'    { if ([GaliaisWin32]::IsIconic($h)) { [GaliaisWin32]::ShowWindow($h, 9) | Out-Null }; [GaliaisWin32]::SetForegroundWindow($h) | Out-Null }
+  'restore'  { [GaliaisWin32]::ShowWindow($h, 9) | Out-Null }
+  'minimize' { [GaliaisWin32]::ShowWindow($h, 6) | Out-Null }
+  'maximize' { [GaliaisWin32]::ShowWindow($h, 3) | Out-Null }
   'move'     {
     $nx = if ($null -ne $payload.x) { [int]$payload.x } else { [int]$target.x }
     $ny = if ($null -ne $payload.y) { [int]$payload.y } else { [int]$target.y }
     $nw = if ($null -ne $payload.width) { [int]$payload.width } else { [int]$target.width }
     $nh = if ($null -ne $payload.height) { [int]$payload.height } else { [int]$target.height }
-    [SolbraidWin32]::MoveWindow($h, $nx, $ny, $nw, $nh, $true) | Out-Null
+    [GaliaisWin32]::MoveWindow($h, $nx, $ny, $nw, $nh, $true) | Out-Null
   }
-  'close'    { [SolbraidWin32]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
+  'close'    { [GaliaisWin32]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
   default    { throw "未知窗口动作：$act" }
 }
 [ordered]@{ ok = $true; action = $act; window = $target } | ConvertTo-Json -Compress -Depth 4
@@ -506,34 +506,34 @@ if ($payload.normalized -eq $true) {
 $ix = [int][Math]::Round($x); $iy = [int][Math]::Round($y)
 $itx = [int][Math]::Round($tx); $ity = [int][Math]::Round($ty)
 $act = "$($payload.action)".ToLowerInvariant()
-if ($null -ne $payload.x -and $null -ne $payload.y) { [SolbraidWin32]::SetCursorPos($ix, $iy) | Out-Null }
+if ($null -ne $payload.x -and $null -ne $payload.y) { [GaliaisWin32]::SetCursorPos($ix, $iy) | Out-Null }
 switch ($act) {
   'move' {}
-  'click' { [SolbraidWin32]::MouseEvent(2, 0); [SolbraidWin32]::MouseEvent(4, 0) }
+  'click' { [GaliaisWin32]::MouseEvent(2, 0); [GaliaisWin32]::MouseEvent(4, 0) }
   'double_click' {
-    [SolbraidWin32]::MouseEvent(2, 0); [SolbraidWin32]::MouseEvent(4, 0)
+    [GaliaisWin32]::MouseEvent(2, 0); [GaliaisWin32]::MouseEvent(4, 0)
     Start-Sleep -Milliseconds 60
-    [SolbraidWin32]::MouseEvent(2, 0); [SolbraidWin32]::MouseEvent(4, 0)
+    [GaliaisWin32]::MouseEvent(2, 0); [GaliaisWin32]::MouseEvent(4, 0)
   }
-  'right_click' { [SolbraidWin32]::MouseEvent(8, 0); [SolbraidWin32]::MouseEvent(16, 0) }
-  'middle_click' { [SolbraidWin32]::MouseEvent(32, 0); [SolbraidWin32]::MouseEvent(64, 0) }
-  'down' { $f = if ($payload.button -eq 'right') { 8 } elseif ($payload.button -eq 'middle') { 32 } else { 2 }; [SolbraidWin32]::MouseEvent($f, 0) }
-  'up' { $f = if ($payload.button -eq 'right') { 16 } elseif ($payload.button -eq 'middle') { 64 } else { 4 }; [SolbraidWin32]::MouseEvent($f, 0) }
+  'right_click' { [GaliaisWin32]::MouseEvent(8, 0); [GaliaisWin32]::MouseEvent(16, 0) }
+  'middle_click' { [GaliaisWin32]::MouseEvent(32, 0); [GaliaisWin32]::MouseEvent(64, 0) }
+  'down' { $f = if ($payload.button -eq 'right') { 8 } elseif ($payload.button -eq 'middle') { 32 } else { 2 }; [GaliaisWin32]::MouseEvent($f, 0) }
+  'up' { $f = if ($payload.button -eq 'right') { 16 } elseif ($payload.button -eq 'middle') { 64 } else { 4 }; [GaliaisWin32]::MouseEvent($f, 0) }
   'drag' {
-    [SolbraidWin32]::MouseEvent(2, 0)
+    [GaliaisWin32]::MouseEvent(2, 0)
     $steps = 12
     $dur = if ($payload.durationMs) { [Math]::Max(80, [Math]::Min(2000, [int]$payload.durationMs)) } else { 240 }
     for ($i = 1; $i -le $steps; $i++) {
       $cx = [int][Math]::Round($ix + ($itx - $ix) * ($i / [double]$steps))
       $cy = [int][Math]::Round($iy + ($ity - $iy) * ($i / [double]$steps))
-      [SolbraidWin32]::SetCursorPos($cx, $cy) | Out-Null
+      [GaliaisWin32]::SetCursorPos($cx, $cy) | Out-Null
       Start-Sleep -Milliseconds ([int]($dur / $steps))
     }
-    [SolbraidWin32]::MouseEvent(4, 0)
+    [GaliaisWin32]::MouseEvent(4, 0)
   }
   'scroll' {
     $dy = if ($null -ne $payload.deltaY) { [int]$payload.deltaY } else { -240 }
-    [SolbraidWin32]::MouseEvent(0x0800, [BitConverter]::ToUInt32([BitConverter]::GetBytes($dy), 0))
+    [GaliaisWin32]::MouseEvent(0x0800, [BitConverter]::ToUInt32([BitConverter]::GetBytes($dy), 0))
   }
   default { throw "未知鼠标动作：$act" }
 }
@@ -555,16 +555,16 @@ export async function keyboardAction(params = {}) {
 ${WIN32_BOOT}
 $act = "$($payload.action)".ToLowerInvariant()
 if ($act -eq 'type') {
-  [SolbraidWin32]::SendUnicodeText("$($payload.text)")
+  [GaliaisWin32]::SendUnicodeText("$($payload.text)")
   if ($payload.pressEnter -eq $true) {
-    [SolbraidWin32]::SendVk(0x0D, $false); [SolbraidWin32]::SendVk(0x0D, $true)
+    [GaliaisWin32]::SendVk(0x0D, $false); [GaliaisWin32]::SendVk(0x0D, $true)
   }
 } elseif ($act -eq 'key') {
   $vk = [uint16]$payload.vks[0]
-  [SolbraidWin32]::SendVk($vk, $false); [SolbraidWin32]::SendVk($vk, $true)
+  [GaliaisWin32]::SendVk($vk, $false); [GaliaisWin32]::SendVk($vk, $true)
 } elseif ($act -eq 'hotkey') {
-  foreach ($vk in $payload.vks) { [SolbraidWin32]::SendVk([uint16]$vk, $false); Start-Sleep -Milliseconds 15 }
-  for ($i = $payload.vks.Count - 1; $i -ge 0; $i--) { [SolbraidWin32]::SendVk([uint16]$payload.vks[$i], $true); Start-Sleep -Milliseconds 15 }
+  foreach ($vk in $payload.vks) { [GaliaisWin32]::SendVk([uint16]$vk, $false); Start-Sleep -Milliseconds 15 }
+  for ($i = $payload.vks.Count - 1; $i -ge 0; $i--) { [GaliaisWin32]::SendVk([uint16]$payload.vks[$i], $true); Start-Sleep -Milliseconds 15 }
 } else { throw "未知键盘动作：$act" }
 [ordered]@{ ok = $true; action = $act } | ConvertTo-Json -Compress
 `;
@@ -622,16 +622,16 @@ $disks = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null }
 ${WIN32_BOOT}
 $act = "$($payload.action)".ToLowerInvariant()
 if ($act -eq 'mute') {
-  [SolbraidWin32]::SendVk(0xAD, $false); [SolbraidWin32]::SendVk(0xAD, $true)
+  [GaliaisWin32]::SendVk(0xAD, $false); [GaliaisWin32]::SendVk(0xAD, $true)
   [ordered]@{ ok = $true; action = 'mute_toggled' } | ConvertTo-Json -Compress
 } elseif ($act -eq 'volume') {
   $lvl = [Math]::Max(0, [Math]::Min(100, [int]$payload.level))
-  for ($i = 0; $i -lt 50; $i++) { [SolbraidWin32]::SendVk(0xAE, $false); [SolbraidWin32]::SendVk(0xAE, $true) }
+  for ($i = 0; $i -lt 50; $i++) { [GaliaisWin32]::SendVk(0xAE, $false); [GaliaisWin32]::SendVk(0xAE, $true) }
   $steps = [int][Math]::Round($lvl / 2)
-  for ($i = 0; $i -lt $steps; $i++) { [SolbraidWin32]::SendVk(0xAF, $false); [SolbraidWin32]::SendVk(0xAF, $true) }
+  for ($i = 0; $i -lt $steps; $i++) { [GaliaisWin32]::SendVk(0xAF, $false); [GaliaisWin32]::SendVk(0xAF, $true) }
   [ordered]@{ ok = $true; level = $lvl } | ConvertTo-Json -Compress
 } elseif ($act -eq 'lock') {
-  [SolbraidWin32]::LockWorkStation() | Out-Null
+  [GaliaisWin32]::LockWorkStation() | Out-Null
   [ordered]@{ ok = $true; action = 'lock' } | ConvertTo-Json -Compress
 } elseif ($act -eq 'sleep') {
   Add-Type -AssemblyName System.Windows.Forms

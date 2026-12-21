@@ -95,14 +95,23 @@ class MobileServerService : Service() {
     private fun notification(text: String): Notification {
         val stop = PendingIntent.getService(this, 0, Intent(this, MobileServerService::class.java).setAction(STOP_ALL),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val openApp = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }?.let { launchIntent ->
+            PendingIntent.getActivity(this, 1, launchIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        }
         val icon = if (usesYarnIcons) R.drawable.sol_yarn_notif_runtime else android.R.drawable.stat_notify_sync
         return Notification.Builder(this, CHANNEL).setSmallIcon(icon)
             .setContentTitle("$APP_NAME 移动服务器").setContentText(text).setOngoing(true)
-            .setOnlyAlertOnce(true).setShowWhen(false).addAction(Notification.Action.Builder(null, "停止服务", stop).build()).build()
+            .setOnlyAlertOnce(true).setShowWhen(false)
+            .apply { if (openApp != null) setContentIntent(openApp) }
+            .addAction(Notification.Action.Builder(null, "停止服务", stop).build()).build()
     }
     private fun render(state: MobileServerSnapshot) {
-        val active = listOfNotNull(if (state.mcpRunning) "MCP · ${state.mcpPort}" else null,
-            if (state.webRunning) "Web · ${state.webPort} · ${state.devices.size} 台设备" else null)
+        val active = listOfNotNull(
+            if (state.mcpRunning) "MCP · ${state.mcpPort}" else null,
+            if (state.webRunning) "Web · ${state.webPort} · ${state.devices.size} 台设备${if (state.quickTransfers.isNotEmpty()) " · ${state.quickTransfers.size} 分享" else ""}" else null,
+        )
         notifications.notify(NOTIFICATION, notification(active.joinToString("    ").ifEmpty { "准备中" }))
         if (active.isNotEmpty() && state.keepAliveBall && Settings.canDrawOverlays(this)) showBall() else hideBall()
     }

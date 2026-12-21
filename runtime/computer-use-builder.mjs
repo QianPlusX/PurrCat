@@ -1,4 +1,4 @@
-// Solbraid Computer Use 三端原生程序交叉编译、SSH 自动远程部署与局域网发现引擎（兼容 Root chroot 与免 Root PRoot）
+// Galiais Computer Use 三端原生程序交叉编译、SSH 自动远程部署与局域网发现引擎（兼容 Root chroot 与免 Root PRoot）
 import fs from "node:fs/promises";
 import fss from "node:fs";
 import os from "node:os";
@@ -53,7 +53,7 @@ async function matchesBuild(meta, file, stat, t, sourceHash, tc, inputs) {
 }
 
 function goBinaryFilename(t) {
-  return `solbraid-desktop-${t.os}-${t.arch}${t.ext}`;
+  return `galiais-desktop-${t.os}-${t.arch}${t.ext}`;
 }
 
 async function computeSourceHash(srcDir) {
@@ -268,7 +268,7 @@ export async function buildNativeAgent({home, os: targetOs, arch: targetArch, al
   return {ok: true, results};
 }
 
-/** 局域网 UDP 广播扫描（:29841）自动发现运行中的 Solbraid 原生桌面代理。 */
+/** 局域网 UDP 广播扫描（:29841）自动发现运行中的 Galiais 原生桌面代理。 */
 export async function discoverLanDesktops({timeoutMs = 1600, port = 29841} = {}) {
   const targets = new Set(["255.255.255.255"]);
   for (const list of Object.values(os.networkInterfaces() || {})) {
@@ -294,7 +294,7 @@ export async function discoverLanDesktops({timeoutMs = 1600, port = 29841} = {})
     sock.on("message", (msg, rinfo) => {
       try {
         const obj = JSON.parse(msg.toString("utf8"));
-        if (obj?.magic !== "SOLBRAID_DESKTOP_V1") return;
+        if (obj?.magic !== "GALIAIS_DESKTOP_V1") return;
         const key = `${rinfo.address}:${obj.port || 29840}`;
         found.set(key, {
           address: rinfo.address,
@@ -315,7 +315,7 @@ export async function discoverLanDesktops({timeoutMs = 1600, port = 29841} = {})
     });
     sock.bind(0, () => {
       try { sock.setBroadcast(true); } catch {}
-      const probe = Buffer.from("SOLBRAID_DISCOVER_V1", "utf8");
+      const probe = Buffer.from("GALIAIS_DISCOVER_V1", "utf8");
       for (const ip of targets) {
         sock.send(probe, 0, probe.length, port, ip, () => {});
       }
@@ -426,23 +426,23 @@ export async function deployNativeOverSsh({
 
   const token = randomBytes(32).toString("hex");
   const listenHost = safeTransport === "ssh" ? "127.0.0.1" : "0.0.0.0";
-  const remoteBinName = remoteOs === "windows" ? "solbraid-desktop.exe" : "solbraid-desktop";
+  const remoteBinName = remoteOs === "windows" ? "galiais-desktop.exe" : "galiais-desktop";
 
   onProgress({stage: "upload", percent: 65, message: `正在向 ${alias} 上传原生程序 · ${(artifact.size / 1048576).toFixed(2)} MB`});
   let pairInfo = {};
   if (remoteOs === "windows") {
     await execFileAsync("ssh", [
       ...sshCommon, "--", alias,
-      `powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path '$HOME\\.solbraid-pc-agent\\bin' | Out-Null; schtasks.exe /End /TN SolbraidDesktopAgent 2>$null | Out-Null; Stop-Process -Name solbraid-desktop -Force -ErrorAction SilentlyContinue"`,
+      `powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path '$HOME\\.galiais-pc-agent\\bin' | Out-Null; schtasks.exe /End /TN GaliaisDesktopAgent 2>$null | Out-Null; Stop-Process -Name galiais-desktop -Force -ErrorAction SilentlyContinue"`,
     ], {timeout: 25_000});
-    await execFileAsync("scp", [...sshCommon, "--", artifact.path, `${alias}:.solbraid-pc-agent/bin/${remoteBinName}`], {timeout: 120_000});
+    await execFileAsync("scp", [...sshCommon, "--", artifact.path, `${alias}:.galiais-pc-agent/bin/${remoteBinName}`], {timeout: 120_000});
     onProgress({stage: "install", percent: 82, message: "正在 Windows 端安全写入令牌并启动原生守护程序…"});
     const tlsPsArg = autoTls ? ",'--auto-tls'" : "";
     const tlsCliFlag = autoTls ? "--auto-tls" : "";
     const startBlock = installService
-      ? `& $exe --host '${listenHost}' --port ${safePort} --permission '${safePerm}' ${tlsCliFlag} --install-service | Out-Null; schtasks.exe /Run /TN SolbraidDesktopAgent 2>$null | Out-Null; if ($LASTEXITCODE -ne 0) { Start-Process -FilePath $exe -ArgumentList @('--host','${listenHost}','--port','${safePort}','--permission','${safePerm}','--tray'${tlsPsArg}) -WindowStyle Hidden }`
+      ? `& $exe --host '${listenHost}' --port ${safePort} --permission '${safePerm}' ${tlsCliFlag} --install-service | Out-Null; schtasks.exe /Run /TN GaliaisDesktopAgent 2>$null | Out-Null; if ($LASTEXITCODE -ne 0) { Start-Process -FilePath $exe -ArgumentList @('--host','${listenHost}','--port','${safePort}','--permission','${safePerm}','--tray'${tlsPsArg}) -WindowStyle Hidden }`
       : `Start-Process -FilePath $exe -ArgumentList @('--host','${listenHost}','--port','${safePort}','--permission','${safePerm}','--tray'${tlsPsArg}) -WindowStyle Hidden`;
-    const psStart = `$exe = Join-Path $HOME '.solbraid-pc-agent\\bin\\solbraid-desktop.exe'; $pair = ($input | & $exe --host '${listenHost}' --port ${safePort} --token-stdin --permission '${safePerm}' ${tlsCliFlag} --print-pair-json); ${startBlock}; Write-Output $pair`;
+    const psStart = `$exe = Join-Path $HOME '.galiais-pc-agent\\bin\\galiais-desktop.exe'; $pair = ($input | & $exe --host '${listenHost}' --port ${safePort} --token-stdin --permission '${safePerm}' ${tlsCliFlag} --print-pair-json); ${startBlock}; Write-Output $pair`;
     const {stdout: pairOut} = await execFileWithStdin(
       "ssh",
       [...sshCommon, "--", alias, `powershell -NoProfile -Command "${psStart.replace(/"/g, '\\"')}"`],
@@ -452,20 +452,20 @@ export async function deployNativeOverSsh({
     pairInfo = parseLastJsonLine(pairOut);
   } else {
     const preStop = [
-      "mkdir -p ~/.solbraid-pc-agent/bin",
-      "systemctl --user stop solbraid-desktop.service >/dev/null 2>&1 || true",
-      'launchctl unload "$HOME/Library/LaunchAgents/com.galiais.solbraid.desktop.plist" >/dev/null 2>&1 || true',
-      "pkill -x solbraid-desktop >/dev/null 2>&1 || true",
+      "mkdir -p ~/.galiais-pc-agent/bin",
+      "systemctl --user stop galiais-desktop.service >/dev/null 2>&1 || true",
+      'launchctl unload "$HOME/Library/LaunchAgents/com.galiais.desktop.plist" >/dev/null 2>&1 || true',
+      "pkill -x galiais-desktop >/dev/null 2>&1 || true",
       "sleep 0.3",
     ].join("; ");
     await execFileAsync("ssh", [...sshCommon, "--", alias, preStop], {timeout: 20_000});
-    await execFileAsync("scp", [...sshCommon, "--", artifact.path, `${alias}:~/.solbraid-pc-agent/bin/${remoteBinName}`], {timeout: 120_000});
+    await execFileAsync("scp", [...sshCommon, "--", artifact.path, `${alias}:~/.galiais-pc-agent/bin/${remoteBinName}`], {timeout: 120_000});
     onProgress({stage: "install", percent: 82, message: `正在 ${remoteOs} 端安全配置并启动原生守护程序…`});
     const tlsFlag = autoTls ? "--auto-tls" : "";
     const launchCmd = installService
-      ? `if ! "$BIN" --host '${listenHost}' --port ${safePort} --permission '${safePerm}' ${tlsFlag} --install-service </dev/null >/dev/null 2>&1; then nohup "$BIN" --host '${listenHost}' --port ${safePort} --permission '${safePerm}' ${tlsFlag} >"$HOME/.solbraid-pc-agent/agent.log" 2>&1 </dev/null & fi`
-      : `nohup "$BIN" --host '${listenHost}' --port ${safePort} --permission '${safePerm}' ${tlsFlag} >"$HOME/.solbraid-pc-agent/agent.log" 2>&1 </dev/null &`;
-    const shStart = `BIN="$HOME/.solbraid-pc-agent/bin/${remoteBinName}"; chmod 755 "$BIN"; PAIR=$("$BIN" --host '${listenHost}' --port ${safePort} --token-stdin --permission '${safePerm}' ${tlsFlag} --print-pair-json); ${launchCmd}; sleep 1; echo "$PAIR"`;
+      ? `if ! "$BIN" --host '${listenHost}' --port ${safePort} --permission '${safePerm}' ${tlsFlag} --install-service </dev/null >/dev/null 2>&1; then nohup "$BIN" --host '${listenHost}' --port ${safePort} --permission '${safePerm}' ${tlsFlag} >"$HOME/.galiais-pc-agent/agent.log" 2>&1 </dev/null & fi`
+      : `nohup "$BIN" --host '${listenHost}' --port ${safePort} --permission '${safePerm}' ${tlsFlag} >"$HOME/.galiais-pc-agent/agent.log" 2>&1 </dev/null &`;
+    const shStart = `BIN="$HOME/.galiais-pc-agent/bin/${remoteBinName}"; chmod 755 "$BIN"; PAIR=$("$BIN" --host '${listenHost}' --port ${safePort} --token-stdin --permission '${safePerm}' ${tlsFlag} --print-pair-json); ${launchCmd}; sleep 1; echo "$PAIR"`;
     const {stdout: pairOut} = await execFileWithStdin(
       "ssh",
       [...sshCommon, "--", alias, shStart],

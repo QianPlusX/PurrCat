@@ -107,6 +107,7 @@ import com.galiais.agent.ui.GaliaisMenuRow
 import com.galiais.agent.ui.GaliaisSheet
 import com.galiais.agent.ui.HeaderDivider
 import com.galiais.agent.ui.HeaderProgressSlot
+import com.galiais.agent.ui.InWindowModalHost
 import com.galiais.agent.ui.MenuDivider
 import com.galiais.agent.ui.Mono
 import com.galiais.agent.ui.PrimaryPillButton
@@ -117,6 +118,7 @@ import com.galiais.agent.ui.SyncFullscreenDialogWindow
 import com.galiais.agent.ui.SyntaxHighlight
 import com.galiais.agent.ui.TagPill
 import com.galiais.agent.ui.galiaisTextFieldColors
+import com.galiais.agent.ui.nextModalLayerOrder
 import com.galiais.agent.ui.visualArtifactKindForFile
 import com.galiais.agent.ui.validateFileSearchRegex
 import kotlinx.coroutines.CancellationException
@@ -828,6 +830,7 @@ fun CodeEditorDialog(
     }
 
     val requestClose = { requestDiscardingEdits(onDismiss) }
+    val dialogOrder = remember { nextModalLayerOrder() }
 
     Dialog(
         onDismissRequest = requestClose,
@@ -838,6 +841,7 @@ fun CodeEditorDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow()
         Surface(color = G.canvas, modifier = Modifier.fillMaxSize()) {
             val editorLayout = Modifier
@@ -966,13 +970,19 @@ fun CodeEditorDialog(
                                     if (lang == "json") {
                                         GaliaisMenuRow("格式化 JSON", icon = GaliaisIcons.Code, onClick = {
                                             showEditorMenu = false
-                                            val t = field.text.trim()
-                                            val formatted = runCatching {
-                                                if (t.startsWith("[")) JSONArray(t).toString(2) else JSONObject(t).toString(2)
-                                            }.getOrElse { e -> error = "JSON 语法错误：${e.message}"; null }
-                                            if (formatted != null) {
-                                                error = null
-                                                applyEdit(TextFieldValue(formatted), forcePushUndo = true)
+                                            val raw = field.text.trim()
+                                            scope.launch {
+                                                val result = withContext(Dispatchers.Default) {
+                                                    runCatching {
+                                                        if (raw.startsWith("[")) JSONArray(raw).toString(2) else JSONObject(raw).toString(2)
+                                                    }
+                                                }
+                                                result.onSuccess { formatted ->
+                                                    error = null
+                                                    applyEdit(TextFieldValue(formatted), forcePushUndo = true)
+                                                }.onFailure { e ->
+                                                    error = "JSON 语法错误：${e.message}"
+                                                }
                                             }
                                         })
                                     } else if (lang == "xml") {
@@ -1528,13 +1538,24 @@ fun CodeEditorDialog(
 
                 // 底部状态栏（行:列 · 编码 · 换行符 · 语言）
                 HeaderDivider()
-                val cursorInfo = remember(field.text, field.selection) {
-                    val pos = field.selection.start.coerceIn(0, field.text.length)
-                    val prefix = field.text.substring(0, pos)
-                    val line = prefix.count { it == '\n' } + 1
-                    val col = pos - prefix.lastIndexOf('\n')
-                    val total = field.text.count { it == '\n' } + 1
-                    "L$line:C$col · $total 行"
+                var cursorInfo by remember { mutableStateOf("L1:C1 · 1 行") }
+                LaunchedEffect(field.text, field.selection, largeFileMode) {
+                    if (largeFileMode) return@LaunchedEffect
+                    val text = field.text
+                    val pos = field.selection.start.coerceIn(0, text.length)
+                    cursorInfo = withContext(Dispatchers.Default) {
+                        var line = 1
+                        var lastNl = -1
+                        var total = 1
+                        for (i in 0 until text.length) {
+                            if (text[i] == '\n') {
+                                total++
+                                if (i < pos) { line++; lastNl = i }
+                            }
+                        }
+                        val col = pos - lastNl
+                        "L$line:C$col · $total 行"
+                    }
                 }
                 SolActionStrip(
                     modifier = Modifier.background(G.surfaceSubtle).padding(horizontal = 12.dp),
@@ -1562,6 +1583,7 @@ fun CodeEditorDialog(
                     Text((lang ?: "text").uppercase(), style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
                 }
             }
+        }
         }
     }
 

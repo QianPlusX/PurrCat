@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -7,6 +9,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -23,7 +26,6 @@ import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationSummary
-import com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID
 import com.galiais.agent.engine.DEFAULT_WORKSPACE
 import com.galiais.agent.engine.SessionCopyMode
 import com.galiais.agent.engine.SessionCopyRequest
@@ -39,9 +41,11 @@ fun SessionCopyDialog(
 ) {
     val settings by app.settings.state.collectAsState()
     val scope = rememberCoroutineScope()
-    val allTargets = remember(settings.agentProfiles) { AgentCatalog.all() }
+    val allTargets = remember(settings.agentProfiles) {
+        AgentCatalog.all().filter { AgentCatalog.baseEngineOf(it.id) in setOf("codex", "claude", "antigravity", "pi") }
+    }
     val sourceBase = remember(source.key.engine.id) { AgentCatalog.baseEngineOf(source.key.engine.id) }
-    val sourceEnvId = remember(source.key.route) { app.settings.conversationLinuxEnvId(source.key.route) }
+    val sourceEnvId = app.settings.conversationLinuxEnvId(source.key.route)
     val sourceEnvName = remember(sourceEnvId, settings.linuxEnvs) {
         settings.linuxEnvs.firstOrNull { it.id == sourceEnvId }?.name ?: sourceEnvId
     }
@@ -50,15 +54,15 @@ fun SessionCopyDialog(
         mutableStateOf(allTargets.firstOrNull { it.id != source.key.engine.id }?.id ?: source.key.engine.id)
     }
     val targetBase = remember(targetAgentId, settings.agentProfiles) { AgentCatalog.baseEngineOf(targetAgentId) }
-    val sameBaseEngine = sourceBase == targetBase
+    val supportsNative = sourceBase == targetBase && sourceBase in setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp")
 
     // 按目标 Agent 重置：切回同引擎时恢复原生忠实复制，避免残留跨引擎的上下文桥接模式。
-    var selectedMode by remember(targetAgentId) {
-        mutableStateOf(if (sameBaseEngine) SessionCopyMode.NATIVE_FIDELITY else SessionCopyMode.CONTEXT_BRIDGE)
+    var selectedMode by remember(supportsNative) {
+        mutableStateOf(if (supportsNative) SessionCopyMode.NATIVE_FIDELITY else SessionCopyMode.CONTEXT_BRIDGE)
     }
-    var targetLinuxEnvId by remember(targetAgentId) {
+    var targetLinuxEnvId by remember(targetAgentId, settings.linuxEnvs, settings.agentProfiles) {
         val prof = settings.agentProfiles.firstOrNull { it.id == targetAgentId }
-        mutableStateOf(prof?.defaultLinuxEnvId ?: DEFAULT_LINUX_ENV_ID)
+        mutableStateOf(prof?.defaultLinuxEnvId ?: settings.defaultLinuxEnv().id)
     }
     var targetCwd by remember { mutableStateOf(source.cwd ?: DEFAULT_WORKSPACE) }
     var targetTitle by remember { mutableStateOf("${source.title.take(40)} 副本") }
@@ -68,13 +72,13 @@ fun SessionCopyDialog(
 
     GaliaisSheetScaffold(
         title = "复制会话到其他环境",
-        subtitle = "原会话保持只读，不受任何修改",
+        subtitle = "复制不会修改原会话",
         onDismiss = { if (!busy) onDismiss() },
         footer = {
             SecondaryPillButton("取消", enabled = !busy, onClick = onDismiss)
             PrimaryPillButton(
                 text = if (busy) "正在复制…" else "复制并打开",
-                enabled = !busy,
+                enabled = !busy && allTargets.any { it.id == targetAgentId },
                 modifier = Modifier.weight(1f),
                 onClick = {
                     busy = true
@@ -154,36 +158,36 @@ fun SessionCopyDialog(
         SectionLabel("复制方式")
         CrispCard(padding = PaddingValues(0.dp)) {
             SessionCopyMode.entries.forEachIndexed { idx, mode ->
-                val enabled = mode != SessionCopyMode.NATIVE_FIDELITY || sameBaseEngine
+                val enabled = mode != SessionCopyMode.NATIVE_FIDELITY || supportsNative
                 val active = selectedMode == mode
-                CrispCard(
-                    onClick = if (enabled) ({ selectedMode = mode }) else null,
-                    background = if (active) G.accentContainer.copy(alpha = 0.42f) else G.surface,
-                    borderColor = if (active) G.accent else G.border.copy(alpha = 0f),
-                    padding = PaddingValues(12.dp),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (active) G.accentContainer.copy(alpha = 0.42f) else G.surface)
+                        .then(if (enabled) Modifier.clickable { selectedMode = mode } else Modifier)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                mode.label,
-                                style = SolTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (enabled) G.ink else G.inkSubtle,
-                            )
-                            if (!enabled) {
-                                TagPill("跨引擎不可用", fg = G.inkSubtle, bg = G.surfaceSubtle)
-                            } else if (active) {
-                                TagPill("已选择", fg = G.accent, bg = G.accentContainer)
-                            }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            mode.label,
+                            style = SolTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (enabled) G.ink else G.inkSubtle,
+                        )
+                        if (!enabled) {
+                            TagPill("当前组合不可用", fg = G.inkSubtle, bg = G.surfaceSubtle)
+                        } else if (active) {
+                            TagPill("已选择", fg = G.accent, bg = G.accentContainer)
                         }
-                        Text(mode.description, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                     }
+                    Text(mode.description, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 }
-                if (idx == 0) Hairline()
+                if (idx < SessionCopyMode.entries.lastIndex) Hairline()
             }
         }
 

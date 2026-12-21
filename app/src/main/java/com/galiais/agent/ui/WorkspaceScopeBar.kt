@@ -32,15 +32,15 @@ import com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER
 internal data class WorkspaceScopeOption(val id: String, val label: String, val subtitle: String = "")
 
 internal fun buildWorkspaceScopeOptions(settings: SettingsState): List<WorkspaceScopeOption> = buildList {
-    add(WorkspaceScopeOption("all", "全部", "展示默认基础层、全部克隆分身与 Linux 环境"))
-    add(WorkspaceScopeOption("base", "默认", "仅展示受保护的默认三 Agent"))
+    add(WorkspaceScopeOption("all", "全部", "显示所有会话"))
+    add(WorkspaceScopeOption("base", "内置", "仅显示内置 Agent"))
     val groups = settings.agentProfiles.map { it.groupName.trim() }.filter { it.isNotEmpty() }.distinct()
     groups.forEach { grp ->
         val count = settings.agentProfiles.count { it.groupName.trim() == grp }
-        add(WorkspaceScopeOption("group:$grp", grp, "包含 $count 个克隆分身"))
+        add(WorkspaceScopeOption("group:$grp", grp, "$count 个分身"))
     }
     settings.agentProfiles.forEach { prof ->
-        add(WorkspaceScopeOption("profile:${prof.id}", prof.name, "独立克隆分身"))
+        add(WorkspaceScopeOption("profile:${prof.id}", prof.name, "Agent 分身"))
     }
     if (settings.linuxEnvs.size > 1) {
         settings.linuxEnvs.forEach { env ->
@@ -75,11 +75,7 @@ internal fun filterSummariesByWorkspaceScope(
     }
 }
 
-/**
- * 双套主界面多环境 / 克隆切换控件（用户可在设置自由切换，也可点击右侧图标瞬时切换样式）：
- * - 模式 1（pills，默认）：会话顶部水平筛选胶囊 + 一键专注锁定；
- * - 模式 2（switcher）：顶部全局环境上下文切换器（下拉单选，强视觉隔离非当前环境的会话）。
- */
+/** 按分身、分组或 Linux 环境筛选会话。 */
 @Composable
 internal fun WorkspaceScopeSelectorBar(
     settings: SettingsState,
@@ -116,7 +112,7 @@ internal fun WorkspaceScopeSelectorBar(
                         SolIcon(GaliaisIcons.Layers, contentDescription = null, tint = G.accent, modifier = Modifier.size(16.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
-                                "当前环境：${activeOpt.label}",
+                                "会话筛选 · ${activeOpt.label}",
                                 style = SolTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 color = G.ink,
@@ -151,7 +147,7 @@ internal fun WorkspaceScopeSelectorBar(
                 onClick = { appSettings.setWorkspaceUiMode(WORKSPACE_UI_MODE_PILLS) },
                 modifier = Modifier.size(34.dp),
             ) {
-                SolIcon(GaliaisIcons.Filter, contentDescription = "切到筛选胶囊模式", tint = G.inkMuted, modifier = Modifier.size(17.dp))
+                SolIcon(GaliaisIcons.Filter, contentDescription = "改用标签栏筛选", tint = G.inkMuted, modifier = Modifier.size(17.dp))
             }
         }
     } else {
@@ -176,7 +172,7 @@ internal fun WorkspaceScopeSelectorBar(
                 onClick = { appSettings.setWorkspaceUiMode(WORKSPACE_UI_MODE_SWITCHER) },
                 modifier = Modifier.padding(end = 6.dp).size(32.dp),
             ) {
-                SolIcon(GaliaisIcons.Layers, contentDescription = "切到顶部全局环境切换器模式", tint = G.inkMuted, modifier = Modifier.size(16.dp))
+                SolIcon(GaliaisIcons.Layers, contentDescription = "改用下拉菜单筛选", tint = G.inkMuted, modifier = Modifier.size(16.dp))
             }
         }
     }

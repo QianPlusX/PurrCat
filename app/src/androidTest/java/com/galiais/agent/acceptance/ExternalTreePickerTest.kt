@@ -141,6 +141,7 @@ class ExternalTreePickerTest {
             clickText("挂载外部目录")
             compose.waitForIdle()
             check(requests == 1 && fm.activeTab == origin && fm.mountedSafTrees.value == previous)
+            inst.requireMainImeIdle()
             clickIcon("更多工具")
             clickText("挂载外部目录")
             check(requests == 2)
@@ -149,6 +150,7 @@ class ExternalTreePickerTest {
                     it.root?.takeIf { node -> node.packageName.toString() in setOf("com.android.documentsui", "com.google.android.documentsui") }
                 }
             suspend fun clickExactFolderButton(confirm: Boolean) {
+                inst.requireMainImeIdle()
                 repeat(35) {
                     delay(200)
                     val root = pickerRoot() ?: return@repeat

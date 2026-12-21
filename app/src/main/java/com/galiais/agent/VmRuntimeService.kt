@@ -23,11 +23,11 @@ import android.os.Looper
 import android.os.PowerManager
 import android.system.Os
 import com.galiais.agent.engine.Decision
+import com.galiais.agent.engine.nativeProfileMuxChannel
 import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.island.DynamicIslandNotificationAdapter
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.RUNTIME_MODE_ROOT
-import com.galiais.agent.engine.runtimeSelfHealWanted
 import com.galiais.agent.engine.WorkspaceArchive
 import org.json.JSONObject
 import java.io.File
@@ -38,6 +38,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import com.galiais.sol.SolAction
+import com.galiais.sol.SolOperation
+import com.galiais.sol.SolPhase
+import com.galiais.sol.SolRequestGate
+import com.galiais.sol.SolRuntime
+import com.galiais.sol.SolTokens
 
 /**
  * 本地运行环境前台服务（支持 Root 原生 chroot 优先 + 免 Root PRoot 双模式，含实时配置进度上报）。
@@ -57,22 +63,55 @@ class VmRuntimeService : Service() {
         const val EXTRA_DELETE_CACHE = "deleteCache"
         const val EXTRA_RESTART = "restart"
         const val EXTRA_MODE = "mode"
+        const val EXTRA_FORCE_STOP = "forceStop"
         const val EXTRA_RESTART_UPDATED_RUNTIME = "restartUpdatedRuntime"
         const val EXTRA_ENGINE = "engine"
         const val EXTRA_CONVERSATION_ID = "approvalConversationId"
         const val EXTRA_REQ_ID = "reqId"
+        const val EXTRA_APPROVAL_INSTANCE = "approvalInstance"
         const val OP_RESET_VM = "reset-vm"
         const val OP_DELETE_ALL = "delete-all"
         const val OP_RESTORE_LEGACY = "restore-legacy-backup"
         const val APPROVAL_CHANNEL = "agent-approvals"
         const val APPROVAL_NOTIFICATION = 3
-        private const val CHANNEL = "linux-runtime"
+        internal const val CHANNEL = "linux-runtime"
         private const val NOTIFICATION = 2
         private const val RUNTIME_ASSETS = "galiais/runtime"
         private const val MAXIMUM_EVENTS = 8192
         private const val MAXIMUM_EVENT_BYTES = 16 * 1024 * 1024
         private const val GUEST_NODE = "/opt/galiais-codex/usr/lib/chatgpt/resources/node"
         private const val GUEST_MUX = "/opt/galiais-codex/android/guest-mux.mjs"
+        internal const val EXTRA_SURFACE_REVISION = "runtimeRevision"
+        private val surfaceIds = AtomicLong(System.nanoTime())
+
+        /** Tile and notification callbacks arrive on the main thread. Never toggle a newer runtime. */
+        internal fun surfaceAction(revision: Long, command: String) {
+            val service = activeInstance ?: return
+            if (service.destroyed.get() || service.stopping.get() || service.maintaining ||
+                service.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false) return
+            val phase = SolPhase.of(service.state)
+            val permitted = when (command) {
+                START -> phase.action == SolAction.START && !service.busy
+                STOP -> phase.action == SolAction.STOP
+                EXIT_STANDBY -> phase == SolPhase.STANDBY
+                else -> false
+            }
+            if (!permitted || revision != service.surfaceRevision ||
+                !service.surfaceRequests.claim(revision, android.os.SystemClock.elapsedRealtime())) return
+            try {
+                when (command) {
+                    START -> service.startForegroundService(Intent(service, VmRuntimeService::class.java)
+                        .setAction(START).putExtra(EXTRA_SURFACE_REVISION, revision))
+                    STOP -> service.requestStop()
+                    EXIT_STANDBY -> service.requestExitStandby()
+                }
+            } catch (error: RuntimeException) {
+                service.surfaceRequests.failed(revision)
+                android.util.Log.w("GALIAIS", "系统入口未能执行运行操作", error)
+                android.widget.Toast.makeText(service, "请打开应用重试", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+
         @Volatile private var activeInstance: VmRuntimeService? = null
 
         /** 只更新仍在显示的运行通知，保留当前进度、操作和唤醒提示。 */
@@ -134,6 +173,9 @@ class VmRuntimeService : Service() {
             val stepTotal: Int,
             val stepLabel: String,
             val firstTimeSetup: Boolean,
+            val operation: SolOperation?,
+            val revision: Long,
+            val serial: Long,
         ) : RuntimePacket {
             override val approxBytes: Int get() = 256
         }
@@ -146,15 +188,19 @@ class VmRuntimeService : Service() {
     }
 
     inner class LocalBinder : Binder() { val runtime: VmRuntimeService get() = this@VmRuntimeService }
-    private val worker = Executors.newSingleThreadExecutor()
+    internal val worker = Executors.newSingleThreadExecutor()
     private val hardeningExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "solbraid-root-harden").apply { isDaemon = true }
+        Thread(r, "galiais-root-harden").apply { isDaemon = true }
     }
-    private val main = Handler(Looper.getMainLooper())
+    internal val main = Handler(Looper.getMainLooper())
     private val cancelled = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
     private val exitStandbyRequested = AtomicBoolean(false)
-    private val destroyed = AtomicBoolean(false)
+    internal val destroyed = AtomicBoolean(false)
+    private val surfaceRequests = SolRequestGate()
+    @Volatile internal var surfaceRevision = surfaceIds.incrementAndGet()
+    @Volatile internal var surfaceOperation: SolOperation? = null
+    private var snapshotSerial = 0L
     private val lifecycleGen = AtomicLong(0L)
     @Volatile private var startedByCommand = false
     private var pendingNotifyRunnable: Runnable? = null
@@ -170,19 +216,19 @@ class VmRuntimeService : Service() {
     @Volatile private var engine: CliRpcConnection? = null
     @Volatile private var claude: CliRpcConnection? = null
     @Volatile private var gateway: CliRpcConnection? = null
-    @Volatile private var agentHub: CliRpcConnection? = null
+    @Volatile internal var agentHub: CliRpcConnection? = null
     private val profileConnections = java.util.concurrent.ConcurrentHashMap<String, CliRpcConnection>()
-    @Volatile private var busy = false
-    @Volatile private var maintaining = false
-    @Volatile private var pendingMaintenance: Intent? = null
+    @Volatile internal var busy = false
+    @Volatile internal var maintaining = false
+    @Volatile internal var pendingMaintenance: Intent? = null
     @Volatile private var pendingRestartMode: String? = null
-    @Volatile private var resetBackupReady = false
+    @Volatile internal var resetBackupReady = false
     @Volatile var activeMode = RUNTIME_MODE_ROOT
-        private set
+        internal set
     @Volatile var reattached = false
         private set
     @Volatile var firstTimeSetup = false
-        private set
+        internal set
     @Volatile var progress: Float? = null
         private set
     @Volatile var stepIndex = 0
@@ -207,12 +253,22 @@ class VmRuntimeService : Service() {
     @Volatile private var screenOff = false
     @Volatile private var appForeground = true
     private val hubAutoHealing = AtomicBoolean(false)
-    // codex/claude 引擎断线后的自动重连去重（与 hubAutoHealing 同模式）。
-    private val engineAutoReconnecting = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val selfHeal = VmRuntimeSelfHeal(
+        worker = worker,
+        onMain = main::post,
+        shouldHeal = { VmRuntimeSelfHeal.shouldHeal(settings.keepRuntimeOnExit, settings.residentStandby, readTargetState()) },
+        isStopping = stopping::get, isDestroyed = destroyed::get,
+        isReady = { state == "ready" }, isMaintaining = { maintaining },
+        isCurrentHub = { agentHub === it },
+        closeHub = { it.close() }, onHubFailure = ::hubDisconnected,
+        updateStatus = { update(state, it, progress = progress) },
+        reloadEngine = ::reloadSingleEngine,
+        onEngineEvent = ::engineEvent,
+    )
     private var screenReceiverRegistered = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
-    private fun acquireStartupWakeLock(tag: String) {
+    internal fun acquireStartupWakeLock(tag: String) {
         synchronized(lockSync) {
             runCatching {
                 val wl = wakeLock ?: getSystemService(PowerManager::class.java)
@@ -223,7 +279,7 @@ class VmRuntimeService : Service() {
         }
     }
 
-    private fun releaseStartupWakeLock() {
+    internal fun releaseStartupWakeLock() {
         synchronized(lockSync) {
             runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
             wakeLock = null
@@ -250,17 +306,21 @@ class VmRuntimeService : Service() {
         }
     }
 
-    private fun startForegroundSafely(text: String): Boolean =
+    internal fun startForegroundSafely(text: String): Boolean =
         runCatching { startForeground(NOTIFICATION, notification(text)) }.isSuccess
     private val dnsSyncRunnable = Runnable {
         if (destroyed.get() || state != "ready" || stopping.get()) return@Runnable
         val mode = activeMode
-        kotlin.concurrent.thread(isDaemon = true, name = "solbraid-dns-sync") {
+        kotlin.concurrent.thread(isDaemon = true, name = "galiais-dns-sync") {
             runCatching { LinuxRuntime(this@VmRuntimeService, mode).syncResolvConf(installControl) }
         }
     }
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_TIMEZONE_CHANGED) {
+                (application as? GaliaisApplication)?.linuxEnvs?.syncHostAlignedTimezonesAsync()
+                return
+            }
             val isOff = when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> true
                 Intent.ACTION_SCREEN_ON -> false
@@ -293,29 +353,7 @@ class VmRuntimeService : Service() {
      * 前台恢复时的 hub 半开探活（对齐 Orca #5049）：连接层可能因 Doze/隧道闪断留下半开管道，
      * 不会收到 onclose；主动发 network/poke，超时即断开并复用 hubDisconnected 的保活重连路径。
      */
-    fun probeAgentHub(timeoutMs: Long = 5_000): CompletableFuture<Boolean> {
-        val future = CompletableFuture<Boolean>()
-        val hub = agentHub
-        if (hub == null || state != "ready" || stopping.get() || maintaining) {
-            future.complete(false)
-            return future
-        }
-        worker.execute {
-            val ok = try {
-                hub.request("network/poke", JSONObject(), timeoutMs).get(timeoutMs + 1_000, TimeUnit.MILLISECONDS)
-                true
-            } catch (error: Exception) {
-                android.util.Log.w("VmRuntimeService", "Agent Hub 前台探活失败：${error.message}")
-                false
-            }
-            if (!ok && !stopping.get() && agentHub === hub) {
-                runCatching { hub.close() }
-                hubDisconnected("Agent 服务无响应")
-            }
-            future.complete(ok)
-        }
-        return future
-    }
+    fun probeAgentHub(timeoutMs: Long = 5_000): CompletableFuture<Boolean> = selfHeal.probeHub(agentHub, timeoutMs)
 
     private fun broadcastPowerStateToMux() {
         if (state != "ready" || stopping.get()) return
@@ -350,6 +388,7 @@ class VmRuntimeService : Service() {
         if (!f.isFile) null else f.readText(Charsets.UTF_8).trim().takeIf { it in setOf("running", "standby", "stopped") }
     }.getOrNull()
 
+    @Synchronized
     private fun cancelPendingNotificationUpdate() {
         pendingNotifyRunnable?.let { main.removeCallbacks(it) }
         pendingNotifyRunnable = null
@@ -391,7 +430,7 @@ class VmRuntimeService : Service() {
     private data class QueuedSend(val lockId: String, var sent: Boolean = false)
     private val queuedSends = linkedMapOf<String, QueuedSend>()
 
-    private val settings get() = (application as GaliaisApplication).settings.state.value
+    internal val settings get() = (application as GaliaisApplication).settings.state.value
     private fun linuxRoot(mode: String = activeMode) = File(filesDir, if (mode == RUNTIME_MODE_PROOT) "linux-proot" else "linux")
     private fun runScript(mode: String = activeMode) = if (mode == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
     private fun prepareScript(mode: String = activeMode) = if (mode == RUNTIME_MODE_PROOT) "prepare-proot-runtime.sh" else "prepare-vm-runtime.sh"
@@ -437,6 +476,7 @@ class VmRuntimeService : Service() {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(screenReceiver, filter, RECEIVER_NOT_EXPORTED)
@@ -501,7 +541,10 @@ class VmRuntimeService : Service() {
             RESTART -> {
                 startedByCommand = true
                 exitStandbyRequested.set(false)
-                requestRestart(intent.getStringExtra(EXTRA_MODE) ?: settings.effectiveRuntimeMode)
+                requestRestart(
+                    intent.getStringExtra(EXTRA_MODE) ?: settings.effectiveRuntimeMode,
+                    forceStop = intent.getBooleanExtra(EXTRA_FORCE_STOP, true),
+                )
                 return stickyMode
             }
             MAINTAIN -> {
@@ -548,6 +591,18 @@ class VmRuntimeService : Service() {
             }
             return START_NOT_STICKY
         }
+        if (intent.hasExtra(EXTRA_SURFACE_REVISION)) {
+            val revision = intent.getLongExtra(EXTRA_SURFACE_REVISION, 0)
+            if (revision != surfaceRevision || SolPhase.of(state).action != SolAction.START ||
+                getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false) {
+                surfaceRequests.failed(revision)
+                if (!busy && state != "standby") {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
+                return stickyMode
+            }
+        }
         startedByCommand = true
         if (busy) {
             return stickyMode
@@ -587,7 +642,7 @@ class VmRuntimeService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
-    private fun beginRun(mode: String) {
+    internal fun beginRun(mode: String) {
         lifecycleGen.incrementAndGet()
         writeTargetState("running")
         busy = true
@@ -610,6 +665,7 @@ class VmRuntimeService : Service() {
             stopSelf()
             return
         }
+        update("preparing", "正在准备本地运行环境", progress = progress)
         acquireStartupWakeLock("GALIAIS:runtime")
         worker.execute {
             try { runtimeMain(mode) }
@@ -617,26 +673,79 @@ class VmRuntimeService : Service() {
         }
     }
 
+    private fun muxSocketFile(channel: String, mode: String = activeMode): File =
+        File(linuxRoot(mode), "home/agent/.galiais/mux/$channel.sock")
+
+    private fun expectedDaemonGeneration(mode: String): String? {
+        val native = runCatching { RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath }.getOrNull() ?: return null
+        val mounts = File(filesDir, "workspace-mounts.list")
+        val suffix = if (mounts.length() == 0L) "" else {
+            check(mounts.length() <= 1024 * 1024 && !java.nio.file.Files.isSymbolicLink(mounts.toPath()))
+            ":" + java.security.MessageDigest.getInstance("SHA-256").digest(mounts.readBytes())
+                .joinToString("") { "%02x".format(it) }
+        }
+        return native + suffix
+    }
+
+    private fun canReattachExistingDaemons(mode: String, checkpoint: RuntimeCheckpoint, expectedGen: String? = expectedDaemonGeneration(mode)): Boolean {
+        if (checkpoint.changed || expectedGen == null) return false
+        val linux = LinuxRuntime(this, mode)
+        return linux.ready && linux.vmProvisioned && linux.daemonGenerationMatches(expectedGen)
+    }
+
     private fun runtimeMain(mode: String) {
         val checkpoint = RuntimeCheckpoint(this, mode)
         var recovered = checkpoint.useBaseline
+        val expectedGen = expectedDaemonGeneration(mode)
+        val canReattach = canReattachExistingDaemons(mode, checkpoint, expectedGen)
+        // Before extracting, migrating or remounting, probe without initialize. Never cold-retry
+        // across a live turn. The panel never enters this path when it rebinds.
+        val protectedReport = inspectProtectedWork(mode, upgrading = !canReattach)
+        if (protectedReport.blocked) {
+            check(canReattach) { protectedReport.formatUpgradeBlockedMessage() }
+            reattached = true
+            update("starting-engine", "正在连接原任务", progress = 0.68f, step = 2, label = "连接引擎")
+            startEngine(mode, recovered = recovered, expectedGeneration = expectedGen, fastReattach = true)
+            if (!stopping.get() && !cancelled.get() && state == "ready") main.postDelayed(dnsSyncRunnable, 200L)
+            return
+        }
+        val tzTuning = settings.linuxEnv(com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID)?.tuning ?: com.galiais.agent.engine.LinuxRuntimeTuning()
+        com.galiais.agent.engine.LinuxEnvTimezone.writeEnvTimezoneMarker(filesDir, com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID, tzTuning)
+        val effectiveTz = com.galiais.agent.engine.resolveEffectiveLinuxTimezone(tzTuning)
+        val linux = LinuxRuntime(this, mode)
+        if (linux.ready) runCatching { linux.syncTimezone(installControl, effectiveTz) }
+        if (shouldFastReattachRuntime(checkpoint.changed, checkpoint.hasHealthyBaseline, recovered, linux.ready, linux.vmProvisioned, daemonPresent(mode), canReattach, File(filesDir, "vm-runtime/${runScript(mode)}").isFile)) {
+            reattached = true
+            try {
+                startEngine(mode, recovered = false, expectedGeneration = expectedGen, fastReattach = true)
+                if (!stopping.get() && !cancelled.get() && state == "ready") {
+                    main.postDelayed(dnsSyncRunnable, 200L)
+                    return
+                }
+            } catch (_: Exception) {
+                if (stopping.get() || cancelled.get()) return
+                closeStartupConnections(mode, stopDaemons = false)
+            }
+        }
         try {
             startRuntimeVersion(mode, checkpoint, recovered)
         } catch (first: Exception) {
-            if (recovered || firstTimeSetup || !checkpoint.changed || cancelled.get() || stopping.get()) throw first
+            if (recovered || firstTimeSetup || !checkpoint.changed || cancelled.get() || stopping.get() || reattached) throw first
             // 同一份新组件先冷启动重试，瞬时断连不会直接进入安全模式。
             try {
-                closeStartupConnections(mode)
+                closeStartupConnections(mode, upgrading = checkpoint.changed)
                 startRuntimeVersion(mode, checkpoint, false)
             } catch (second: Exception) {
                 if (cancelled.get() || stopping.get()) throw second
                 update("preparing", "新组件启动失败，正在尝试上次可用版本", progress = 0.25f, step = 1, label = "恢复运行组件")
                 try {
                     closeStartupConnections(mode, stopDaemons = false)
+                    val fallbackReport = inspectProtectedWork(mode, upgrading = true)
+                    check(!fallbackReport.blocked) { fallbackReport.formatUpgradeBlockedMessage() }
                     restoreRuntimeAssets(checkpoint)
                     writeNativeLibMarker()
                     syncHotRuntimeScripts(mode)
-                    if (daemonPresent(mode)) stopMuxDaemons(mode)
+                    if (daemonPresent(mode) || LinuxRuntime(this, mode).hasAnyMuxArtifacts()) stopMuxDaemons(mode)
                     startRuntimeVersion(mode, checkpoint, true, restored = true)
                     recovered = true
                 } catch (fallback: Exception) {
@@ -652,7 +761,7 @@ class VmRuntimeService : Service() {
         }
     }
 
-    private fun closeStartupConnections(mode: String, stopDaemons: Boolean = true) {
+    private fun closeStartupConnections(mode: String, stopDaemons: Boolean = true, upgrading: Boolean = false) {
         profileConnections.values.forEach { runCatching { it.close() } }
         profileConnections.clear()
         agentHub?.close(); agentHub = null
@@ -662,7 +771,11 @@ class VmRuntimeService : Service() {
         recoveringChannels.clear()
         synchronized(serverRequests) { serverRequests.clear(); serverRequestBytes = 0 }
         reattached = false
-        if (stopDaemons && daemonPresent(mode)) stopMuxDaemons(mode)
+        if (stopDaemons && (daemonPresent(mode) || LinuxRuntime(this, mode).hasAnyMuxArtifacts())) {
+            val report = inspectProtectedWork(mode, upgrading = upgrading)
+            check(!report.blocked) { if (upgrading) report.formatUpgradeBlockedMessage() else "仍有后台任务，已暂停重启" }
+            stopMuxDaemons(mode)
+        }
     }
 
     private fun startRuntimeVersion(mode: String, checkpoint: RuntimeCheckpoint, recovered: Boolean, restored: Boolean = false) {
@@ -681,15 +794,20 @@ class VmRuntimeService : Service() {
         val linux = LinuxRuntime(this, mode)
         val mountGeneration = (application as GaliaisApplication).fileManager.refreshDirectMounts()
         linux.syncResolvConf(installControl)
+        val tzTuning = settings.linuxEnv(com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID)?.tuning ?: com.galiais.agent.engine.LinuxRuntimeTuning()
+        com.galiais.agent.engine.LinuxEnvTimezone.writeEnvTimezoneMarker(filesDir, com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID, tzTuning)
+        linux.syncTimezone(installControl, com.galiais.agent.engine.resolveEffectiveLinuxTimezone(tzTuning))
         if (linux.ready && linux.vmProvisioned && (daemonPresent(mode) || linux.hasAnyMuxArtifacts())) {
             syncHotRuntimeScripts(mode)
-            if (daemonPresent(mode) && linux.daemonGenerationMatches(RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath + mountGeneration)) {
+            val expectedGen = RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath + mountGeneration
+            if (daemonPresent(mode) && linux.daemonGenerationMatches(expectedGen)) {
                 reattached = true
                 update("starting-engine", "正在重新连接后台引擎", progress = 0.68f, step = 2, label = "连接引擎")
-                startEngine(mode, recovered = recovered)
+                startEngine(mode, recovered = recovered, expectedGeneration = expectedGen, fastReattach = true)
                 return
             }
-            // APK 覆盖安装升级后 nativeLibraryDir 已变更，旧后台引擎已无法继续服务新版本，自动无缝重启并刷新组件。
+            val upgradeReport = inspectProtectedWork(mode, upgrading = true)
+            check(!upgradeReport.blocked) { upgradeReport.formatUpgradeBlockedMessage() }
             update("preparing", "检测到新版本，正在自动重启引擎加载新组件", progress = 0.25f, step = 1, label = "更新运行组件")
             runCatching { stopMuxDaemons(mode) }.onFailure {
                 // 即使单通道异常也继续校验是否已停稳，若仍有旧代残留则抛出明确错误
@@ -702,59 +820,83 @@ class VmRuntimeService : Service() {
     }
 
     fun observe(callback: (RuntimePacket) -> Unit): AutoCloseable {
-        observers.add(callback)
+        synchronized(events) {
+            observers.add(callback)
+            scheduleDrainLocked()
+        }
         callback(snapshot())
         synchronized(serverRequests) {
             serverRequests.values.map { (eng, data) -> RuntimePacket.Engine(eng, data, 1024) }
         }.forEach(callback)
-        return AutoCloseable { observers.remove(callback) }
+        return AutoCloseable { synchronized(events) { observers.remove(callback) } }
     }
-    private fun resolveProfileMuxChannel(name: String): String? = when {
-        name.startsWith("cx_") -> "codex:$name"
-        name.startsWith("cc_") -> "claude:$name"
-        else -> null
+    private fun registeredProfileChannel(id: String): String? {
+        val channel = nativeProfileMuxChannel(id) ?: return null
+        return channel.takeIf { settings.agentProfiles.any { it.id == id && it.baseEngineId == channel.substringBefore(':') } }
     }
 
-    private fun getOrStartProfileConnection(engineName: String): CliRpcConnection {
-        profileConnections[engineName]?.let { return it }
-        val muxChannel = resolveProfileMuxChannel(engineName)
-            ?: error("未知编码引擎：$engineName")
-        return synchronized(processLock) {
-            profileConnections[engineName]?.let { return@synchronized it }
-            val mode = activeMode
-            val launcher = if (mode == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
-            val conn = CliRpcConnection(
-                context = this,
-                event = { engineEvent(engineName, it) },
-                stopped = { reason ->
-                    profileConnections.remove(engineName)
-                    android.util.Log.w("VmRuntimeService", "克隆引擎通道 $engineName 已停止：$reason")
-                },
-                launcher = launcher,
-                mode = mode,
-                arguments = listOf(GUEST_NODE, GUEST_MUX, muxChannel),
-            )
-            conn.start()
-            profileConnections[engineName] = conn
-            conn
+    private val profileLock = Any()
+
+    private fun startProfileConnection(id: String, mode: String): Pair<CliRpcConnection, JSONObject> {
+        val channel = registeredProfileChannel(id) ?: error("分身不存在或类型不匹配")
+        check(!stopping.get() && state == "ready" && mode == activeMode) { "运行环境已切换" }
+        lateinit var conn: CliRpcConnection
+        conn = CliRpcConnection(
+            context = this,
+            event = { engineEvent(id, it) },
+            stopped = { reason ->
+                if (profileConnections.remove(id, conn)) {
+                    android.util.Log.w("VmRuntimeService", "分身通道 $id 已停止")
+                    engineEvent(id, JSONObject().put("method", "galiais/daemonRestarting")
+                        .put("params", JSONObject().put("disconnected", true).put("reason", reason.take(512))))
+                }
+            },
+            launcher = runScript(mode),
+            mode = mode,
+            arguments = listOf(GUEST_NODE, GUEST_MUX, channel),
+            directSocketFile = muxSocketFile(channel.replace(':', '-'), mode),
+            expectedGeneration = expectedDaemonGeneration(mode),
+        )
+        try {
+            val info = conn.start()
+            check(!stopping.get() && mode == activeMode && registeredProfileChannel(id) == channel) { "分身或运行环境已变更" }
+            profileConnections[id] = conn
+            return conn to info
+        } catch (error: Exception) {
+            runCatching { conn.close() }
+            throw error
         }
     }
 
-    fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true) {
-        val removed = profileConnections.remove(profileId)
-        runCatching { removed?.close() }
+    internal fun needsProfileConnection(id: String) =
+        nativeProfileMuxChannel(id) != null && id !in profileConnections.keys
+
+    private fun getOrStartProfileConnection(id: String): CliRpcConnection =
+        profileConnections[id] ?: synchronized(profileLock) {
+            check(id !in reloadingChannels) { "分身正在重启" }
+            profileConnections[id] ?: startProfileConnection(id, activeMode).first
+        }
+
+    fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true): CompletableFuture<Unit> {
+        val mux = nativeProfileMuxChannel(profileId) ?: return CompletableFuture.completedFuture(Unit)
+        val mode = activeMode
+        val generation = lifecycleGen.get()
+        return CompletableFuture.supplyAsync({
+            check(generation == lifecycleGen.get()) { "运行环境已切换" }
+            val removed = synchronized(profileLock) { profileConnections.remove(profileId) }
+            removed?.close()
+            clearProfileRequests(profileId)
+            if (stopDaemon && state == "ready") stopSingleMuxDaemon(mode, mux)
+            recoveringChannels.remove(profileId)
+            Unit
+        }, worker)
+    }
+
+    private fun clearProfileRequests(profileId: String) {
         synchronized(serverRequests) {
             serverRequests.keys.filter { it.startsWith("$profileId:") }.toList().forEach { key ->
                 serverRequests.remove(key)?.let { (_, data) ->
                     serverRequestBytes = (serverRequestBytes - data.toString().length).coerceAtLeast(0)
-                }
-            }
-        }
-        val muxChannel = resolveProfileMuxChannel(profileId)
-        if (stopDaemon && muxChannel != null) {
-            worker.execute {
-                runCatching {
-                    runPlatform(activeMode, runScript(activeMode), listOf(GUEST_NODE, GUEST_MUX, "--stop", muxChannel), 20)
                 }
             }
         }
@@ -765,7 +907,7 @@ class VmRuntimeService : Service() {
         "claude" -> claude ?: error("Claude Code 连接已断开")
         "gateway" -> gateway ?: error("本地协议网关已断开")
         "agent-hub" -> agentHub ?: error("Agent 服务已断开")
-        else -> if (resolveProfileMuxChannel(name) != null) getOrStartProfileConnection(name) else error("未知编码引擎：$name")
+        else -> if (nativeProfileMuxChannel(name) != null) getOrStartProfileConnection(name) else error("未知编码引擎：$name")
     }
     fun request(method: String, params: JSONObject? = null, engineName: String = "codex", timeoutMs: Long = 120_000): CompletableFuture<Any?> {
         check(state == "ready") { "引擎尚未连接，请先启动运行环境" }
@@ -836,7 +978,11 @@ class VmRuntimeService : Service() {
         }
         emit(RuntimePacket.Engine(engineName, event, approx))
     }
+    @Synchronized
     private fun snapshot() = RuntimePacket.State(
+        serial = ++snapshotSerial,
+        revision = surfaceRevision,
+        operation = surfaceOperation,
         state = state,
         message = message,
         engineInfo = engineInfo?.let { runCatching { JSONObject(it) }.getOrNull() },
@@ -849,15 +995,21 @@ class VmRuntimeService : Service() {
         firstTimeSetup = firstTimeSetup,
     )
 
-    private fun update(
+    @Synchronized
+    internal fun update(
         next: String,
         text: String,
         progress: Float? = this.progress,
         step: Int = this.stepIndex,
         label: String = this.stepLabel,
         postNotification: Boolean = true,
+        operation: SolOperation? = if (next == state) surfaceOperation else null,
     ) {
-        val stateChanged = state != next
+        // Late setup callbacks must not resurrect a cancelled launch.
+        if (stopping.get() && next in setOf("preparing", "starting-engine", "downloading", "starting-vm", "ready")) return
+        val stateChanged = state != next || surfaceOperation != operation
+        if (stateChanged) surfaceRevision = surfaceIds.incrementAndGet()
+        surfaceOperation = operation
         state = next
         message = text
         this.progress = progress?.coerceIn(0f, 1f)
@@ -865,59 +1017,70 @@ class VmRuntimeService : Service() {
         this.stepLabel = label
         val notifyText = if (progress != null && next in setOf("preparing", "downloading", "starting-vm", "starting-engine"))
             "${(progress.coerceIn(0f, 1f) * 100).toInt()}% · $text" else text
+        val revision = surfaceRevision
         val task = Runnable {
-            if (postNotification && !destroyed.get()) {
+            if (postNotification && !destroyed.get() && revision == surfaceRevision) {
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(notifyText))
             }
-            if (stateChanged) RuntimeQuickTileService.requestRefresh(this)
         }
+        // Notification coalescing may cancel a runnable. Never lose the first refresh of a new phase.
+        if (stateChanged) main.post { if (!destroyed.get()) RuntimeQuickTileService.requestRefresh(this) }
         cancelPendingNotificationUpdate()
         if (postNotification) {
             pendingNotifyRunnable = task
             main.post(task)
-        } else if (stateChanged) {
-            main.post { RuntimeQuickTileService.requestRefresh(this) }
         }
         emit(snapshot())
     }
-    private fun emit(packet: RuntimePacket) {
-        if (observers.isEmpty()) return
-        var overflow = false
+    private fun scheduleDrainLocked() {
+        if (drainScheduled || events.isEmpty() || observers.isEmpty()) return
+        drainScheduled = true
+        main.post(::drainEvents)
+    }
+
+    private fun drainEvents() {
+        repeat(64) {
+            val clients: Iterator<(RuntimePacket) -> Unit>
+            val next = synchronized(events) {
+                clients = observers.iterator()
+                if (!clients.hasNext() || events.isEmpty()) {
+                    drainScheduled = false
+                    return
+                }
+                events.removeFirst().also { eventBytes = (eventBytes - it.approxBytes).coerceAtLeast(0) }
+            }
+            clients.forEach { it(next) }
+        }
         synchronized(events) {
-            val size = packet.approxBytes
-            if (events.size >= MAXIMUM_EVENTS || eventBytes + size > MAXIMUM_EVENT_BYTES) overflow = true
-            else {
-                events.addLast(packet); eventBytes += size
-                if (!drainScheduled) {
-                    drainScheduled = true
-                    val drain = object : Runnable {
-                        override fun run() {
-                            var processed = 0
-                            while (processed < 64) {
-                                val next = synchronized(events) {
-                                    if (events.isEmpty()) { drainScheduled = false; null }
-                                    else events.removeFirst().also { eventBytes = (eventBytes - it.approxBytes).coerceAtLeast(0) }
-                                } ?: return
-                                observers.forEach { it(next) }
-                                processed++
-                            }
-                            val hasMore = synchronized(events) {
-                                if (events.isEmpty()) { drainScheduled = false; false } else true
-                            }
-                            if (hasMore) main.post(this)
-                        }
-                    }
-                    main.post(drain)
+            drainScheduled = false
+            scheduleDrainLocked()
+        }
+    }
+
+    private fun emit(packet: RuntimePacket) {
+        synchronized(events) {
+            // A rebind can race a replay. Keep its place in the existing bounded FIFO until observe.
+            if (observers.isEmpty()) {
+                // State and outstanding RPCs have their own snapshot, live streams cannot be resumed.
+                if (packet !is RuntimePacket.Engine || packet.data.has("id")) return
+                when (packet.data.optString("method")) {
+                    "pty/output", "tcp/data", "tcp/closed" -> return
                 }
             }
+            if (events.size < MAXIMUM_EVENTS && packet.approxBytes <= MAXIMUM_EVENT_BYTES - eventBytes) {
+                events.addLast(packet)
+                eventBytes += packet.approxBytes
+                scheduleDrainLocked()
+                return
+            }
         }
-        if (overflow) fail("界面未及时接收引擎消息，连接已停止；任务结果以引擎记录为准")
+        fail("界面未及时接收引擎消息，连接已停止，请核对会话历史")
     }
 
     private fun restoreRuntimeAssets(checkpoint: RuntimeCheckpoint) {
         val host = File(filesDir, "vm-runtime")
         checkpoint.restore(host) { cancelled.get() }
-        for (name in listOf("run-proot.sh", "run-linux.sh", "chroot-keepalive.sh")) copyRuntimeAsset(host, name)
+        for (name in listOf("run-proot.sh", "run-linux.sh", "chroot-keepalive.sh", "host-identity.sh")) copyRuntimeAsset(host, name)
         copyProotGuestAssets()
     }
 
@@ -935,11 +1098,11 @@ class VmRuntimeService : Service() {
 
     private fun copyProotGuestAssets() {
         val cli = setOf(
-            "solbraid-cli.mjs",
-            "solbraid-ctl-client.mjs",
+            "galiais-cli.mjs", "galiais-ctl-client.mjs",
             "security-policy.mjs",
             "env-pty-bridge.mjs",
             "terminal-hub.mjs",
+            "agent-migration.mjs",
         )
         for (name in assets.list(RUNTIME_ASSETS).orEmpty()) {
             val directory = when {
@@ -1037,28 +1200,97 @@ class VmRuntimeService : Service() {
         } finally { managed.close() }
     }
 
-    private fun daemonPresent(mode: String = activeMode): Boolean =
-        listOf("gateway", "codex", "claude", "agent-hub").any { channel ->
-            val sockFile = File(linuxRoot(mode), "home/agent/.galiais/mux/$channel.sock")
-            val exists = runCatching { Os.lstat(sockFile.absolutePath); true }.getOrDefault(false)
-            if (!exists) return@any false
+    private fun probeMuxChannelPrivileged(mode: String, channel: String): MuxReloadProbeStatus {
+        if (mode != RUNTIME_MODE_ROOT || !File(filesDir, "vm-runtime/${runScript(mode)}").isFile) return MuxReloadProbeStatus.UNKNOWN
+        val res = runCatching { runPlatform(mode, runScript(mode), listOf(GUEST_NODE, GUEST_MUX, "--probe", channel), 8) }.getOrNull()
+        return if (res != null && res.code == 0) parsePrivilegedMuxProbeStatus(res.output, channel) else MuxReloadProbeStatus.UNKNOWN
+    }
+
+    private fun resolveUnknownMuxProbe(mode: String, sock: File, name: String, error: Throwable?): MuxReloadProbeStatus {
+        val expected = canonicalMuxChannelName(name)
+        if (isMuxPidAlive(File(sock.parentFile, "$name.pid"), expected) == false) return MuxReloadProbeStatus.UNAVAILABLE
+        if (error != null && isMuxPermissionError(error)) return probeMuxChannelPrivileged(mode, expected)
+        return MuxReloadProbeStatus.UNKNOWN
+    }
+
+    private fun probeMuxChannel(mode: String, sock: File, name: String): MuxReloadProbeStatus {
+        val stat = try { Os.lstat(sock.path) } catch (e: android.system.ErrnoException) {
+            if (e.errno == android.system.OsConstants.ENOENT || e.errno == android.system.OsConstants.ENOTDIR) return MuxReloadProbeStatus.UNAVAILABLE
+            return resolveUnknownMuxProbe(mode, sock, name, e)
+        }
+        check(android.system.OsConstants.S_ISSOCK(stat.st_mode)) { "后台引擎通道异常" }
+        android.net.LocalSocket().use { socket ->
+            var connected = false
             try {
-                android.net.LocalSocket().use { ls ->
-                    ls.connect(android.net.LocalSocketAddress(sockFile.absolutePath, android.net.LocalSocketAddress.Namespace.FILESYSTEM))
-                    true
+                connectUnixDomainSocket(socket, sock)
+                connected = true
+                socket.soTimeout = 1000
+                socket.outputStream.write("{\"method\":\"galiais/reloadState\"}\n".toByteArray())
+                socket.outputStream.flush()
+                val input = socket.inputStream.buffered()
+                val line = StringBuilder()
+                while (true) {
+                    val ch = input.read()
+                    if (ch < 0) return resolveUnknownMuxProbe(mode, sock, name, null)
+                    if (ch == 10) break
+                    check(ch in 32..126 && line.length < 1024) { "后台引擎状态无效" }
+                    line.append(ch.toChar())
                 }
+                return classifyMuxReloadReply(JSONObject(line.toString()), socket.peerCredentials.pid, canonicalMuxChannelName(name))
+            } catch (e: java.io.IOException) {
+                val status = classifyMuxProbeFailure(e, connected)
+                if (status != MuxReloadProbeStatus.UNKNOWN) return status
+                val resolved = resolveUnknownMuxProbe(mode, sock, name, e)
+                if (resolved == MuxReloadProbeStatus.UNKNOWN) android.util.Log.w("VmRuntimeService", "无法确认 $name 后台状态，保留任务")
+                return resolved
+            } catch (e: android.system.ErrnoException) {
+                return resolveUnknownMuxProbe(mode, sock, name, e)
+            }
+        }
+    }
+
+    private fun inspectProtectedWork(mode: String, upgrading: Boolean = false): ProtectedWorkReport {
+        val dir = File(linuxRoot(mode), "home/agent/.galiais/mux")
+        val channels = (LinuxRuntime(this, mode).muxChannels() +
+            settings.agentProfiles.mapNotNull { nativeProfileMuxChannel(it.id)?.replace(':', '-') }).distinct()
+        val issues = mutableListOf<MuxChannelIssue>()
+        for (name in channels) {
+            val sock = File(dir, "$name.sock")
+            var status = probeMuxChannel(mode, sock, name)
+            // 旧客户端可能仍在断开、或刚完成自更新断连回收。超时和未知状态仍保持保守，但给出足够宽限期等待平稳退出。
+            if (upgrading) {
+                var retries = 0
+                while (isProtectedMuxStatus(status, upgrading) && !stopping.get() && !cancelled.get()) {
+                    if (retries >= muxUpgradeRetryLimit(status)) break
+                    Thread.sleep(300L)
+                    status = probeMuxChannel(mode, sock, name)
+                    retries++
+                }
+            }
+            if (isProtectedMuxStatus(status, upgrading)) issues += MuxChannelIssue(canonicalMuxChannelName(name), status)
+        }
+        return ProtectedWorkReport(issues)
+    }
+
+    internal fun daemonPresent(mode: String = activeMode): Boolean =
+        (LinuxRuntime(this, mode).muxChannels() +
+            settings.agentProfiles.mapNotNull { nativeProfileMuxChannel(it.id)?.replace(':', '-') }).any { channel ->
+            val sockFile = File(linuxRoot(mode), "home/agent/.galiais/mux/$channel.sock")
+            val absent = try {
+                Os.lstat(sockFile.absolutePath)
+                false
+            } catch (e: android.system.ErrnoException) {
+                e.errno == android.system.OsConstants.ENOENT || e.errno == android.system.OsConstants.ENOTDIR
+            }
+            if (absent) return@any false
+            try {
+                android.net.LocalSocket().use { ls -> connectUnixDomainSocket(ls, sockFile); true }
             } catch (e: java.io.IOException) {
                 val msg = e.message.orEmpty()
-                // Root 模式下 0600 套接字由 agent UID 持有，App UID 探活会报 EACCES；核验 /proc/<pid>/cmdline 确认真实存活
-                if (msg.contains("ECONNREFUSED", true) || msg.contains("ENOENT", true) || msg.contains("Connection refused", true)) {
-                    false
-                } else {
-                    val pidFile = File(linuxRoot(mode), "home/agent/.galiais/mux/$channel.pid")
-                    val pid = runCatching { pidFile.readText(Charsets.US_ASCII).trim().toIntOrNull() }.getOrNull()
-                    if (pid == null || pid <= 1) return@any false
-                    val cmdline = runCatching { File("/proc/$pid/cmdline").readText(Charsets.UTF_8) }.getOrNull()
-                    cmdline != null && (cmdline.contains("guest-mux") || cmdline.contains("node"))
-                }
+                if (msg.contains("ECONNREFUSED", true) || msg.contains("ENOENT", true) || msg.contains("Connection refused", true)) false
+                else isMuxPidAlive(File(linuxRoot(mode), "home/agent/.galiais/mux/$channel.pid"), canonicalMuxChannelName(channel)) == true
+            } catch (_: android.system.ErrnoException) {
+                isMuxPidAlive(File(linuxRoot(mode), "home/agent/.galiais/mux/$channel.pid"), canonicalMuxChannelName(channel)) == true
             }
         }
 
@@ -1068,92 +1300,122 @@ class VmRuntimeService : Service() {
         check(result.code == 0) { "更新运行组件失败：${result.diagnostic.ifBlank { result.output }}" }
     }
 
-    private fun stopMuxDaemons(mode: String) {
+    internal fun stopMuxDaemons(mode: String) {
         writeNativeLibMarker()
         if (!File(filesDir, "vm-runtime/${runScript(mode)}").isFile) copyRuntimeAssets()
         val result = runPlatform(mode, runScript(mode), listOf(GUEST_NODE, GUEST_MUX, "--stop-all"), 30)
         check(result.code == 0) { "未能停止后台引擎：${result.diagnostic.ifBlank { result.output }}" }
     }
 
-    private fun stopSingleMuxDaemon(mode: String, channel: String) {
-        require(channel in setOf("codex", "claude")) { "不支持单通道停止：$channel" }
+    private fun stopSingleMuxDaemon(mode: String, channel: String, onlyIdle: Boolean = false, ignoreStaleReplay: Boolean = false): Boolean {
+        require(channel in setOf("codex", "claude") || nativeProfileMuxChannel(channel.substringAfter(':')) == channel) { "不支持单通道停止：$channel" }
         writeNativeLibMarker()
         if (!File(filesDir, "vm-runtime/${runScript(mode)}").isFile) copyRuntimeAssets()
-        val result = runPlatform(mode, runScript(mode), listOf(GUEST_NODE, GUEST_MUX, "--stop", channel), 30)
-        check(result.code == 0) { "未能停止 $channel 后台引擎：${result.diagnostic.ifBlank { result.output }}" }
+        val command = when {
+            onlyIdle && ignoreStaleReplay -> "--stop-detached"
+            onlyIdle -> "--stop-idle"
+            else -> "--stop"
+        }
+        val result = runPlatform(mode, runScript(mode), listOf(GUEST_NODE, GUEST_MUX, command, channel), 30)
+        check(result.code == 0) { "未能停止 $channel 后台引擎 · ${result.diagnostic.ifBlank { result.output }}" }
+        return !onlyIdle || result.output.lineSequence().none { it.trim() == "busy" }
     }
 
-    /**
-     * 单引擎进程级热重载：仅重启 codex 或 claude 守护通道，完全保留运行中的本地终端 PTY、SSH、SFTP、Gateway 与 Agent Hub。
-     * 单个引擎握手失败时保留已安装版本，允许在管理页重试。
-     */
-    fun reloadSingleEngine(channel: String): CompletableFuture<JSONObject> {
+    /** 按完整实例 ID 重启，保留其他守护进程和终端。 */
+    fun reloadSingleEngine(channel: String, stopOnly: Boolean = false): CompletableFuture<JSONObject> {
         val future = CompletableFuture<JSONObject>()
-        if (channel !in setOf("codex", "claude")) {
-            future.completeExceptionally(IllegalArgumentException("仅支持 Codex 与 Claude Code 单引擎热重载"))
-            return future
-        }
-        if (state != "ready" || stopping.get() || maintaining) {
-            future.completeExceptionally(IllegalStateException("当前状态不支持热重载 · $state"))
+        val mux = registeredProfileChannel(channel) ?: channel.takeIf { it == "codex" || it == "claude" }
+        if (mux == null || state != "ready" || stopping.get() || maintaining || destroyed.get()) {
+            future.completeExceptionally(IllegalStateException("当前 Agent 无法重启"))
             return future
         }
         if (!reloadingChannels.add(channel)) {
-            future.completeExceptionally(IllegalStateException("$channel 正在热重载中，请稍候"))
+            future.completeExceptionally(IllegalStateException("当前 Agent 正在重启"))
             return future
         }
         val mode = activeMode
-        val proot = mode == RUNTIME_MODE_PROOT
-        worker.execute {
-            try {
-                // 1. 仅关闭目标通道连接并清理其挂起审批，不触碰其他通道
-                if (channel == "codex") {
-                    runCatching { engine?.close() }
-                    engine = null
-                } else {
-                    runCatching { claude?.close() }
-                    claude = null
-                }
-                synchronized(serverRequests) {
-                    serverRequests.keys.filter { it.startsWith("$channel:") }.toList().forEach { key ->
-                        serverRequests.remove(key)?.let { (_, data) ->
-                            serverRequestBytes = (serverRequestBytes - data.toString().length).coerceAtLeast(0)
-                        }
-                    }
-                }
-                // 2. 仅停止目标通道守护进程
-                stopSingleMuxDaemon(mode, channel)
+        val generation = lifecycleGen.get()
+        val previousLaunch = JSONObject(engineInfo ?: "{}").optJSONObject(channel)?.optString("galiaisGeneration")
+        fun checkRuntime() = check(state == "ready" && !stopping.get() && !destroyed.get() &&
+            !maintaining && lifecycleGen.get() == generation && mode == activeMode) { "运行环境已变更" }
 
-                fun connectChannel(): JSONObject {
-                    val launcher = when (channel) {
-                        "codex" -> if (proot) "launch-engine-proot.sh" else "launch-engine.sh"
-                        else -> if (proot) "launch-claude-proot.sh" else "launch-claude.sh"
-                    }
-                    val conn = newOptionalConnection(channel, launcher, mode)
-                    return conn.start()
-                }
-
-                // An unavailable optional engine must not invalidate the shared runtime or delete its release.
-                val info = connectChannel()
-                if (channel == "codex") {
-                    codexVersion = info.optString("userAgent").substringAfter('/', "").substringBefore(' ').ifBlank { BuildConfig.BUNDLED_CODEX_VERSION }
-                }
-                val merged = runCatching { JSONObject(engineInfo ?: "{}") }.getOrDefault(JSONObject())
-                merged.put(channel, info)
-                recoveringChannels.remove(channel)
-                engineInfo = merged.toString()
-                emit(snapshot())
-                future.complete(JSONObject().put("channel", channel).put("info", info))
-            } catch (error: Exception) {
-                if (channel == "codex") { runCatching { engine?.close() }; engine = null; codexVersion = null }
-                else { runCatching { claude?.close() }; claude = null }
-                val merged = JSONObject(engineInfo ?: "{}")
-                merged.remove(channel)
-                engineInfo = merged.toString()
-                emit(snapshot())
-                future.completeExceptionally(error)
-            } finally {
-                reloadingChannels.remove(channel)
+        fun restart(): JSONObject {
+            checkRuntime()
+            val previous = when (channel) {
+                "codex" -> engine
+                "claude" -> claude
+                else -> synchronized(profileLock) { profileConnections[channel] }
             }
+            // 重连时界面可能还没有收到积压的任务和审批。
+            val power = previous?.request("galiais/powerState", JSONObject(), 5_000)?.get(6, TimeUnit.SECONDS) as? JSONObject
+            check(previous == null || power?.opt("activeTurn") is Boolean) { "未确认后台任务状态" }
+            val oldGeneration = power?.optString("generation")?.takeIf { it.isNotBlank() } ?: previousLaunch
+            if (power?.optBoolean("activeTurn") == true || (power?.optInt("unconfirmed") ?: 0) > 0 ||
+                (power?.optInt("pendingRequests") ?: 0) > 0 || synchronized(serverRequests) {
+                    serverRequests.keys.any { it.startsWith("$channel:") }
+                }) return JSONObject().put("busy", true)
+            checkRuntime()
+            when (channel) {
+                "codex" -> engine = null
+                "claude" -> claude = null
+                else -> profileConnections.remove(channel)
+            }
+            try {
+                previous?.close()
+                // 断连态（previous == null）下仅当后台仍有活跃回合或在线客户端时拦截，不被积压的旧通知重放死锁重载
+                if (!stopSingleMuxDaemon(mode, mux, onlyIdle = previous == null, ignoreStaleReplay = previous == null)) {
+                    return JSONObject().put("busy", true)
+                }
+                checkRuntime()
+                if (stopOnly) {
+                    recoveringChannels.remove(channel)
+                    if (channel == "codex") codexVersion = null
+                    engineInfo = JSONObject(engineInfo ?: "{}").apply { remove(channel) }.toString()
+                    emit(snapshot())
+                    return JSONObject().put("channel", channel).put("info", JSONObject().put("stopped", true))
+                }
+                val info = if (mux != channel) {
+                    synchronized(profileLock) { startProfileConnection(channel, mode).second }
+                } else {
+                    val script = if (channel == "codex") "launch-engine" else "launch-claude"
+                    val launcher = script + if (mode == RUNTIME_MODE_PROOT) "-proot.sh" else ".sh"
+                    newOptionalConnection(channel, launcher, mode).start()
+                }
+                val launch = info.optString("galiaisGeneration")
+                check(launch.isNotBlank() && launch != oldGeneration) { "未确认新进程启动" }
+                synchronized(processLock) {
+                    checkRuntime()
+                    if (channel == "codex") {
+                        codexVersion = info.optString("userAgent").substringAfter('/', "").substringBefore(' ').ifBlank { BuildConfig.BUNDLED_CODEX_VERSION }
+                    }
+                    recoveringChannels.remove(channel)
+                    engineInfo = JSONObject(engineInfo ?: "{}").put(channel, info).toString()
+                }
+                emit(snapshot())
+                return JSONObject().put("channel", channel).put("info", info)
+            } catch (error: Exception) {
+                if (lifecycleGen.get() == generation) {
+                    val failed = when (channel) {
+                        "codex" -> engine.also { engine = null; codexVersion = null }
+                        "claude" -> claude.also { claude = null }
+                        else -> profileConnections.remove(channel)
+                    }
+                    runCatching { failed?.close() }
+                    engineInfo = JSONObject(engineInfo ?: "{}").apply { remove(channel) }.toString()
+                    emit(snapshot())
+                }
+                throw error
+            }
+        }
+        try {
+            worker.execute {
+                val result = runCatching { restart() }
+                reloadingChannels.remove(channel)
+                result.fold({ future.complete(it) }, { future.completeExceptionally(it) })
+            }
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            reloadingChannels.remove(channel)
+            future.completeExceptionally(error)
         }
         return future
     }
@@ -1245,7 +1507,7 @@ class VmRuntimeService : Service() {
         }
     }
     // Serialize disconnect handling with startup and reload. A late callback cannot clear a replacement.
-    private fun newOptionalConnection(id: String, launcher: String, mode: String): CliRpcConnection = synchronized(processLock) {
+    private fun newOptionalConnection(id: String, launcher: String, mode: String, expectedGeneration: String? = null): CliRpcConnection = synchronized(processLock) {
         check(!stopping.get()) { "运行环境正在停止" }
         lateinit var connection: CliRpcConnection
         connection = CliRpcConnection(this, { engineEvent(id, it) }, { reason ->
@@ -1260,53 +1522,96 @@ class VmRuntimeService : Service() {
                 emit(snapshot())
                 engineEvent(id, JSONObject().put("method", "galiais/daemonRestarting")
                     .put("params", JSONObject().put("disconnected", true).put("reason", reason.take(512))))
-                autoReconnectEngine(id, reason)
+                selfHeal.reconnectEngine(id, reason)
             }
-        }, launcher, mode)
+        }, launcher, mode, directSocketFile = muxSocketFile(id, mode), expectedGeneration = expectedGeneration)
         if (id == "codex") engine = connection else claude = connection
         connection
     }
 
-    private fun startEngine(mode: String, recovered: Boolean = false) {
+    private fun startEngine(mode: String, recovered: Boolean = false, expectedGeneration: String? = expectedDaemonGeneration(mode), fastReattach: Boolean = false) {
         if (stopping.get() || gateway != null) return
         val engStep = if (firstTimeSetup) 3 else 2
         val proot = mode == RUNTIME_MODE_PROOT
-        update("starting-engine", "正在启动服务商网关", progress = if (firstTimeSetup) 0.80f else 0.72f, step = engStep, label = "连接引擎")
+        val gwLauncher = if (proot) "launch-gateway-proot.sh" else "launch-gateway.sh"
+        val hubLauncher = if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh"
+        val codexLauncher = if (proot) "launch-engine-proot.sh" else "launch-engine.sh"
+        val claudeLauncher = if (proot) "launch-claude-proot.sh" else "launch-claude.sh"
+        if (!fastReattach) update("starting-engine", "正在启动服务商网关", progress = if (firstTimeSetup) 0.80f else 0.72f, step = engStep, label = "连接引擎")
         val gatewayConnection = synchronized(processLock) {
             if (stopping.get()) return
             CliRpcConnection(this, { engineEvent("gateway", it) }, { fail("协议网关：$it") },
-                if (proot) "launch-gateway-proot.sh" else "launch-gateway.sh", mode).also { gateway = it }
+                gwLauncher, mode, directSocketFile = muxSocketFile("gateway", mode), expectedGeneration = expectedGeneration).also { gateway = it }
         }
         var connecting = "协议网关"
         try {
-            val gatewayInfo = gatewayConnection.start()
-            connecting = "Agent 服务"
-            update("starting-engine", "正在启动工作区服务", progress = 0.86f, step = engStep, label = "连接服务")
-            val hub = synchronized(processLock) {
-                if (stopping.get()) return
-                CliRpcConnection(this, { engineEvent("agent-hub", it) }, ::hubDisconnected,
-                    if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh", mode).also { agentHub = it }
+            val hub: CliRpcConnection
+            val gatewayInfo: JSONObject
+            val hubInfo: JSONObject
+            var codexInfo: JSONObject? = null
+            var claudeInfo: JSONObject? = null
+            if (fastReattach) {
+                hub = synchronized(processLock) {
+                    if (stopping.get()) return
+                    CliRpcConnection(this, { engineEvent("agent-hub", it) }, ::hubDisconnected,
+                        hubLauncher, mode, directSocketFile = muxSocketFile("agent-hub", mode), expectedGeneration = expectedGeneration).also { agentHub = it }
+                }
+                val liveCodex = runCatching { Os.lstat(muxSocketFile("codex", mode).path); true }.getOrDefault(false)
+                val liveClaude = runCatching { Os.lstat(muxSocketFile("claude", mode).path); true }.getOrDefault(false)
+                val codexConn = if (liveCodex) newOptionalConnection("codex", codexLauncher, mode, expectedGeneration) else null
+                val claudeConn = if (liveClaude) newOptionalConnection("claude", claudeLauncher, mode, expectedGeneration) else null
+                val par = connectChannelsInParallel(
+                    startGateway = gatewayConnection::start,
+                    startHub = hub::start,
+                    startCodex = codexConn?.let { c -> { c.start() } },
+                    startClaude = claudeConn?.let { c -> { c.start() } },
+                    onOptionalFailure = { id, error ->
+                        val failed = if (id == "codex") codexConn else claudeConn
+                        runCatching { failed?.close() }
+                        synchronized(processLock) { if (id == "codex" && engine === failed) engine = null else if (id == "claude" && claude === failed) claude = null }
+                        android.util.Log.w("VmRuntimeService", "$id 快速重连失败", error)
+                    },
+                )
+                gatewayInfo = par.gatewayInfo; hubInfo = par.hubInfo; codexInfo = par.codexInfo; claudeInfo = par.claudeInfo
+                connecting = "Agent 服务"
+            } else {
+                gatewayInfo = gatewayConnection.start()
+                connecting = "Agent 服务"
+                update("starting-engine", "正在启动工作区服务", progress = 0.86f, step = engStep, label = "连接服务")
+                hub = synchronized(processLock) {
+                    if (stopping.get()) return
+                    CliRpcConnection(this, { engineEvent("agent-hub", it) }, ::hubDisconnected,
+                        hubLauncher, mode, directSocketFile = muxSocketFile("agent-hub", mode), expectedGeneration = expectedGeneration).also { agentHub = it }
+                }
+                hubInfo = hub.start()
             }
-            val hubInfo = hub.start()
             val restoredSnapshot = WorkspaceArchive.restoreAfterVmResetIfNeeded(this, hub, mode)
             val info = JSONObject().put("gateway", gatewayInfo).put("agentHub", hubInfo)
-            val statuses = (hub.request("cli/status", JSONObject(), 15_000).get(16, TimeUnit.SECONDS) as JSONObject).getJSONArray("updates")
-            for (index in 0 until statuses.length()) {
-                val status = statuses.getJSONObject(index)
-                val id = status.getString("id")
-                if (id !in setOf("codex", "claude") || status.optString("installedVersion").isBlank()) continue
-                if (stopping.get()) return
-                val label = if (id == "codex") "Codex" else "Claude Code"
-                val script = if (id == "codex") "launch-engine" else "launch-claude"
-                update("starting-engine", "正在连接 $label", progress = 0.93f, step = engStep, label = "连接引擎")
-                val connection = newOptionalConnection(id, script + if (proot) "-proot.sh" else ".sh", mode)
-                try {
-                    info.put(id, connection.start())
-                    if (id == "codex") codexVersion = status.getString("installedVersion")
-                } catch (error: Exception) {
-                    runCatching { connection.close() }
-                    if (id == "codex") engine = null else claude = null
-                    android.util.Log.w("VmRuntimeService", "$label 未能启动", error)
+            codexInfo?.let { info.put("codex", it); codexVersion = resolveFastReattachCodexVersion(it, BuildConfig.BUNDLED_CODEX_VERSION) }
+            claudeInfo?.let { info.put("claude", it) }
+            if (codexInfo == null || claudeInfo == null) {
+                val statuses = (hub.request("cli/status", JSONObject(), 15_000).get(16, TimeUnit.SECONDS) as JSONObject).getJSONArray("updates")
+                val desktopAgents = runCatching {
+                    val snapshot = hub.request("remote/list", JSONObject(), 5_000).get(6, TimeUnit.SECONDS) as JSONObject
+                    snapshot.optJSONObject("activeByEngine")?.takeIf { snapshot.optBoolean("verified") && !snapshot.optBoolean("tampered") }
+                }.getOrNull()
+                for (index in 0 until statuses.length()) {
+                    val status = statuses.getJSONObject(index)
+                    val id = status.getString("id")
+                    if (id !in setOf("codex", "claude") || info.has(id) || (status.optString("installedVersion").isBlank() &&
+                            desktopAgents?.optString(id).isNullOrBlank())) continue
+                    if (stopping.get()) return
+                    val label = if (id == "codex") "Codex" else "Claude Code"
+                    if (!fastReattach) update("starting-engine", "正在连接 $label", progress = 0.93f, step = engStep, label = "连接引擎")
+                    val connection = newOptionalConnection(id, if (id == "codex") codexLauncher else claudeLauncher, mode, expectedGeneration)
+                    try {
+                        info.put(id, connection.start())
+                        if (id == "codex") codexVersion = status.optString("installedVersion").takeIf { it.isNotBlank() }
+                    } catch (error: Exception) {
+                        runCatching { connection.close() }
+                        if (id == "codex") engine = null else claude = null
+                        android.util.Log.w("VmRuntimeService", "$label 未能启动", error)
+                    }
                 }
             }
             engineInfo = info.toString()
@@ -1328,6 +1633,7 @@ class VmRuntimeService : Service() {
                 scheduleAsyncRootHardening(mode)
             }
         } catch (error: Exception) {
+            if (fastReattach && error is IllegalStateException) throw error
             throw IllegalStateException("$connecting：${error.message ?: "引擎连接失败"}", error)
         }
     }
@@ -1370,6 +1676,8 @@ class VmRuntimeService : Service() {
                                     ::hubDisconnected,
                                     if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh",
                                     mode,
+                                    directSocketFile = muxSocketFile("agent-hub", mode),
+                                    expectedGeneration = expectedDaemonGeneration(mode),
                                 ).also { agentHub = it }
                             }
                             val info = hubConnection.start()
@@ -1427,81 +1735,28 @@ class VmRuntimeService : Service() {
     }
 
     /**
-     * codex/claude 引擎断线后的自动重连：保活模式下短暂延迟后热重载
-     * （复用 reloadSingleEngine 的审批清理与 daemonRecovered 恢复路径），成功后由
-     * ConversationRepository 重开受影响会话并续跑。失败自动重试，最多 5 次、间隔 5 秒；
-     * 全部耗尽才提示用户手动重新加载。
-     */
-    /**
      * 运行环境是否仍应保持自愈：前台/系统保活、常驻待命，或用户目标状态仍为 running
      * （与 START_STICKY 及系统杀进程后的自动恢复口径一致；手动停止会写 stopped/standby）。
      */
     private fun shouldSelfHeal(): Boolean =
-        runtimeSelfHealWanted(settings.keepRuntimeOnExit, settings.residentStandby, readTargetState())
+        VmRuntimeSelfHeal.shouldHeal(settings.keepRuntimeOnExit, settings.residentStandby, readTargetState())
 
-    private fun autoReconnectEngine(id: String, reason: String) {
-        if (!shouldSelfHeal() || state != "ready" || stopping.get() || destroyed.get() || maintaining) return
-        if (!engineAutoReconnecting.add(id)) return
-        update(state, "$id 引擎已断开，正在自动重连…", progress = progress)
-        worker.execute {
-            try {
-                Thread.sleep(1500L)
-                var attempt = 1
-                while (true) {
-                    if (stopping.get() || destroyed.get() || state != "ready") return@execute
-                    try {
-                        reloadSingleEngine(id).get(90, TimeUnit.SECONDS)
-                        android.util.Log.i("VmRuntimeService", "$id 引擎自动重连成功（第 $attempt 次）")
-                        main.post {
-                            if (!stopping.get() && !destroyed.get() && state == "ready") {
-                                update("ready", "$id 引擎已自动重连", progress = 1f)
-                            }
-                        }
-                        return@execute
-                    } catch (error: Exception) {
-                        if (stopping.get() || destroyed.get() || state != "ready") return@execute
-                        if (attempt >= 5) {
-                            android.util.Log.w("VmRuntimeService", "$id 引擎自动重连失败（已重试 5 次）：${error.message}")
-                            main.post {
-                                if (!stopping.get() && !destroyed.get() && state == "ready") {
-                                    engineEvent(id, JSONObject().put("method", "galiais/daemonRestarting")
-                                        .put("params", JSONObject().put("disconnected", true).put("giveUp", true)
-                                            .put("reason", reason.take(512))))
-                                    update(state, "$id 引擎重连失败（已重试 5 次），请在 Agent 管理页重新加载", progress = progress)
-                                }
-                            }
-                            return@execute
-                        }
-                        attempt++
-                        android.util.Log.w("VmRuntimeService", "$id 引擎自动重连第 $attempt 次失败：${error.message}，5 秒后重试")
-                        main.post {
-                            if (!stopping.get() && !destroyed.get() && state == "ready") {
-                                update(state, "$id 引擎重连失败，第 $attempt 次重试中（5 秒后）", progress = progress)
-                            }
-                        }
-                        Thread.sleep(5000L)
-                    }
-                }
-            } finally {
-                engineAutoReconnecting.remove(id)
-            }
-        }
-    }
-
-    private fun requestRestart(mode: String) {
+    private fun requestRestart(mode: String, forceStop: Boolean = true) {
         if (maintaining || state == "backing-up") return
         pendingMaintenance = null
         val targetTag = if (mode == RUNTIME_MODE_PROOT) "免 Root" else "Root"
         if (busy) {
             pendingRestartMode = mode
             val switchStatus = if (activeMode != mode) "正在停止旧环境并切换启动 $targetTag 模式" else "正在重启本地运行环境"
-            stopRuntime(null, killDaemons = true, statusText = switchStatus)
+            stopRuntime(null, killDaemons = true, statusText = switchStatus, forceKillDaemons = forceStop)
             return
         }
         val otherMode = if (mode == RUNTIME_MODE_PROOT) RUNTIME_MODE_ROOT else RUNTIME_MODE_PROOT
+        val otherLinux = LinuxRuntime(this, otherMode)
+        val targetLinux = LinuxRuntime(this, mode)
         val modesToStop = buildList {
-            if (daemonPresent(otherMode)) add(otherMode)
-            if (daemonPresent(mode)) add(mode)
+            if (shouldStopModeOnRestart(otherLinux.ready, otherLinux.vmProvisioned, daemonPresent(otherMode), otherLinux.hasAnyMuxArtifacts(), forceStop = false)) add(otherMode)
+            if (shouldStopModeOnRestart(targetLinux.ready, targetLinux.vmProvisioned, daemonPresent(mode), targetLinux.hasAnyMuxArtifacts(), forceStop = forceStop)) add(mode)
         }
         if (modesToStop.isNotEmpty()) {
             if (!stopping.compareAndSet(false, true)) return
@@ -1539,11 +1794,7 @@ class VmRuntimeService : Service() {
         exitStandbyRequested.set(false)
         activeMode = settings.effectiveRuntimeMode
         val standbyText = "Agent 与耗电模块已停止，随时可启动"
-        state = "standby"
-        message = standbyText
-        progress = null
-        stepIndex = 0
-        stepLabel = ""
+        update("standby", standbyText, progress = null, step = 0, label = "", postNotification = false)
         if (!startForegroundSafely(standbyText)) {
             startedByCommand = false
             writeTargetState("stopped")
@@ -1551,8 +1802,7 @@ class VmRuntimeService : Service() {
             stopSelf()
             return
         }
-        emit(snapshot())
-        RuntimeQuickTileService.requestRefresh(this)
+
         if (activeMode == RUNTIME_MODE_ROOT && settings.chrootSystemHardening) {
             runCatching {
                 hardeningExecutor.execute {
@@ -1583,7 +1833,7 @@ class VmRuntimeService : Service() {
         stopSelf()
     }
 
-    private fun stopPowerGuardSerialized(): Exception? = try {
+    internal fun stopPowerGuardSerialized(): Exception? = try {
         hardeningExecutor.submit<Unit> {
             RuntimeKeepAliveManager.setRootPowerGuardSync(this@VmRuntimeService, false)
         }.get(16, TimeUnit.SECONDS)
@@ -1602,7 +1852,8 @@ class VmRuntimeService : Service() {
         pendingRestartMode = null
         if (busy) { stopRuntime(null, killDaemons = true); return }
         val mode = settings.effectiveRuntimeMode
-        if (daemonPresent(mode)) {
+        val linux = LinuxRuntime(this, mode)
+        if (daemonPresent(mode) || (linux.ready && linux.vmProvisioned && linux.hasAnyMuxArtifacts())) {
             if (!stopping.compareAndSet(false, true)) return
             busy = true
             startForegroundSafely("正在停止后台引擎")
@@ -1628,7 +1879,7 @@ class VmRuntimeService : Service() {
         }
     }
 
-    private fun stopRuntime(error: String? = null, killDaemons: Boolean = error == null, statusText: String = "正在停止本地引擎") {
+    internal fun stopRuntime(error: String? = null, killDaemons: Boolean = error == null, statusText: String = "正在停止本地引擎", forceKillDaemons: Boolean = false) {
         if (!stopping.compareAndSet(false, true)) return
         lifecycleGen.incrementAndGet()
         synchronized(processLock) { cancelled.set(true) }
@@ -1642,22 +1893,27 @@ class VmRuntimeService : Service() {
             if (killDaemons && mode == RUNTIME_MODE_ROOT) {
                 stopPowerGuardSerialized()?.let(::record)
             }
-            try { agentHub?.close() } catch (cleanup: Exception) { record(cleanup) }
-            try { engine?.close() } catch (cleanup: Exception) { record(cleanup) }
-            try { claude?.close() } catch (cleanup: Exception) { record(cleanup) }
-            try { gateway?.close() } catch (cleanup: Exception) { record(cleanup) }
-            agentHub = null
-            gateway = null
-            claude = null
-            engine = null; engineInfo = null; codexVersion = null
+            val profiles = synchronized(profileLock) { profileConnections.values.toList().also { profileConnections.clear() } }
+            profiles.forEach { try { it.close() } catch (cleanup: Exception) { record(cleanup) } }
+            val (hubConn, engConn, claudeConn, gwConn, cmdProc) = synchronized(processLock) {
+                val snap = arrayOf(agentHub, engine, claude, gateway, command)
+                agentHub = null; gateway = null; claude = null; engine = null; engineInfo = null; codexVersion = null; command = null
+                snap
+            }
+            listOf(hubConn, engConn, claudeConn, gwConn).forEach { conn ->
+                try { (conn as? CliRpcConnection)?.close() } catch (cleanup: Exception) { record(cleanup) }
+            }
             recoveringChannels.clear()
             synchronized(serverRequests) { serverRequests.clear(); serverRequestBytes = 0 }
-            try { command?.close() } catch (cleanup: Exception) { record(cleanup) }
-            command = null
-            if (killDaemons && daemonPresent(mode)) {
+            try { (cmdProc as? ManagedProcess)?.close() } catch (cleanup: Exception) { record(cleanup) }
+            val modeLinux = LinuxRuntime(this, mode)
+            if (killDaemons && shouldStopModeOnRestart(modeLinux.ready, modeLinux.vmProvisioned, daemonPresent(mode), modeLinux.hasAnyMuxArtifacts(), forceKillDaemons)) {
                 try { stopMuxDaemons(mode) } catch (cleanup: Exception) { record(cleanup) }
             }
-            if (destroyed.get()) { worker.shutdown() }
+            if (destroyed.get()) {
+                runCatching { hardeningExecutor.shutdownNow() }
+                worker.shutdown()
+            }
             main.post { finishStop(failure) }
         }, "stop-linux-runtime").start()
     }
@@ -1705,169 +1961,6 @@ class VmRuntimeService : Service() {
         stopSelf()
     }
 
-    private fun requestMaintenance(intent: Intent) {
-        val operation = intent.getStringExtra(EXTRA_OPERATION)
-        if (operation !in setOf(OP_RESET_VM, OP_DELETE_ALL, OP_RESTORE_LEGACY)) {
-            if (!busy) stopSelf()
-            return
-        }
-        if (maintaining || pendingMaintenance != null) return
-        if (operation == OP_RESET_VM || operation == OP_RESTORE_LEGACY) {
-            val requestedMode = intent.getStringExtra(EXTRA_MODE) ?: settings.effectiveRuntimeMode
-            if (state != "ready" || agentHub == null || requestedMode != activeMode) {
-                update(state, "请先启动所选模式的环境，完成项目备份后才能重置", progress = progress)
-                if (!busy) stopSelf()
-                return
-            }
-            val repo = (application as GaliaisApplication).conversations
-            if (repo.conversations.value.values.any { it.running } || repo.requests.value.isNotEmpty()) {
-                update("ready", "请先结束运行中的任务并处理审批，再重置工作区", progress = 1f)
-                return
-            }
-        }
-        if (!startForegroundSafely("正在准备维护本地运行环境")) {
-            update(state, "系统当前限制在后台启动维护服务，请打开应用后重试", progress = progress)
-            if (!busy) stopSelf()
-            return
-        }
-        if (operation == OP_RESTORE_LEGACY) {
-            val connection = agentHub ?: return
-            val mode = activeMode
-            maintaining = true
-            update("backing-up", "正在恢复旧版项目备份，已有文件将保留", progress = null)
-            worker.execute {
-                val error = try { WorkspaceArchive.restoreLegacyBackup(this, connection, mode); null }
-                    catch (failure: Exception) { failure.message ?: "恢复旧版备份失败" }
-                main.post {
-                    maintaining = false
-                    if (destroyed.get()) stopRuntime("运行环境服务已结束", killDaemons = !settings.keepRuntimeOnExit)
-                    else update("ready", error ?: "旧版项目备份已恢复到当前模式，已有文件保持不变", progress = 1f)
-                }
-            }
-            return
-        }
-        if (busy) {
-            pendingMaintenance = intent
-            val activeHub = if (operation == OP_RESET_VM && state == "ready") agentHub else null
-            if (activeHub != null) {
-                resetBackupReady = false
-                update("backing-up", "正在备份项目，完成后重置…", progress = null)
-                Thread({
-                    try {
-                        WorkspaceArchive.backupBeforeVmReset(this, activeHub, settings.projects, activeMode)
-                        if (pendingMaintenance === intent) {
-                            resetBackupReady = true
-                            stopRuntime(null, killDaemons = true)
-                        }
-                    } catch (error: Exception) {
-                        main.post {
-                            if (pendingMaintenance === intent) {
-                                pendingMaintenance = null
-                                update("ready", "备份失败，已取消重置：${error.message}", progress = 1f)
-                            }
-                        }
-                    }
-                }, "backup-before-reset").start()
-            } else {
-                stopRuntime(null, killDaemons = true)
-            }
-        } else runMaintenance(intent)
-    }
-
-    private fun runMaintenance(intent: Intent) {
-        val operation = intent.getStringExtra(EXTRA_OPERATION)
-        val deleteCache = intent.getBooleanExtra(EXTRA_DELETE_CACHE, false)
-        val restart = intent.getBooleanExtra(EXTRA_RESTART, false)
-        val mode = intent.getStringExtra(EXTRA_MODE) ?: settings.effectiveRuntimeMode
-        activeMode = mode
-        busy = true; maintaining = true; firstTimeSetup = false
-        if (!startForegroundSafely("正在维护本地运行环境")) {
-            maintaining = false; busy = false
-            update("error", "系统当前限制在后台启动维护服务，请打开应用后重试", progress = null, step = 0, label = "")
-            stopSelf()
-            return
-        }
-        acquireStartupWakeLock("GALIAIS:maintenance")
-        update("maintenance", if (operation == OP_RESET_VM) "正在重置工作区与会话记录" else "正在删除本地 Linux 环境", progress = null)
-        worker.execute {
-            var failure: String? = null
-            try {
-                val linux = LinuxRuntime(this, mode)
-                if (linux.ready && daemonPresent(mode)) {
-                    update("maintenance", "正在停止后台引擎", progress = null)
-                    stopMuxDaemons(mode)
-                }
-                val control = RunControl()
-                if (operation == OP_RESET_VM) {
-                    check(resetBackupReady) { "项目备份未完成，已取消重置" }
-                    resetBackupReady = false
-                    check(linux.ready) { "尚未安装 Linux 环境，无需重置工作区" }
-                    linux.resetVm(control) { update("maintenance", it, progress = null) }
-                } else {
-                    linux.deleteEnvironment(deleteCache, control) { update("maintenance", it, progress = null) }
-                    File(filesDir, if (mode == RUNTIME_MODE_PROOT) "vm-proot-daemon.err" else "vm-daemon.err").delete()
-                }
-            } catch (error: Exception) { failure = error.message ?: "维护操作失败" }
-            main.post {
-                maintaining = false; busy = false
-                if (failure == null && restart && !destroyed.get()) {
-                    update("stopped", "维护完成，正在启动运行环境", progress = null)
-                    beginRun(mode)
-                    return@post
-                }
-                releaseStartupWakeLock()
-                val done = if (operation == OP_RESET_VM) "工作区与会话已重置，下次启动将恢复项目备份" else
-                    "运行环境已删除，下次启动时将重新安装"
-                update(if (failure == null) "stopped" else "error", failure ?: done, progress = null, step = 0, label = "")
-                stopForeground(if (failure == null) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
-                stopSelf()
-            }
-        }
-    }
-
-    private fun notification(text: String): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val stop = PendingIntent.getBroadcast(
-            this,
-            2,
-            Intent(this, VmRuntimeActionReceiver::class.java).setAction(STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val start = PendingIntent.getBroadcast(
-            this,
-            3,
-            Intent(this, VmRuntimeActionReceiver::class.java).setAction(START),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val exitStandby = PendingIntent.getBroadcast(
-            this,
-            4,
-            Intent(this, VmRuntimeActionReceiver::class.java).setAction(EXIT_STANDBY),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val isStandby = state == "standby"
-        val title = when {
-            state == "ready" -> "$APP_NAME · 本地环境运行中"
-            isStandby -> "$APP_NAME · 常驻待命"
-            else -> "$APP_NAME 本地运行环境"
-        }
-        val builder = Notification.Builder(this, CHANNEL).setSmallIcon(statusIcon())
-            .setContentTitle(title)
-            .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
-            .setContentIntent(open).setOngoing(busy || isStandby).setShowWhen(false)
-        val p = progress
-        if (p != null && state in setOf("preparing", "downloading", "starting-vm", "starting-engine")) {
-            builder.setProgress(100, (p.coerceIn(0f, 1f) * 100).toInt(), false)
-        }
-        if (isStandby) {
-            builder.addAction(Notification.Action.Builder(null, "启动运行环境", start).build())
-            builder.addAction(Notification.Action.Builder(null, "退出常驻", exitStandby).build())
-        } else if (!maintaining && busy) {
-            builder.addAction(Notification.Action.Builder(null, "停止运行环境", stop).build())
-        }
-        return builder.build()
-    }
     override fun onDestroy() {
         destroyed.set(true)
         startedByCommand = false
@@ -1875,7 +1968,6 @@ class VmRuntimeService : Service() {
         if (activeInstance === this) activeInstance = null
         cancelPendingNotificationUpdate()
         main.removeCallbacks(dnsSyncRunnable)
-        runCatching { hardeningExecutor.shutdownNow() }
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenReceiver) }
             screenReceiverRegistered = false
@@ -1887,71 +1979,13 @@ class VmRuntimeService : Service() {
         main.removeCallbacks(wakeLockRenewRunnable)
         releaseAllPowerLocks()
         activeTurnRunning = false
-        if (busy && !stopping.get() && !maintaining) stopRuntime("运行服务已结束，任务未自动重试", killDaemons = !settings.keepRuntimeOnExit)
-        else if (!busy) { worker.shutdown() }
+        if (busy && !stopping.get() && !maintaining) {
+            stopRuntime("运行服务已结束，任务未自动重试", killDaemons = !settings.keepRuntimeOnExit)
+        } else {
+            runCatching { hardeningExecutor.shutdownNow() }
+            if (!busy) worker.shutdown()
+        }
         observers.clear()
         super.onDestroy()
-    }
-}
-
-internal fun pendingNotificationDecision(
-    locked: Boolean,
-    engine: String?,
-    conversation: String?,
-    requestId: String?,
-    pending: List<PendingRequest>,
-): PendingRequest? {
-    if (locked || engine.isNullOrBlank() || conversation.isNullOrBlank() || requestId.isNullOrBlank()) return null
-    return pending.singleOrNull {
-        it.engine.id == engine && it.conversation?.engine?.id == engine && it.conversation?.id == conversation &&
-            it.requestId.toString() == requestId && it !is PendingRequest.UserInput && it !is PendingRequest.Elicitation
-    }
-}
-
-private fun handleNotificationDecision(app: GaliaisApplication, intent: Intent) {
-    val engine = intent.getStringExtra(VmRuntimeService.EXTRA_ENGINE)
-    val conversation = intent.getStringExtra(VmRuntimeService.EXTRA_CONVERSATION_ID)
-    val locked = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
-    if (locked || conversation.isNullOrBlank()) {
-        // Legacy notifications have no bound conversation. Open the normal keyguard-protected UI for review.
-        android.widget.Toast.makeText(app, "请进入 $APP_NAME 查看待处理审批", android.widget.Toast.LENGTH_SHORT).show()
-        val review = Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ENGINE, engine)
-            .putExtra(DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ID, conversation)
-        runCatching { app.startActivity(review) }
-        return
-    }
-    val target = pendingNotificationDecision(locked, engine, conversation, intent.getStringExtra(VmRuntimeService.EXTRA_REQ_ID),
-        app.conversations.requests.value) ?: return
-    app.conversations.resolve(target, if (intent.action == VmRuntimeService.APPROVE_REQ) Decision.Allow else Decision.Deny("通知栏拒绝"))
-}
-
-/** 通知栏操作非导出广播接收器：规避 Android 12+ 后台点击通知 PendingIntent.getService() 触发 BackgroundServiceStartNotAllowedException。 */
-class VmRuntimeActionReceiver : android.content.BroadcastReceiver() {
-    override fun onReceive(context: android.content.Context, intent: Intent?) {
-        val app = context.applicationContext as? GaliaisApplication ?: return
-        when (intent?.action) {
-            VmRuntimeService.START -> {
-                val mode = app.settings.state.value.effectiveRuntimeMode
-                if (!VmRuntimeService.requestStartIfRunning(mode)) app.runtime.start()
-            }
-            VmRuntimeService.STOP -> if (!VmRuntimeService.requestStopIfRunning()) app.runtime.stop()
-            VmRuntimeService.EXIT_STANDBY -> if (!VmRuntimeService.requestExitStandbyIfRunning()) app.runtime.exitStandby()
-            VmRuntimeService.APPROVE_REQ, VmRuntimeService.DENY_REQ -> {
-                handleNotificationDecision(app, intent)
-            }
-            com.galiais.agent.island.DynamicIslandNotificationAdapter.ACTION_INTERRUPT_CONV -> {
-                val eng = intent.getStringExtra(com.galiais.agent.island.DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ENGINE)
-                val id = intent.getStringExtra(com.galiais.agent.island.DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ID)
-                if (!eng.isNullOrBlank() && !id.isNullOrBlank()) {
-                    app.conversations.interrupt(
-                        com.galiais.agent.engine.ConversationKey(com.galiais.agent.engine.EngineKind.of(eng), id),
-                    )
-                }
-            }
-            com.galiais.agent.island.DynamicIslandNotificationAdapter.ACTION_DISMISS_ISLAND -> {
-                app.dynamicIsland.dismissCurrentIsland()
-            }
-        }
     }
 }

@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.engine.PREVIOUS_TITLE
+import com.galiais.agent.engine.PREVIOUS_NAMESPACE
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -26,8 +28,8 @@ internal data class PromptControlDraft(
     val developerInstructions: String = "",
     val compactPrompt: String = "",
     val planModeInstructions: String = "",
-    val includeSolbraidArtifactsPrompt: Boolean = true,
-    val solbraidArtifactsPromptOverride: String = "",
+    val includeGaliaisArtifactsPrompt: Boolean = true,
+    val galiaisArtifactsPromptOverride: String = "",
     val stripBillingHeader: Boolean = false,
     val stripXmlBlocks: List<String> = emptyList(),
     val promptPatches: List<PromptPatchDraft> = emptyList(),
@@ -160,9 +162,11 @@ internal fun resolveControlBaseEngine(agentId: String): String {
     val id = agentId.trim()
     return when {
         id == "codex" || id.startsWith("cx_") -> "codex"
-        id == "claude" || id.startsWith("cc_") -> "claude"
+        id == "claude" || id.startsWith("cc_") || id.startsWith("cl_") -> "claude"
         id == "antigravity" || id.startsWith("ag_") -> "antigravity"
         id == "pi" || id.startsWith("pi_") -> "pi"
+        id == "opencode2" || id == "opencode" || id.startsWith("oc_") -> "opencode2"
+        id == "omp" || id.startsWith("omp_") -> "omp"
         else -> id
     }
 }
@@ -172,7 +176,9 @@ internal fun defaultSystemPromptFileFor(baseEngine: String): String = when (base
     "claude" -> "~/.claude/SYSTEM.md"
     "antigravity" -> "~/.gemini/SYSTEM.md"
     "pi" -> "~/.pi/agent/SYSTEM.md"
-    else -> "~/.solbraid/SYSTEM.md"
+    "opencode2" -> "~/.config/opencode/AGENTS.md"
+    "omp" -> "~/.omp/agent/SYSTEM.md"
+    else -> "~/.galiais/SYSTEM.md"
 }
 
 internal val COMMON_XML_STRIP_TAGS = listOf(
@@ -305,8 +311,8 @@ internal fun parseAgentControlDraft(obj: JSONObject?): AgentControlDraft {
             developerInstructions = p.optString("developerInstructions", ""),
             compactPrompt = p.optString("compactPrompt", ""),
             planModeInstructions = p.optString("planModeInstructions", ""),
-            includeSolbraidArtifactsPrompt = p.optBoolean("includeSolbraidArtifactsPrompt", true),
-            solbraidArtifactsPromptOverride = p.optString("solbraidArtifactsPromptOverride", ""),
+            includeGaliaisArtifactsPrompt = p.optBoolean("includeGaliaisArtifactsPrompt", p.optBoolean("include${PREVIOUS_TITLE}ArtifactsPrompt", true)),
+            galiaisArtifactsPromptOverride = p.optString("galiaisArtifactsPromptOverride", p.optString("${PREVIOUS_NAMESPACE}ArtifactsPromptOverride", "")),
             stripBillingHeader = p.optBoolean("stripBillingHeader", false),
             stripXmlBlocks = p.optStringList("stripXmlBlocks"),
             promptPatches = patches,
@@ -453,8 +459,8 @@ private fun serializePromptSection(p: PromptControlDraft): JSONObject {
         .put("developerInstructions", p.developerInstructions)
         .put("compactPrompt", p.compactPrompt)
         .put("planModeInstructions", p.planModeInstructions)
-        .put("includeSolbraidArtifactsPrompt", p.includeSolbraidArtifactsPrompt)
-        .put("solbraidArtifactsPromptOverride", p.solbraidArtifactsPromptOverride)
+        .put("includeGaliaisArtifactsPrompt", p.includeGaliaisArtifactsPrompt)
+        .put("galiaisArtifactsPromptOverride", p.galiaisArtifactsPromptOverride)
         .put("stripBillingHeader", p.stripBillingHeader)
         .put("stripXmlBlocks", toJsonArray(p.stripXmlBlocks))
         .put("promptPatches", patches)

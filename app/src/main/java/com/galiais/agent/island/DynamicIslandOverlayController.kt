@@ -47,8 +47,8 @@ import kotlin.math.abs
 internal class DynamicIslandOverlayController(
     private val app: Application,
     private val onOpenConversation: (DynamicIslandState) -> Unit,
-    private val onApprove: (IslandApprovalAction) -> Unit,
-    private val onDeny: (IslandApprovalAction) -> Unit,
+    private val onApprove: (DynamicIslandState) -> Unit,
+    private val onDeny: (DynamicIslandState) -> Unit,
     private val onInterrupt: (DynamicIslandState) -> Unit,
     private val onDismiss: () -> Unit,
 ) {
@@ -225,7 +225,7 @@ internal class DynamicIslandOverlayController(
             refreshMetricsAndOffset()
         }
         val urgentSig = if (state.phase == IslandPhase.APPROVAL || state.phase == IslandPhase.QUESTION) {
-            "${state.phase}:${state.approvalAction?.requestId ?: state.title}:${state.pendingRequestCount}"
+            "${state.phase}:${state.approvalAction?.surfaceId ?: state.title}:${state.pendingRequestCount}"
         } else null
         if (urgentSig != null && urgentSig != lastUrgentSignature) {
             lastUrgentSignature = urgentSig
@@ -815,7 +815,7 @@ internal class DynamicIslandOverlayController(
                         palette.primaryBtnText,
                         7f,
                     ) {
-                        if (act.allowOnceSupported) onApprove(act) else onOpenConversation(state)
+                        if (act.allowOnceSupported) onApprove(state) else onOpenConversation(state)
                         setExpanded(false)
                     }
                     styleBtn(
@@ -826,7 +826,7 @@ internal class DynamicIslandOverlayController(
                         DynamicIslandDesign.DANGER_BTN_TEXT,
                         7f,
                     ) {
-                        onDeny(act)
+                        onDeny(state)
                         setExpanded(false)
                     }
                     styleBtn(

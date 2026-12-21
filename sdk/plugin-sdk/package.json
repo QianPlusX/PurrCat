@@ -1,0 +1,18 @@
+{
+  "name": "@purrcat/plugin-sdk",
+  "version": "1.0.0",
+  "description": "PurrCat Host Plugin SDK — canonical TypeScript definitions and JSON Schemas (single source of truth).",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts"
+    },
+    "./schema/manifest.schema.json": "./schema/manifest.schema.json",
+    "./schema/sdui.schema.json": "./schema/sdui.schema.json"
+  },
+  "files": [
+    "index.d.ts",
+    "schema/"
+  ],
+  "license": "Apache-2.0"
+}

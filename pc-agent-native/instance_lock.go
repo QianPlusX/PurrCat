@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 const maxLogFileBytes = 2 * 1024 * 1024 // 2 MiB rotation threshold
 
-// InstanceState is persisted to ~/.solbraid-pc-agent/agent.pid for single-instance protection & CLI control.
+// InstanceState is persisted to ~/.galiais-pc-agent/agent.pid for single-instance protection & CLI control.
 type InstanceState struct {
 	PID       int    `json:"pid"`
 	Host      string `json:"host"`
@@ -34,6 +35,25 @@ func pidFilePath(cfgDir string) string {
 
 func logFilePath(cfgDir string) string {
 	return filepath.Join(cfgDir, "agent.log")
+}
+
+func uiURLFilePath(cfgDir string) string {
+	return filepath.Join(cfgDir, "ui.url")
+}
+
+func writeLocalUIURL(cfgDir, rawURL string) {
+	if cfgDir == "" || rawURL == "" {
+		return
+	}
+	_ = os.WriteFile(uiURLFilePath(cfgDir), []byte(rawURL+"\n"), 0o600)
+}
+
+func readLocalUIURL(cfgDir string) string {
+	raw, err := os.ReadFile(uiURLFilePath(cfgDir))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 // readInstanceState loads the persisted daemon PID info if present.
@@ -104,6 +124,7 @@ func (l *InstanceLock) Release() {
 	// Only remove the PID file if it still points to our own PID.
 	if existing, err := readInstanceState(filepath.Dir(l.pidPath)); err == nil && existing.PID == os.Getpid() {
 		_ = os.Remove(l.pidPath)
+		_ = os.Remove(uiURLFilePath(filepath.Dir(l.pidPath)))
 	}
 }
 

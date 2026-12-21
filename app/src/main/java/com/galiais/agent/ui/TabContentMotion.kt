@@ -39,6 +39,8 @@ private fun tabTravel(progress: Float): Float {
     return 1f - remaining * remaining * remaining
 }
 
+internal data class TabFrame<T : Any>(val tab: T, val offset: Float, val alpha: Float)
+
 /** Positions are fractions of a short travel distance, independent of the number of tabs skipped. */
 internal class TabChange<T : Any>(
     val outgoing: T,
@@ -48,19 +50,37 @@ internal class TabChange<T : Any>(
     private val startOpacity: Float = 0f,
     val outgoingOnTop: Boolean = false,
     private val label: String = "tabContent",
+    val trailing: TabFrame<T>? = null,
 ) {
     val progress = Animatable(0f, Float.VectorConverter, label = label)
     var finished by mutableStateOf(false)
     val incomingAlpha get() = startOpacity + (1f - startOpacity) * tabOpacity(progress.value)
-    val outgoingAlpha get() = 1f - incomingAlpha
+    val trailingAlpha get() = (trailing?.alpha ?: 0f) * (1f - tabOpacity(progress.value))
+    val outgoingAlpha get() = (1f - incomingAlpha - trailingAlpha).coerceAtLeast(0f)
     val incomingOffset get() = enterStart * (1f - tabTravel(progress.value))
-    val outgoingOffset get() = exitStart + (-direction * 0.65f - exitStart) * tabTravel(progress.value)
+    private fun leavingOffset(start: Float) = start + (-direction * 0.65f - start) * tabTravel(progress.value)
+    val outgoingOffset get() = leavingOffset(exitStart)
+    val trailingOffset get() = leavingOffset(trailing?.offset ?: 0f)
 
-    fun redirect(current: T, next: T, sign: Int): TabChange<T> = when {
-        // On a reversal keep the existing paint order as well as both positions and opacities.
-        next == outgoing -> TabChange(current, sign, incomingOffset, outgoingOffset, outgoingAlpha, !outgoingOnTop, label)
-        incomingAlpha < 0.5f -> TabChange(outgoing, sign, exitStart = outgoingOffset, label = label)
-        else -> TabChange(current, sign, exitStart = incomingOffset, label = label)
+    fun redirect(current: T, next: T, sign: Int, keepInterrupted: Boolean = true): TabChange<T> {
+        if (next == outgoing && trailing == null) {
+            return TabChange(current, sign, incomingOffset, outgoingOffset, outgoingAlpha, !outgoingOnTop, label)
+        }
+        // When a third tab interrupts a blend, both old pages are still visible. Keep at
+        // most two departures, even during a burst of selections. Never retain bitmaps.
+        val visible = listOfNotNull(
+            TabFrame(current, incomingOffset, incomingAlpha),
+            TabFrame(outgoing, outgoingOffset, outgoingAlpha),
+            trailing?.let { TabFrame(it.tab, trailingOffset, trailingAlpha) },
+        )
+        val returning = visible.firstOrNull { it.tab == next }
+        val leaving = visible.filterNot { it.tab == next }.sortedByDescending { it.alpha }
+        val main = leaving.first()
+        return TabChange(
+            main.tab, sign, exitStart = main.offset, enterStart = returning?.offset ?: sign.toFloat(),
+            startOpacity = returning?.alpha ?: 0f, label = label,
+            trailing = leaving.getOrNull(1)?.takeIf { keepInterrupted && it.alpha > 0f },
+        )
     }
 }
 
@@ -76,7 +96,8 @@ internal fun <T : Any> rememberTabChange(
     index: Int,
     previewing: Boolean = false,
     validTabs: Set<T>? = null,
-    requireIndexChange: Boolean = false,
+    keepInterrupted: Boolean = false,
+    isBack: ((T) -> Boolean)? = null,
     label: String = "tabContent",
 ): TabChange<T>? {
     val layout = LocalLayoutDirection.current
@@ -84,12 +105,14 @@ internal fun <T : Any> rememberTabChange(
     val last = remember { TabSelection(active, index) }
     val change = remember(active, enabled, layout) {
         if (!enabled || last.previewing || last.tab == active ||
-            (requireIndexChange && last.index == index) || (validTabs != null && last.tab !in validTabs)
+            (validTabs != null && last.tab !in validTabs)
         ) {
             null
         } else {
-            val sign = tabDirection(last.index, index, layout)
-            last.change?.takeUnless { it.finished }?.redirect(last.tab, active, sign) ?: TabChange(last.tab, sign, label = label)
+            val sign = if (isBack?.invoke(last.tab) == true) tabDirection(1, 0, layout)
+            else tabDirection(last.index, index, layout)
+            last.change?.takeUnless { it.finished }?.redirect(last.tab, active, sign, keepInterrupted)
+                ?: TabChange(last.tab, sign, label = label)
         }
     }
     val running = change?.takeUnless { it.finished || (validTabs != null && it.outgoing !in validTabs) }

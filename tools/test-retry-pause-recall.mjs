@@ -40,7 +40,7 @@ const claudeHostSrc = fs.readFileSync(path.join(rootDir, "runtime/claude-host.mj
 assert.ok(claudeHostSrc.includes('env.CLAUDE_CODE_MAX_RETRIES = "10"'), "claude-host.mjs must default CLAUDE_CODE_MAX_RETRIES to 10");
 
 // 2. Verify Antigravity subagent recallText extraction from send_message report
-const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "solbraid-recall-test-"));
+const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "galiais-recall-test-"));
 try {
   const agyRoot = path.join(tmpRoot, ".gemini", "antigravity-cli");
   const brainRoot = path.join(agyRoot, "brain");

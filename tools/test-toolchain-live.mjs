@@ -30,7 +30,7 @@ for (const command of ['curl', 'xz', 'unzip', 'bzip2']) {
 LD_LIBRARY_PATH=${quote(`${tools}/usr/lib/${triplet}:${tools}/lib/${triplet}`)} exec ${quote(`${tools}/usr/bin/${command}`)} "$@"
 `, {mode: 0o755});
 }
-const env = {HOME: home, PATH: bin, LANG: 'C.UTF-8', TMPDIR: path.join(home, 'tmp'), SOLBRAID_INSTALL_TOOLS: tools};
+const env = {HOME: home, PATH: bin, LANG: 'C.UTF-8', TMPDIR: path.join(home, 'tmp'), GALIAIS_INSTALL_TOOLS: tools};
 await fs.mkdir(env.TMPDIR);
 await saveDownloadNetwork({proxyMode: 'none'}, home);
 const ids = process.argv.slice(2);

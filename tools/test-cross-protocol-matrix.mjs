@@ -654,6 +654,150 @@ try {
   assert.ok(pCustomFallback.calls[0]?.input?.includes("*** Begin Patch"));
   customHandler = null;
 
+  // Codex Responses Lite records tool deltas in input, including after resume.
+  const liteHeader = {"x-openai-internal-codex-responses-lite": "true", "thread-id": "lite-thread"};
+  const declaration = tools => ({type: "additional_tools", role: "developer", tools});
+  const ns = tools => ({type: "namespace", name: "functions", description: "Tools", tools});
+  const fn = (name, description) => ({type: "function", name, description, parameters: {type: "object", properties: {}}});
+  const question = {type: "message", role: "user", content: [{type: "input_text", text: "Use additional_tools"}]};
+  const removed = {type: "message", role: "developer", content: [{type: "input_text",
+    text: "The following tools are no longer available. Do not call them:\n- functions.old"}]};
+  const lite = {
+    model: "lite-relay",
+    input: [
+      {...declaration([ns([fn("read", "before"), fn("wait", "Wait"), fn("old", "Old")]), {type: "web_search"}]), id: "at_first"},
+      question,
+      declaration([ns([fn("read", "after"), {type: "custom", name: "exec", description: "Run"}]), {type: "web_search"}]),
+      removed,
+    ],
+    stream: true,
+  };
+  const rejection = "input items of type 'additional_tools' are not supported";
+  customHandler = async (hit, res) => {
+    const {body, pathname} = hit;
+    if (hit.protocol !== "openai_responses" || !body.model.startsWith("lite-")) return false;
+    const reject = message => {
+      res.writeHead(400, {"content-type": "application/json"});
+      res.end(JSON.stringify({type: "error", code: "400", message, error: {message, type: "upstream_error", code: "400"}}));
+      return true;
+    };
+    if (body.model === "lite-invalid") return reject("Invalid input: malformed image");
+    if (body.model === "lite-schema") return reject("Invalid parameters in additional_tools[0].tools[0]");
+    if (body.model === "lite-always") return reject(rejection);
+    if (body.model === "lite-compact" && pathname.endsWith("/compact")) {
+      res.writeHead(404).end();
+      return true;
+    }
+    if (body.model !== "lite-native" && body.input.some(it => it.type === "additional_tools")) return reject(rejection);
+    if (body.model === "lite-functions" && body.tools?.some(t => t.type === "namespace")) {
+      return reject("Invalid value: 'namespace'. Supported values are: 'function'.");
+    }
+    if (body.model === "lite-functions" && body.tool_choice?.name) {
+      const reply = buildStrictUpstreamResponse(hit.protocol, body, true, false, {args: {input: "text(42)"}});
+      res.writeHead(200, {"content-type": reply.ct}).end(reply.body);
+      return true;
+    }
+    if (pathname.endsWith("/compact")) {
+      res.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({object: "response.compaction", output: []}));
+      return true;
+    }
+    return false;
+  };
+  const sendLite = (body, path = "/responses") => gwPost("openai-responses", "p_openai_responses", path, body, liteHeader);
+  upstreamHits.length = 0;
+  await parseClientResponse("openai-responses", true, await sendLite(lite));
+  assert.equal(upstreamHits.length, 2);
+  assert.deepEqual(upstreamHits[0].body.input, lite.input);
+  assert.equal(upstreamHits[0].headers["x-openai-internal-codex-responses-lite"], "true");
+  const standard = upstreamHits[1];
+  assert.equal(standard.headers["x-openai-internal-codex-responses-lite"], undefined);
+  assert.equal(standard.headers["thread-id"], "lite-thread");
+  assert.deepEqual(standard.body.input, [question, removed]);
+  assert.deepEqual(standard.body.tools, [
+    ns([fn("read", "after"), fn("wait", "Wait"), {type: "custom", name: "exec", description: "Run"}]), {type: "web_search"},
+  ]);
+  const history = [
+    {type: "function_call", namespace: "functions", name: "read", call_id: "call_read", arguments: "{}"},
+    {type: "function_call_output", call_id: "call_read", output: "done"},
+  ];
+  upstreamHits.length = 0;
+  const resumed = {...lite, stream: false, input: [...lite.input, ...history], tools: [fn("local", "Local")]};
+  const after = await parseClientResponse("openai-responses", false, await sendLite(resumed));
+  assert.equal(after.text, "FINAL_OK");
+  assert.equal(upstreamHits.length, 1, "A known incompatible endpoint should not fail once per turn");
+  assert.deepEqual(upstreamHits[0].body.input, [question, removed, ...history]);
+  assert.ok(upstreamHits[0].body.tools.some(t => t.name === "local"));
+  assert.ok(upstreamHits[0].body.tools.some(t => t.name === "functions"));
+
+  upstreamHits.length = 0;
+  await parseClientResponse("openai-responses", true, await sendLite({...lite, model: "lite-native"}));
+  assert.equal(upstreamHits.length, 1);
+  assert.deepEqual(upstreamHits[0].body.input, lite.input);
+  assert.equal(upstreamHits[0].body.tools, undefined);
+  for (const [body, count] of [
+    [{...lite, model: "lite-invalid"}, 1],
+    [{...lite, model: "lite-schema"}, 1],
+    [{...lite, model: "lite-always"}, 2],
+    [{...lite, model: "lite-always", input: [question]}, 1],
+    [{...lite, model: "lite-always", input: [{...lite.input[0], role: "user"}, question]}, 1],
+  ]) {
+    upstreamHits.length = 0;
+    const r = await sendLite({...body, stream: false});
+    assert.equal(r.status, 400);
+    const expected = {"lite-invalid": "Invalid input: malformed image", "lite-schema": "Invalid parameters in additional_tools[0].tools[0]"};
+    assert.equal((await r.json()).error.message, expected[body.model] || rejection);
+    assert.equal(upstreamHits.length, count);
+  }
+
+  upstreamHits.length = 0;
+  const flat = await parseClientResponse("openai-responses", false, await sendLite({...lite, model: "lite-functions", stream: false}));
+  assert.equal(upstreamHits.length, 3);
+  assert.equal(upstreamHits.at(-1).body.tools[0].name, "functions__read");
+  assert.equal(flat.raw.output.find(i => i.type === "function_call").namespace, "functions");
+  assert.equal(flat.calls[0].name, "read");
+  upstreamHits.length = 0;
+  const nextCatalog = {...lite, model: "lite-functions", tool_choice: {type: "custom", namespace: "functions", name: "exec"},
+    input: [declaration([ns([{type: "custom", name: "exec"}])]), question]};
+  const custom = await parseClientResponse("openai-responses", true, await sendLite(nextCatalog));
+  assert.equal(upstreamHits.length, 1);
+  assert.deepEqual(upstreamHits[0].body.tools.map(t => t.name), ["functions__exec"]);
+  assert.deepEqual(upstreamHits[0].body.tool_choice, {type: "function", name: "functions__exec"});
+  assert.equal(custom.calls[0].name, "exec");
+  assert.equal(custom.calls[0].input, "text(42)");
+  assert.equal(custom.calls[0].isCustom, true);
+  upstreamHits.length = 0;
+  const nativeCompact = await sendLite({...lite, stream: false}, "/responses/compact");
+  assert.equal(nativeCompact.status, 200);
+  assert.equal((await nativeCompact.json()).object, "response.compaction");
+  assert.equal(upstreamHits.length, 2);
+  assert.deepEqual(upstreamHits[1].body.input, [question, removed]);
+  assert.deepEqual(upstreamHits[1].body.tools, standard.body.tools);
+  const compact = await sendLite({...lite, model: "lite-compact", stream: false}, "/responses/compact");
+  assert.equal(compact.status, 200);
+  assert.equal((await compact.json()).object, "response.compaction");
+  assert.equal(upstreamHits.at(-1).body.tools, undefined);
+  assert.ok(!upstreamHits.at(-1).body.input.some(i => i.type === "additional_tools"));
+  await rpc("providers/resetCooldowns", {providerId: "p_openai_responses"});
+  upstreamHits.length = 0;
+  await parseClientResponse("openai-responses", true, await sendLite(lite));
+  assert.equal(upstreamHits.length, 2);
+  customHandler = null;
+
+  for (const protocol of ["openai_chat", "anthropic_messages", "google_gemini"]) {
+    upstreamHits.length = 0;
+    const r = await gwPost("openai-responses", "p_" + protocol, "/responses", {...lite, stream: false});
+    const result = await parseClientResponse("openai-responses", false, r);
+    assert.equal(upstreamHits.length, 1);
+    const {tools} = upstreamHits[0].body;
+    const functions = protocol === "openai_chat" ? tools.map(t => t.function)
+      : protocol === "google_gemini" ? tools[0].functionDeclarations : tools;
+    assert.deepEqual(functions.map(f => f.name), ["functions__read", "functions__wait", "functions__exec"]);
+    assert.equal(functions[0].description, "after");
+    assert.equal(result.raw.output.find(i => i.type === "function_call").namespace, "functions");
+    assert.equal(result.calls[0].name, "read");
+  }
+  console.log("Codex additional_tools: native, retry, resume, compact and all three translators passed.");
+
   // 3. Claude Code 2.1.336: cascading 400 self-healing (anthropic-beta -> context_management -> output_config -> max_tokens cap)
   let cascadeAttempts = 0;
   customHandler = async (hit, res) => {
@@ -875,10 +1019,9 @@ try {
   console.log("ALL_CROSS_PROTOCOL_MATRIX_TESTS_PASSED");
 } finally {
   child.kill();
-  await new Promise(resolve => server.close(resolve));
-  // The gateway child may still be flushing its usage files when the server closes.
-  for (let attempt = 0; ; attempt++) {
-    try { fs.rmSync(homeDir, {recursive: true, force: true}); break; }
-    catch (error) { if (attempt >= 20) throw error; await new Promise(resolve => setTimeout(resolve, 50)); }
+  if (child.exitCode === null && child.signalCode === null) {
+    await new Promise(resolve => { child.once("exit", resolve); setTimeout(resolve, 1000).unref?.(); });
   }
+  await new Promise(resolve => server.close(resolve));
+  fs.rmSync(homeDir, {recursive: true, force: true, maxRetries: 3, retryDelay: 50});
 }

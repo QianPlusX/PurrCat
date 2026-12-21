@@ -29,13 +29,253 @@ func setAutostartCache(val bool) {
 }
 
 const (
-	winTaskName         = "SolbraidDesktopAgent"
+	winTaskName         = "GaliaisDesktopAgent"
 	winRunRegKey        = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-	winRunRegValueName  = "SolbraidDesktopAgent"
-	macLaunchAgentLabel = "com.galiais.solbraid.desktop"
-	linuxServiceName    = "solbraid-desktop.service"
-	linuxDesktopFile    = "solbraid-desktop.desktop"
+	winRunRegValueName  = "GaliaisDesktopAgent"
+	macLaunchAgentLabel = "com.galiais.desktop"
+	linuxServiceName       = "purrcat-desktop.service"
+	linuxDesktopFile       = "purrcat-desktop.desktop"
+	linuxLegacyServiceName = "galiais-desktop.service"
+	linuxLegacyDesktopFile = "galiais-desktop.desktop"
 )
+
+var linuxLegacyServices = []string{
+	"galiais-desktop.service",
+	"galiais-pc-agent.service",
+	"solbraid-desktop.service",
+}
+
+var linuxLegacyDesktopFiles = []string{
+	"galiais-desktop.desktop",
+	"galiais-pc-agent.desktop",
+	"solbraid-desktop.desktop",
+}
+
+func stopLinuxUserUnits(includeCurrent bool) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return
+	}
+	for _, svc := range linuxLegacyServices {
+		_ = exec.Command("systemctl", "--user", "stop", svc).Run()
+		_ = exec.Command("systemctl", "--user", "reset-failed", svc).Run()
+	}
+	if includeCurrent {
+		_ = exec.Command("systemctl", "--user", "stop", linuxServiceName).Run()
+		_ = exec.Command("systemctl", "--user", "reset-failed", linuxServiceName).Run()
+	}
+}
+
+type LegacyArtifactReport struct {
+	Clean              bool     `json:"clean"`
+	UserItems          []string `json:"userItems,omitempty"`
+	SystemItems        []string `json:"systemItems,omitempty"`
+	LegacyPackages     []string `json:"legacyPackages,omitempty"`
+	SystemCleanCommand string   `json:"systemCleanCommand,omitempty"`
+}
+
+func isDebianPackageInstalled(pkg string) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	if _, err := exec.LookPath("dpkg-query"); err != nil {
+		return false
+	}
+	out, err := exec.Command("dpkg-query", "-W", "-f=${Status}", pkg).Output()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(out), "install ok installed")
+}
+
+// inspectLegacyArtifacts checks for leftover Solbraid/Galiais user-level and system-level desktop
+// agent files, systemd units, and Debian packages.
+func inspectLegacyArtifacts(home string) LegacyArtifactReport {
+	if runtime.GOOS != "linux" {
+		return LegacyArtifactReport{Clean: true}
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	rep := LegacyArtifactReport{}
+
+	if home != "" {
+		// Legacy ~/.solbraid-pc-agent is only safe to clean once ~/.galiais-pc-agent/config.json exists.
+		oldCfgDir := filepath.Join(home, previousDesktop)
+		newCfgFile := filepath.Join(home, desktopDir, "config.json")
+		if st, err := os.Lstat(oldCfgDir); err == nil && st.IsDir() {
+			if _, err2 := os.Stat(newCfgFile); err2 == nil {
+				rep.UserItems = append(rep.UserItems, oldCfgDir)
+			}
+		}
+
+		unitDir := filepath.Join(home, ".config", "systemd", "user")
+		for _, svc := range linuxLegacyServices {
+			for _, cand := range []string{
+				filepath.Join(unitDir, svc),
+				filepath.Join(unitDir, "default.target.wants", svc),
+				filepath.Join(unitDir, "graphical-session.target.wants", svc),
+			} {
+				if _, err := os.Lstat(cand); err == nil {
+					rep.UserItems = append(rep.UserItems, cand)
+				}
+			}
+		}
+		// Detect shadowing user unit when packaged /usr/lib/systemd/user/purrcat-desktop.service exists.
+		if _, sysErr := os.Stat("/usr/lib/systemd/user/" + linuxServiceName); sysErr == nil {
+			userOverride := filepath.Join(unitDir, linuxServiceName)
+			if raw, err := os.ReadFile(userOverride); err == nil && strings.Contains(string(raw), "/usr/bin/purrcat-desktop") {
+				rep.UserItems = append(rep.UserItems, userOverride+"（覆盖系统单元的重复配置）")
+			}
+		}
+
+		autostartDir := filepath.Join(home, ".config", "autostart")
+		for _, desk := range linuxLegacyDesktopFiles {
+			cand := filepath.Join(autostartDir, desk)
+			if _, err := os.Lstat(cand); err == nil {
+				rep.UserItems = append(rep.UserItems, cand)
+			}
+		}
+		tmpLog := fmt.Sprintf("/tmp/solbraid-desktop-%d.log", os.Getuid())
+		if _, err := os.Lstat(tmpLog); err == nil {
+			rep.UserItems = append(rep.UserItems, tmpLog)
+		}
+	}
+
+	for _, pkg := range []string{"solbraid-desktop", "galiais-desktop", "galiais-pc-agent"} {
+		if isDebianPackageInstalled(pkg) {
+			rep.LegacyPackages = append(rep.LegacyPackages, pkg)
+		}
+	}
+	for _, sysPath := range []string{
+		"/usr/bin/solbraid-desktop",
+		"/usr/bin/solbraid-desktop-pair",
+		"/usr/share/applications/solbraid-desktop.desktop",
+		"/usr/lib/systemd/user/solbraid-desktop.service",
+		"/etc/systemd/user/default.target.wants/solbraid-desktop.service",
+		"/etc/systemd/user/graphical-session.target.wants/solbraid-desktop.service",
+		"/etc/systemd/user/default.target.wants/galiais-desktop.service",
+		"/etc/systemd/user/default.target.wants/galiais-pc-agent.service",
+	} {
+		if _, err := os.Lstat(sysPath); err == nil {
+			rep.SystemItems = append(rep.SystemItems, sysPath)
+		}
+	}
+
+	if len(rep.LegacyPackages) > 0 {
+		rep.SystemCleanCommand = "sudo apt purge -y " + strings.Join(rep.LegacyPackages, " ")
+	} else if len(rep.SystemItems) > 0 {
+		var wants []string
+		for _, p := range rep.SystemItems {
+			if strings.HasPrefix(p, "/etc/systemd/user/") {
+				wants = append(wants, p)
+			}
+		}
+		if len(wants) > 0 {
+			rep.SystemCleanCommand = "sudo rm -f " + strings.Join(wants, " ")
+		}
+	}
+
+	rep.Clean = len(rep.UserItems) == 0 && len(rep.SystemItems) == 0 && len(rep.LegacyPackages) == 0
+	return rep
+}
+
+// cleanupUserLegacyArtifacts safely removes user-owned legacy Solbraid/Galiais units, autostart
+// entries, temp logs, duplicate user-unit overrides, and already-migrated ~/.solbraid-pc-agent.
+func cleanupUserLegacyArtifacts(home string) ([]string, error) {
+	if runtime.GOOS != "linux" {
+		return nil, nil
+	}
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil || home == "" {
+			return nil, err
+		}
+	}
+	var cleaned []string
+	hasSystemctl := false
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		hasSystemctl = true
+	}
+
+	unitDir := filepath.Join(home, ".config", "systemd", "user")
+	for _, svc := range linuxLegacyServices {
+		if hasSystemctl {
+			_ = exec.Command("systemctl", "--user", "disable", "--now", svc).Run()
+			_ = exec.Command("systemctl", "--user", "reset-failed", svc).Run()
+		}
+		for _, cand := range []string{
+			filepath.Join(unitDir, svc),
+			filepath.Join(unitDir, "default.target.wants", svc),
+			filepath.Join(unitDir, "graphical-session.target.wants", svc),
+		} {
+			if _, err := os.Lstat(cand); err == nil {
+				if os.Remove(cand) == nil {
+					cleaned = append(cleaned, cand)
+				}
+			}
+		}
+	}
+
+	// Clean redundant user-level override of purrcat-desktop.service if packaged unit exists.
+	if _, sysErr := os.Stat("/usr/lib/systemd/user/" + linuxServiceName); sysErr == nil {
+		userOverride := filepath.Join(unitDir, linuxServiceName)
+		if raw, err := os.ReadFile(userOverride); err == nil && strings.Contains(string(raw), "/usr/bin/purrcat-desktop") {
+			wasEnabled := hasSystemctl && exec.Command("systemctl", "--user", "is-enabled", "--quiet", linuxServiceName).Run() == nil
+			if hasSystemctl {
+				_ = exec.Command("systemctl", "--user", "disable", linuxServiceName).Run()
+			}
+			_ = os.Remove(filepath.Join(unitDir, "default.target.wants", linuxServiceName))
+			if os.Remove(userOverride) == nil {
+				cleaned = append(cleaned, userOverride)
+			}
+			if hasSystemctl {
+				_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+				_ = exec.Command("systemctl", "--user", "reset-failed", linuxServiceName).Run()
+				if wasEnabled {
+					_ = exec.Command("systemctl", "--user", "enable", linuxServiceName).Run()
+				}
+			}
+		}
+	}
+
+	autostartDir := filepath.Join(home, ".config", "autostart")
+	for _, desk := range linuxLegacyDesktopFiles {
+		cand := filepath.Join(autostartDir, desk)
+		if _, err := os.Lstat(cand); err == nil {
+			if os.Remove(cand) == nil {
+				cleaned = append(cleaned, cand)
+			}
+		}
+	}
+
+	tmpLog := fmt.Sprintf("/tmp/solbraid-desktop-%d.log", os.Getuid())
+	if _, err := os.Lstat(tmpLog); err == nil {
+		if os.Remove(tmpLog) == nil {
+			cleaned = append(cleaned, tmpLog)
+		}
+	}
+
+	// Only remove ~/.solbraid-pc-agent if it's a real directory (not a symlink) and migration already succeeded.
+	oldCfgDir := filepath.Join(home, previousDesktop)
+	newCfgFile := filepath.Join(home, desktopDir, "config.json")
+	if st, err := os.Lstat(oldCfgDir); err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+		if _, err2 := os.Stat(newCfgFile); err2 == nil {
+			if os.RemoveAll(oldCfgDir) == nil {
+				cleaned = append(cleaned, oldCfgDir)
+			}
+		}
+	}
+
+	if hasSystemctl {
+		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	}
+	setAutostartCache(probeAutostartInstalled())
+	return cleaned, nil
+}
 
 func xmlEscape(s string) string {
 	var b bytes.Buffer
@@ -51,7 +291,7 @@ func buildAutostartArgs(cfg *AgentConfig, targetOS string) []string {
 		"--port", fmt.Sprintf("%d", cfg.Port),
 		"--permission", cfg.PermissionLevel,
 	}
-	if targetOS == "windows" {
+	if targetOS == "windows" || targetOS == "linux" {
 		args = append(args, "--tray")
 	}
 	if cfg.AutoTLS || cfg.TLS {
@@ -189,18 +429,32 @@ func probeAutostartInstalled() bool {
 
 	default:
 		home, _ := os.UserHomeDir()
-		unit := filepath.Join(home, ".config", "systemd", "user", linuxServiceName)
-		if _, err := os.Stat(unit); err == nil {
+		if _, err := exec.LookPath("systemctl"); err == nil {
+			if exec.Command("systemctl", "--user", "is-enabled", "--quiet", linuxServiceName).Run() == nil {
+				return true
+			}
+		} else {
+			if _, err := os.Stat(filepath.Join(home, ".config", "systemd", "user", linuxServiceName)); err == nil {
+				return true
+			}
+		}
+		if _, err := os.Stat(filepath.Join(home, ".config", "autostart", linuxDesktopFile)); err == nil {
 			return true
 		}
-		desktop := filepath.Join(home, ".config", "autostart", linuxDesktopFile)
-		_, err := os.Stat(desktop)
-		return err == nil
+		return false
 	}
 }
 
-// manageAutostartService installs or removes OS-native login autostart for solbraid-desktop.
+// manageAutostartService installs or removes OS-native login autostart for purrcat-desktop.
 func manageAutostartService(action string, cfg *AgentConfig) error {
+	return manageAutostartServiceOpts(action, cfg, true)
+}
+
+// manageAutostartServiceOpts installs or removes login autostart. When startNow is false
+// (e.g. toggled from inside an already-running Sol Console), Linux systemd units are enabled
+// or disabled without `--now` so systemd never spawns a competing duplicate process or kills
+// the active session.
+func manageAutostartServiceOpts(action string, cfg *AgentConfig, startNow bool) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -228,7 +482,7 @@ func manageAutostartService(action string, cfg *AgentConfig) error {
 		}
 
 		// Preferred: Scheduled Task XML (hidden window, runs on battery, auto-restarts on failure, no UAC prompt).
-		tmpXML := filepath.Join(os.TempDir(), "solbraid-desktop-task.xml")
+		tmpXML := filepath.Join(os.TempDir(), "galiais-desktop-task.xml")
 		xmlContent := buildWindowsTaskXML(exe, args)
 		taskErr := os.WriteFile(tmpXML, encodeUTF16LEWithBOM(xmlContent), 0o600)
 		if taskErr == nil {
@@ -272,7 +526,7 @@ func manageAutostartService(action string, cfg *AgentConfig) error {
 		home, _ := os.UserHomeDir()
 		plistDir := filepath.Join(home, "Library", "LaunchAgents")
 		plist := filepath.Join(plistDir, macLaunchAgentLabel+".plist")
-		logPath := filepath.Join(home, ".solbraid-pc-agent", "agent.log")
+		logPath := filepath.Join(home, ".galiais-pc-agent", "agent.log")
 		if action == "uninstall" {
 			_ = exec.Command("launchctl", "unload", plist).Run()
 			_ = os.Remove(plist)
@@ -316,38 +570,101 @@ func manageAutostartService(action string, cfg *AgentConfig) error {
 		autostartDir := filepath.Join(home, ".config", "autostart")
 		desktopPath := filepath.Join(autostartDir, linuxDesktopFile)
 		if action == "uninstall" {
-			_ = exec.Command("systemctl", "--user", "disable", "--now", linuxServiceName).Run()
+			if startNow {
+				_ = exec.Command("systemctl", "--user", "disable", "--now", linuxServiceName).Run()
+			} else {
+				_ = exec.Command("systemctl", "--user", "disable", linuxServiceName).Run()
+				// If a stale systemd unit was crash-looping in activating/failed state, stop & clear it without touching our detached process.
+				if out, err := exec.Command("systemctl", "--user", "is-active", linuxServiceName).Output(); err == nil || strings.TrimSpace(string(out)) == "activating" || strings.TrimSpace(string(out)) == "failed" {
+					state := strings.TrimSpace(string(out))
+					if state == "activating" || state == "failed" {
+						_ = exec.Command("systemctl", "--user", "stop", linuxServiceName).Run()
+					}
+				}
+			}
+			_ = exec.Command("systemctl", "--user", "reset-failed", linuxServiceName).Run()
 			_ = os.Remove(unit)
+			_ = os.Remove(filepath.Join(unitDir, "default.target.wants", linuxServiceName))
+			_ = os.Remove(filepath.Join(unitDir, "graphical-session.target.wants", linuxServiceName))
 			_ = os.Remove(desktopPath)
+			for _, svc := range linuxLegacyServices {
+				_ = exec.Command("systemctl", "--user", "disable", "--now", svc).Run()
+				_ = exec.Command("systemctl", "--user", "reset-failed", svc).Run()
+				_ = os.Remove(filepath.Join(unitDir, svc))
+				_ = os.Remove(filepath.Join(unitDir, "default.target.wants", svc))
+				_ = os.Remove(filepath.Join(unitDir, "graphical-session.target.wants", svc))
+			}
+			for _, desk := range linuxLegacyDesktopFiles {
+				_ = os.Remove(filepath.Join(autostartDir, desk))
+			}
 			_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+			setAutostartCache(false)
 			fmt.Println("已卸载 Linux 开机自启服务")
 			return nil
 		}
+		// Clean up all legacy galiais/solbraid units & autostart entries so two services never race for port 29840.
+		for _, svc := range linuxLegacyServices {
+			_ = exec.Command("systemctl", "--user", "disable", "--now", svc).Run()
+			_ = exec.Command("systemctl", "--user", "reset-failed", svc).Run()
+			_ = os.Remove(filepath.Join(unitDir, svc))
+			_ = os.Remove(filepath.Join(unitDir, "default.target.wants", svc))
+			_ = os.Remove(filepath.Join(unitDir, "graphical-session.target.wants", svc))
+		}
+		for _, desk := range linuxLegacyDesktopFiles {
+			_ = os.Remove(filepath.Join(autostartDir, desk))
+		}
+
 		execLine := fmt.Sprintf(`"%s"`, exe)
 		for _, a := range args {
 			execLine += fmt.Sprintf(` "%s"`, a)
 		}
 
-		// Install systemd user service when available; always fall back to XDG desktop autostart otherwise.
-		_ = os.MkdirAll(unitDir, 0o755)
-		unitText := fmt.Sprintf(`[Unit]
-Description=PurrCat Native Desktop Computer Use Agent
-After=graphical-session.target
+		// Prefer the packaged /usr/lib/systemd/user/purrcat-desktop.service when installed at /usr/bin/purrcat-desktop
+		// so there is never a stale shadowing copy in ~/.config/systemd/user/.
+		usePackagedUnit := exe == "/usr/bin/purrcat-desktop"
+		if usePackagedUnit {
+			if _, err := os.Stat("/usr/lib/systemd/user/" + linuxServiceName); err != nil {
+				usePackagedUnit = false
+			}
+		}
+		if usePackagedUnit {
+			_ = os.Remove(unit)
+			_ = os.Remove(filepath.Join(unitDir, "default.target.wants", linuxServiceName))
+		} else {
+			_ = os.MkdirAll(unitDir, 0o755)
+			unitText := fmt.Sprintf(`[Unit]
+Description=PurrCat Desktop Agent (Sol Linux S0/S1)
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
 
 [Service]
+Type=simple
 ExecStart=%s
-Restart=always
+Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 `, execLine)
-		if err := os.WriteFile(unit, []byte(unitText), 0o600); err != nil {
-			return err
+			if err := os.WriteFile(unit, []byte(unitText), 0o600); err != nil {
+				return err
+			}
 		}
+
 		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
-		if err := exec.Command("systemctl", "--user", "enable", "--now", linuxServiceName).Run(); err == nil {
-			fmt.Printf("已安装并启动 Linux systemd 服务: %s\n", unit)
+		_ = exec.Command("systemctl", "--user", "reset-failed", linuxServiceName).Run()
+		enableArgs := []string{"--user", "enable", linuxServiceName}
+		if startNow {
+			enableArgs = []string{"--user", "enable", "--now", linuxServiceName}
+		}
+		if err := exec.Command("systemctl", enableArgs...).Run(); err == nil {
+			_ = os.Remove(desktopPath)
+			setAutostartCache(true)
+			if usePackagedUnit {
+				fmt.Printf("已启用 Linux systemd 服务: /usr/lib/systemd/user/%s\n", linuxServiceName)
+			} else {
+				fmt.Printf("已安装并启用 Linux systemd 服务: %s\n", unit)
+			}
 			return nil
 		}
 
@@ -366,6 +683,7 @@ X-GNOME-Autostart-enabled=true
 		if err := os.WriteFile(desktopPath, []byte(desktopText), 0o600); err != nil {
 			return err
 		}
+		setAutostartCache(true)
 		fmt.Printf("已写入 XDG 登录自启配置: %s\n", desktopPath)
 		return nil
 	}

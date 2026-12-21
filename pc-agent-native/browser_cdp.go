@@ -526,8 +526,8 @@ func browserCDPAt(params map[string]any, defaultPort int, isolated bool, home st
 		port = 9222
 	}
 	var err error
-	privateProfile := filepath.Join(home, ".solbraid-pc-agent", "headless-browser")
-	profile := filepath.Join(home, ".solbraid-pc-agent", fmt.Sprintf("cdp-profile-%d", port))
+	privateProfile := filepath.Join(home, ".galiais-pc-agent", "headless-browser")
+	profile := filepath.Join(home, ".galiais-pc-agent", fmt.Sprintf("cdp-profile-%d", port))
 	if isolated {
 		profile = privateProfile
 	}
@@ -546,7 +546,7 @@ func browserCDPAt(params map[string]any, defaultPort int, isolated bool, home st
 		if exe == "" {
 			return nil, fmt.Errorf("未找到 Chrome/Edge，请手动以 --remote-debugging-port=%d 启动", port)
 		}
-		profile := filepath.Join(home, ".solbraid-pc-agent", fmt.Sprintf("cdp-profile-%d", port))
+		profile := filepath.Join(home, ".galiais-pc-agent", fmt.Sprintf("cdp-profile-%d", port))
 		if isolated {
 			port = 0
 			profile = privateProfile
@@ -838,7 +838,7 @@ func browserCDPAt(params map[string]any, defaultPort int, isolated bool, home st
 				const label = (el.getAttribute("aria-label") || el.innerText || el.getAttribute("placeholder") || el.getAttribute("title") || el.value || "").replace(/\s+/g, " ").trim().slice(0, 80);
 				elements.push({ref, tag, ...(role ? {role} : {}), ...(el.type ? {type: String(el.type)} : {}), ...(label ? {text: label} : {}), ...(el.href ? {href: String(el.href).slice(0, 160)} : {}), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)});
 			}
-			window.__solbraidRefs = refs;
+			window.__galiaisRefs = refs;
 			return {ok: true, title: document.title, url: location.href, viewport: {w: window.innerWidth, h: window.innerHeight}, count: elements.length, elements};
 		})()`, maxItems)
 		res, err := cdpExec("Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true}, 15*time.Second)
@@ -907,7 +907,7 @@ func browserCDPAt(params map[string]any, defaultPort int, isolated bool, home st
 			var lookup string
 			if ref != "" {
 				refJSON, _ := json.Marshal(ref)
-				lookup = fmt.Sprintf(`(window.__solbraidRefs && window.__solbraidRefs[%s])`, string(refJSON))
+				lookup = fmt.Sprintf(`(window.__galiaisRefs && window.__galiaisRefs[%s])`, string(refJSON))
 			} else {
 				selJSON, _ := json.Marshal(sel)
 				lookup = fmt.Sprintf(`document.querySelector(%s)`, string(selJSON))
@@ -962,7 +962,7 @@ func browserCDPAt(params map[string]any, defaultPort int, isolated bool, home st
 		var lookup string
 		if ref != "" {
 			refJSON, _ := json.Marshal(ref)
-			lookup = fmt.Sprintf(`(window.__solbraidRefs && window.__solbraidRefs[%s])`, string(refJSON))
+			lookup = fmt.Sprintf(`(window.__galiaisRefs && window.__galiaisRefs[%s])`, string(refJSON))
 		} else {
 			selJSON, _ := json.Marshal(sel)
 			lookup = fmt.Sprintf(`document.querySelector(%s)`, string(selJSON))

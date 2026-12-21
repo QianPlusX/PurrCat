@@ -71,12 +71,12 @@ class DebugToolboxTest {
         assertEquals(8080, procPorts[0].port)
 
         val ssPorts = DebugParsers.parseSsPorts(
-            "tcp LISTEN 0 128 127.0.0.1:29840 0.0.0.0:* users:((\"solbraid\",pid=4242,fd=5))\n",
+            "tcp LISTEN 0 128 127.0.0.1:29840 0.0.0.0:* users:((\"galiais\",pid=4242,fd=5))\n",
         )
         assertEquals(1, ssPorts.size)
         assertEquals(29840, ssPorts[0].port)
         assertEquals(4242, ssPorts[0].pid)
-        assertEquals("solbraid", ssPorts[0].processName)
+        assertEquals("galiais", ssPorts[0].processName)
 
         // macOS lsof & launchctl
         val macPorts = DebugParsers.parseLsofPorts(
@@ -86,7 +86,7 @@ class DebugToolboxTest {
         assertEquals(3000, macPorts[0].port)
         assertEquals("node", macPorts[0].processName)
 
-        val macSvcs = DebugParsers.parseLaunchctlServices("PID\tStatus\tLabel\n1234\t0\tcom.solbraid.desktop\n-\t0\tcom.apple.Finder\n")
+        val macSvcs = DebugParsers.parseLaunchctlServices("PID\tStatus\tLabel\n1234\t0\tcom.galiais.desktop\n-\t0\tcom.apple.Finder\n")
         assertEquals(2, macSvcs.size)
         assertEquals("running", macSvcs[0].status)
         assertEquals("loaded", macSvcs[1].status)
@@ -100,9 +100,9 @@ class DebugToolboxTest {
         assertEquals(29840, winPorts[0].port)
         assertEquals(5120, winPorts[0].pid)
 
-        val winSvcs = DebugParsers.parseWindowsServices("SolbraidDesktop\tRunning\tAutomatic\tSolbraid PC Agent\n")
+        val winSvcs = DebugParsers.parseWindowsServices("GaliaisDesktop\tRunning\tAutomatic\tGaliais PC Agent\n")
         assertEquals(1, winSvcs.size)
-        assertEquals("SolbraidDesktop", winSvcs[0].name)
+        assertEquals("GaliaisDesktop", winSvcs[0].name)
         assertEquals("Running", winSvcs[0].status)
 
         // Linux systemd & ps

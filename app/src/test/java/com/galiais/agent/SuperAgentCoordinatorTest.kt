@@ -23,6 +23,8 @@ class SuperAgentCoordinatorTest {
         var failedSave: CompletableDeferred<Unit>? = null
         var proofHead = "target"
         var requiredHead: String? = null
+        var receivedSuite: RegressionSpec? = null
+        var reportedSuite: RegressionSpec? = null
         var discarding: CompletableDeferred<Unit>? = null
         var savingIntent: CompletableDeferred<Unit>? = null
         var verifying: CompletableDeferred<Unit>? = null
@@ -34,6 +36,8 @@ class SuperAgentCoordinatorTest {
         var failEffort = false
         var failDiff = false
         var installed = true
+        var revoked = false
+        override fun checkGrant(ticket: WorkTicket) { check(!revoked) { "revoked" } }
         var preview = "version-a"
         var testCount = 1
         var loseResponse = false
@@ -93,12 +97,17 @@ class SuperAgentCoordinatorTest {
                     val file = params.getString("testFile")
                     val rule = params.optString("ruleFile")
                     requiredHead = params.str("requiredHead")
+                    receivedSuite = RegressionSpec.from(params)
                     jsonOf("ok" to true, "verificationId" to "proof-$preview", "previewId" to preview,
                         "checkedAt" to now, "expiresAt" to now + 300_000,
                         "sourceCommit" to "source", "targetHead" to proofHead, "integrationTree" to "tree",
                         "testFile" to file, "squash" to params.optBoolean("squash"), "message" to "checked").apply {
                         if (rule.isNotEmpty()) put("ruleFile", rule).put("input", "fixed").put("code", "pass")
                             .put("tests", 1).put("passed", 1).put("failed", 0).put("exitCode", 0).put("toolchain", "Git")
+                        reportedSuite?.let {
+                            put("regression", it.toJson()).put("tests", it.tests).put("passed", it.tests)
+                                .put("skipped", 0).put("toolchain", "Node")
+                        }
                         if (file.isNotEmpty()) put("tests", testCount).put("passed", testCount)
                             .put("failed", 0).put("skipped", 0).put("exitCode", 0).put("toolchain", "Node")
                     }
@@ -262,6 +271,49 @@ class SuperAgentCoordinatorTest {
             val restored = WorkTicket.fromJson(original.toJson())
             assertEquals(TicketStage.BLOCKED_FAILED, restored.stage)
             assertNotNull(restored.error)
+        }
+    }
+
+    @Test fun onlyCommittedUnstartedRepairsMayReenterTheQueue() {
+        val grant = RepairAuthorization("plan", 3, "file.txt", "base", "empty", "input",
+            System.currentTimeMillis() + HOUR, "run")
+        val saved = WorkTicket("repair-0123456789abcdef", "repair", "task", repoCwd = "/repo",
+            revision = 1, ruleFile = grant.file, repair = grant)
+        fun restored(t: WorkTicket) = WorkTicket.fromJson(t.toJson()).stage
+        assertEquals(TicketStage.QUEUED, restored(saved))
+        for (t in listOf(saved.copy(id = "legacy"), saved.copy(revision = 2), saved.copy(cancelled = true),
+            saved.copy(stage = TicketStage.WORKING), saved.copy(attemptId = "already-started"),
+            saved.copy(repair = null), saved.copy(wantWorktree = false), saved.copy(ruleFile = "other"),
+            saved.copy(childConversation = ConversationKey(EngineKind.CODEX, "existing")))) {
+            assertEquals(TicketStage.BLOCKED_FAILED, restored(t))
+        }
+    }
+
+    @Test fun repairRecoveryWaitsForAdmissionAndStartsExactlyOneAttempt() = runBlocking {
+        scenario { h, c ->
+            val grant = RepairAuthorization("plan", 3, "file.txt", "base", "empty", "input",
+                System.currentTimeMillis() + HOUR, "run")
+            val t = WorkTicket("repair-0123456789abcdef", "repair", "task", repoCwd = "/repo",
+                revision = 1, ruleFile = grant.file, repair = grant, ownerEnv = h.environment)
+            h.saved[t.id] = t.toJson()
+            c.loadPersisted()
+            assertTrue(h.runs.isEmpty())
+            assertFalse(c.admitRepair(t.copy(ownerEnv = "elsewhere")))
+            assertTrue(c.admitRepair(t))
+            assertFalse(c.admitRepair(t))
+            c.loadPersisted()
+            assertEquals(1, h.runs.size)
+            assertEquals(1, h.calls.count { it == "worktree/prepare" })
+            assertNotNull(c.ticket(t.id).attemptId)
+            h.runs.values.single().complete("done")
+            assertEquals(TicketStage.AWAITING_REVIEW, c.ticket(t.id).stage)
+            h.revoked = true
+            val revoked = t.copy(id = "repair-revoked")
+            h.saved[revoked.id] = revoked.toJson()
+            c.loadPersisted()
+            assertFalse(c.admitRepair(revoked))
+            assertEquals(TicketStage.BLOCKED_FAILED, c.ticket(revoked.id).stage)
+            assertEquals(1, h.runs.size)
         }
     }
 
@@ -947,6 +999,28 @@ class SuperAgentCoordinatorTest {
             h.proofHead = grant.head
             assertTrue(c.verifyTicket(t.id, h.preview).first)
             assertTrue(c.mergeTicket(t.id, verificationId = c.ticket(t.id).verification!!.verificationId).first)
+        }
+    }
+
+    @Test fun regressionRepairRejectsAWeakerOrSubstitutedCheck() = runBlocking {
+        scenario { h, c ->
+            val suite = RegressionSpec("quota.cjs", "b".repeat(40), 3, "c".repeat(64))
+            val grant = RepairAuthorization("g", 1, "file.txt", "base", "regression", "original",
+                System.currentTimeMillis() + HOUR, "run", suite, listOf(1))
+            val t = c.dispatchTicket("fix", "task", "/repo", repair = grant)
+            h.runs.values.single().complete("done")
+            h.proofHead = grant.head
+            assertFalse(c.verifyTicket(t.id, h.preview).first)
+            assertEquals(suite, h.receivedSuite)
+            h.reportedSuite = suite.copy(cases = "e".repeat(64))
+            assertFalse(c.verifyTicket(t.id, h.preview).first)
+            assertNull(c.ticket(t.id).verification?.verificationId)
+            h.reportedSuite = suite
+            assertTrue(c.verifyTicket(t.id, h.preview).first)
+            val report = checkNotNull(c.ticket(t.id).verification)
+            assertEquals(suite, report.regression)
+            assertEquals(3, report.passed)
+            assertTrue(c.mergeTicket(t.id, verificationId = report.verificationId).first)
         }
     }
 

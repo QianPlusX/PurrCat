@@ -2,8 +2,10 @@ package com.galiais.agent.engine.mobile
 
 import com.galiais.agent.BuildConfig.APP_NAME
 import android.app.Application
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
@@ -12,11 +14,12 @@ import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import com.galiais.agent.engine.fs.RootFsDaemon
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-/** 跨应用直达（URL/Deep Link/设置子页/闹钟/分享/拨号与短信草稿 + Root/Shizuku 任意组件与广播）。 */
+/** 跨应用直达（URL/浏览器/Deep Link/设置子页/闹钟/分享/拨号与短信草稿 + Root/Shizuku 零手动后台直启组件、服务与广播）。 */
 internal object MobileUseIntentOps {
 
     suspend fun execute(
@@ -29,19 +32,62 @@ internal object MobileUseIntentOps {
         val op = params.optString("operation", "open_url").trim().lowercase()
         val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
         return when (op) {
-            "open_url", "deep_link" -> openUrl(app, params)
-            "open_settings" -> openSettings(app, params)
-            "dial" -> openDial(app, params)
-            "sms_draft" -> openSmsDraft(app, params)
+            "open_url", "deep_link", "browser" -> openUrl(app, backend, hasPriv, op == "browser", params, privilegedExec)
+            "open_settings" -> openSettings(app, backend, hasPriv, params, privilegedExec)
+            "dial" -> openDial(app, backend, hasPriv, params, privilegedExec)
+            "sms_draft" -> openSmsDraft(app, backend, hasPriv, params, privilegedExec)
             "email_draft" -> openEmailDraft(app, params)
             "set_alarm" -> setAlarm(app, params)
             "set_timer" -> setTimer(app, params)
             "share_file" -> shareFile(app, activeLinuxRootDir, params)
             "start_activity" -> startActivity(app, backend, hasPriv, params, privilegedExec)
+            "start_service" -> startServiceOp(backend, hasPriv, params, privilegedExec)
             "broadcast" -> sendBroadcastOp(backend, hasPriv, params, privilegedExec)
             else -> throw IllegalArgumentException(
-                "不支持的 intent 操作：$op。可选 open_url / open_settings / dial / sms_draft / email_draft / set_alarm / set_timer / share_file / start_activity / broadcast",
+                "不支持的 intent 操作：$op。可选 open_url / browser / open_settings / dial / sms_draft / email_draft / set_alarm / set_timer / share_file / start_activity / start_service / broadcast",
             )
+        }
+    }
+
+    /** 解析已安装默认浏览器包名（优先用户指定包名 → 系统默认浏览器 → 常见主流浏览器）。 */
+    internal fun resolveBrowserPackage(app: Application, preferredPkg: String = ""): String {
+        val clean = preferredPkg.trim()
+        if (clean.isNotEmpty()) return clean
+        val pm = app.packageManager
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.resolveActivity(probe, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY)
+        }
+        val defPkg = resolved?.activityInfo?.packageName?.trim().orEmpty()
+        if (defPkg.isNotEmpty() && defPkg != "android" && !defPkg.contains("resolver", ignoreCase = true)) {
+            return defPkg
+        }
+        val candidates = listOf(
+            "com.android.chrome", "com.microsoft.emmx", "org.mozilla.firefox", "mark.via.gp", "mark.via",
+            "com.brave.browser", "com.kiwibrowser.browser", "com.sec.android.app.sbrowser",
+            "com.android.browser", "com.heytap.browser", "com.huawei.browser", "com.vivo.browser",
+        )
+        return candidates.firstOrNull { pkg ->
+            runCatching { pm.getApplicationInfo(pkg, 0).enabled }.getOrDefault(false)
+        }.orEmpty()
+    }
+
+    internal suspend fun maybeWakeNonSecureScreen(
+        app: Application,
+        hasPriv: Boolean,
+        wakeScreen: Boolean,
+        privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
+    ) {
+        if (!hasPriv || !wakeScreen) return
+        privilegedExec("input keyevent 224", 8)
+        delay(220)
+        val km = app.getSystemService(KeyguardManager::class.java)
+        if (km != null && km.isKeyguardLocked && !km.isDeviceSecure) {
+            privilegedExec("wm dismiss-keyguard", 8)
+            delay(180)
         }
     }
 
@@ -50,19 +96,61 @@ internal object MobileUseIntentOps {
         withContext(Dispatchers.Main) { app.startActivity(intent) }
     }
 
-    private suspend fun openUrl(app: Application, params: JSONObject): JSONObject {
+    private suspend fun openUrl(
+        app: Application,
+        backend: MobileBackendKind,
+        hasPriv: Boolean,
+        preferBrowser: Boolean,
+        params: JSONObject,
+        privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
+    ): JSONObject {
         val url = params.optString("url").trim()
-        require(url.isNotEmpty() && "://" in url || url.startsWith("tel:") || url.startsWith("mailto:") || url.startsWith("geo:")) {
+        require(url.isNotEmpty() && ("://" in url || url.startsWith("tel:") || url.startsWith("mailto:") || url.startsWith("geo:"))) {
             "请填写有效的 URL 或 URI，如 https://example.com 或 geo:31.2,121.5"
         }
+        val explicitPkg = params.optString("packageName").trim()
+        val resolvedPkg = if (explicitPkg.isNotEmpty()) explicitPkg
+        else if (preferBrowser || (url.startsWith("http://") || url.startsWith("https://")) && params.optBoolean("preferBrowser", false)) {
+            resolveBrowserPackage(app)
+        } else ""
+        val displayId = params.optInt("displayId", -1)
+        val wakeScreen = params.optBoolean("wakeScreen", hasPriv && displayId <= 0)
+        if (hasPriv) {
+            maybeWakeNonSecureScreen(app, hasPriv, wakeScreen, privilegedExec)
+            val sb = StringBuilder("am start -W --user 0")
+            if (displayId > 0) sb.append(" --display ").append(displayId).append(" -f 0x18000000")
+            sb.append(" -a android.intent.action.VIEW -d ").append(shQuote(url))
+            if (resolvedPkg.isNotEmpty()) sb.append(" -p ").append(shQuote(resolvedPkg))
+            val res = privilegedExec(sb.toString(), 18)
+            if (res != null && res.exitCode == 0 && !res.stdout.contains("Error:")) {
+                return JSONObject()
+                    .put("ok", true)
+                    .put("operation", if (preferBrowser) "browser" else "open_url")
+                    .put("method", "${backend.id}_am")
+                    .put("url", url)
+                    .put("packageName", resolvedPkg)
+                    .apply { if (displayId > 0) put("displayId", displayId) }
+                    .put("output", res.stdout.trim().take(300))
+            }
+        }
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-        val pkg = params.optString("packageName").trim()
-        if (pkg.isNotEmpty()) intent.setPackage(pkg)
+        if (resolvedPkg.isNotEmpty()) intent.setPackage(resolvedPkg)
         launchIntent(app, intent)
-        return JSONObject().put("ok", true).put("operation", "open_url").put("url", url).put("packageName", pkg)
+        return JSONObject()
+            .put("ok", true)
+            .put("operation", if (preferBrowser) "browser" else "open_url")
+            .put("method", "android_intent")
+            .put("url", url)
+            .put("packageName", resolvedPkg)
     }
 
-    private suspend fun openSettings(app: Application, params: JSONObject): JSONObject {
+    private suspend fun openSettings(
+        app: Application,
+        backend: MobileBackendKind,
+        hasPriv: Boolean,
+        params: JSONObject,
+        privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
+    ): JSONObject {
         val page = params.optString("page", "main").trim().lowercase()
         val pkg = params.optString("packageName").trim().ifEmpty { app.packageName }
         val intent = when (page) {
@@ -86,26 +174,61 @@ internal object MobileUseIntentOps {
             "panel_nfc" -> Intent(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_NFC else Settings.ACTION_NFC_SETTINGS)
             else -> throw IllegalArgumentException("未知系统设置页：$page")
         }
+        if (hasPriv && !page.startsWith("panel_")) {
+            val sb = StringBuilder("am start -W --user 0 -a ").append(shQuote(intent.action.orEmpty()))
+            intent.dataString?.takeIf { it.isNotEmpty() }?.let { sb.append(" -d ").append(shQuote(it)) }
+            val res = privilegedExec(sb.toString(), 12)
+            if (res != null && res.exitCode == 0 && !res.stdout.contains("Error:")) {
+                return JSONObject().put("ok", true).put("operation", "open_settings").put("page", page).put("method", "${backend.id}_am")
+            }
+        }
         launchIntent(app, intent)
-        return JSONObject().put("ok", true).put("operation", "open_settings").put("page", page)
+        return JSONObject().put("ok", true).put("operation", "open_settings").put("page", page).put("method", "android_intent")
     }
 
-    private suspend fun openDial(app: Application, params: JSONObject): JSONObject {
+    private suspend fun openDial(
+        app: Application,
+        backend: MobileBackendKind,
+        hasPriv: Boolean,
+        params: JSONObject,
+        privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
+    ): JSONObject {
         val phone = params.optString("phone").trim()
         require(phone.isNotEmpty()) { "请提供电话号码 phone" }
+        if (hasPriv) {
+            val res = privilegedExec("am start -W --user 0 -a android.intent.action.DIAL -d ${shQuote("tel:$phone")}", 12)
+            if (res != null && res.exitCode == 0 && !res.stdout.contains("Error:")) {
+                return JSONObject().put("ok", true).put("operation", "dial").put("method", "${backend.id}_am").put("phone", phone)
+            }
+        }
         launchIntent(app, Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(phone)}")))
-        return JSONObject().put("ok", true).put("operation", "dial").put("phone", phone)
+        return JSONObject().put("ok", true).put("operation", "dial").put("method", "android_intent").put("phone", phone)
     }
 
-    private suspend fun openSmsDraft(app: Application, params: JSONObject): JSONObject {
+    private suspend fun openSmsDraft(
+        app: Application,
+        backend: MobileBackendKind,
+        hasPriv: Boolean,
+        params: JSONObject,
+        privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
+    ): JSONObject {
         val phone = params.optString("phone").trim()
         val body = params.optString("body")
         require(phone.isNotEmpty()) { "请提供收件人号码 phone" }
+        if (hasPriv) {
+            val sb = StringBuilder("am start -W --user 0 -a android.intent.action.SENDTO -d ")
+                .append(shQuote("smsto:$phone"))
+            if (body.isNotEmpty()) sb.append(" --es sms_body ").append(shQuote(body))
+            val res = privilegedExec(sb.toString(), 12)
+            if (res != null && res.exitCode == 0 && !res.stdout.contains("Error:")) {
+                return JSONObject().put("ok", true).put("operation", "sms_draft").put("method", "${backend.id}_am").put("phone", phone)
+            }
+        }
         val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phone)}")).apply {
             putExtra("sms_body", body)
         }
         launchIntent(app, intent)
-        return JSONObject().put("ok", true).put("operation", "sms_draft").put("phone", phone)
+        return JSONObject().put("ok", true).put("operation", "sms_draft").put("method", "android_intent").put("phone", phone)
     }
 
     private suspend fun openEmailDraft(app: Application, params: JSONObject): JSONObject {
@@ -161,11 +284,7 @@ internal object MobileUseIntentOps {
             }
             candidate
         } else {
-            val candidate = File(linuxCanon, rawPath.removePrefix("/")).canonicalFile
-            require(candidate.path == linuxCanon.path || candidate.path.startsWith(linuxCanon.path + File.separator)) {
-                "拒绝访问容器目录之外的文件：$rawPath"
-            }
-            candidate
+            MobileUseExtraOps.resolveSafeGuestPath(activeLinuxRootDir, rawPath)
         }
         require(src.isFile && src.canRead()) { "未找到要分享/打开的文件：$rawPath" }
         val stageDir = File(app.cacheDir, "exports").apply { mkdirs() }
@@ -211,8 +330,10 @@ internal object MobileUseIntentOps {
         val pkg = params.optString("packageName").trim()
         val extras = params.optJSONObject("extras")
 
-        if (hasPriv && (component.isNotEmpty() || params.optBoolean("useAm", false))) {
-            val sb = StringBuilder("am start")
+        if (hasPriv && (component.isNotEmpty() || params.optBoolean("useAm", true))) {
+            val sb = StringBuilder("am start -W --user 0")
+            val displayId = params.optInt("displayId", -1)
+            if (displayId > 0) sb.append(" --display ").append(displayId).append(" -f 0x18000000")
             if (action.isNotEmpty()) sb.append(" -a ").append(shQuote(action))
             if (component.isNotEmpty()) sb.append(" -n ").append(shQuote(component))
             if (data.isNotEmpty()) sb.append(" -d ").append(shQuote(data))
@@ -229,7 +350,7 @@ internal object MobileUseIntentOps {
             }
             val res = privilegedExec(sb.toString(), 15)
             if (res == null || res.exitCode != 0) throw IllegalStateException("am start 失败：${res?.stdout}")
-            return JSONObject().put("ok", true).put("backend", backend.id).put("output", res.stdout.trim())
+            return JSONObject().put("ok", true).put("backend", backend.id).put("method", "${backend.id}_am").put("output", res.stdout.trim())
         }
 
         val intent = Intent().apply {
@@ -256,6 +377,33 @@ internal object MobileUseIntentOps {
         }
         launchIntent(app, intent)
         return JSONObject().put("ok", true).put("backend", backend.id).put("method", "android_intent")
+    }
+
+    private suspend fun startServiceOp(
+        backend: MobileBackendKind,
+        hasPriv: Boolean,
+        params: JSONObject,
+        privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
+    ): JSONObject {
+        if (!hasPriv) throw IllegalStateException("启动系统或应用后台服务需要 Root 或 Shizuku 驱动")
+        val action = params.optString("action").trim()
+        val component = params.optString("component").trim()
+        val pkg = params.optString("packageName").trim()
+        require(action.isNotEmpty() || component.isNotEmpty()) { "start_service 必须提供 component 或 action" }
+        val cmdBase = if (params.optBoolean("foreground", false)) "am start-foreground-service --user 0" else "am startservice --user 0"
+        val sb = StringBuilder(cmdBase)
+        if (action.isNotEmpty()) sb.append(" -a ").append(shQuote(action))
+        if (component.isNotEmpty()) sb.append(" -n ").append(shQuote(component))
+        if (pkg.isNotEmpty() && component.isEmpty()) sb.append(" -p ").append(shQuote(pkg))
+        val extras = params.optJSONObject("extras")
+        if (extras != null) {
+            extras.keys().forEach { k ->
+                sb.append(" --es ").append(shQuote(k)).append(' ').append(shQuote(extras.opt(k)?.toString().orEmpty()))
+            }
+        }
+        val res = privilegedExec(sb.toString(), 15)
+        if (res == null || res.exitCode != 0) throw IllegalStateException("am startservice 失败：${res?.stdout}")
+        return JSONObject().put("ok", true).put("backend", backend.id).put("output", res.stdout.trim())
     }
 
     private suspend fun sendBroadcastOp(

@@ -412,7 +412,7 @@ internal fun DebugProcPortPanel(
     cache: DebugToolboxUiStateCache,
     listState: LazyListState,
     onProbePort: (Int) -> Unit,
-    onOpenSshWorkspace: () -> Unit,
+    onCopyForwardCmd: (Int) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var subTab by remember { mutableStateOf("procs") } // procs | ports | services
@@ -555,7 +555,7 @@ internal fun DebugProcPortPanel(
                                         }
                                         CompactActionButton(text = "探测", onClick = { onProbePort(pt.port) })
                                         if (target.kind == DebugTargetKind.SSH_HOST) {
-                                            CompactActionButton(text = "转发", tonal = true, onClick = onOpenSshWorkspace)
+                                            CompactActionButton(text = "复制转发", tonal = true, onClick = { onCopyForwardCmd(pt.port) })
                                         }
                                     }
                                 }

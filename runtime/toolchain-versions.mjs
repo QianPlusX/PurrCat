@@ -1,4 +1,4 @@
-// Solbraid 编译器历史版本实时索引解析器（支持 Go / Zig / Node / Java Temurin / Rust / Python / pnpm / Bun / APT）。
+// Galiais 编译器历史版本实时索引解析器（支持 Go / Zig / Node / Java Temurin / Rust / Python / pnpm / Bun / APT）。
 // 自动拉取官方/镜像发布清单并做 15 分钟本地缓存，提供精确版本、渠道标签、包大小与 SHA-256 校验值。
 import fs from "node:fs/promises";
 import path from "node:path";

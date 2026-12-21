@@ -74,6 +74,7 @@ internal fun ProviderBrandAvatar(
     val (accent, tint, glyph) = when {
         isRoutingGroup -> Triple(G.accent, G.accentContainer, GaliaisIcons.SwapHoriz)
         customProtocolId.startsWith("plugin:") -> Triple(G.artifact, G.artifactTint, GaliaisIcons.Plug)
+        customProtocolId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) -> Triple(G.accent, G.accentContainer, GaliaisIcons.Plug)
         protocol == ProviderProtocol.ANTHROPIC_MESSAGES -> Triple(G.claude, G.claudeTint, GaliaisIcons.Sparkles)
         protocol == ProviderProtocol.GOOGLE_GEMINI -> Triple(G.accent, G.accentContainer, GaliaisIcons.Globe)
         protocol == ProviderProtocol.OPENAI_RESPONSES -> Triple(G.codex, G.codexTint, GaliaisIcons.Cpu)
@@ -112,7 +113,7 @@ internal fun ProviderStatusDot(
     )
 }
 
-/** 统一三引擎默认服务商绑定条：带原生引擎图标与清晰选中态，一眼分辨 Codex / Claude / Antigravity 路由归属。 */
+/** 统一全引擎默认服务商绑定条：带原生引擎图标与清晰选中态，一眼分辨六大内置引擎路由归属。 */
 @Composable
 internal fun AgentRouteBindingRow(
     isCodex: Boolean,
@@ -122,40 +123,92 @@ internal fun AgentRouteBindingRow(
     onToggleClaude: () -> Unit,
     onToggleAgy: () -> Unit,
     modifier: Modifier = Modifier,
+    isPi: Boolean = false,
+    isOpenCode: Boolean = false,
+    isOmp: Boolean = false,
+    onTogglePi: (() -> Unit)? = null,
+    onToggleOpenCode: (() -> Unit)? = null,
+    onToggleOmp: (() -> Unit)? = null,
 ) {
     val agyEngine = remember { EngineKind.of("antigravity") }
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AgentBindingChip(
-            engine = EngineKind.CODEX,
-            label = "Codex",
-            selected = isCodex,
-            accent = G.codex,
-            tint = G.codexTint,
-            onClick = onToggleCodex,
-            modifier = Modifier.weight(1f),
-        )
-        AgentBindingChip(
-            engine = EngineKind.CLAUDE,
-            label = "Claude",
-            selected = isClaude,
-            accent = G.claude,
-            tint = G.claudeTint,
-            onClick = onToggleClaude,
-            modifier = Modifier.weight(1f),
-        )
-        AgentBindingChip(
-            engine = agyEngine,
-            label = "Antigravity",
-            selected = isAgy,
-            accent = G.accent,
-            tint = G.accentContainer,
-            onClick = onToggleAgy,
-            modifier = Modifier.weight(1f),
-        )
+    val piEngine = remember { EngineKind.of("pi") }
+    val ocEngine = remember { EngineKind.of("opencode2") }
+    val ompEngine = remember { EngineKind.of("omp") }
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AgentBindingChip(
+                engine = EngineKind.CODEX,
+                label = "Codex",
+                selected = isCodex,
+                accent = G.codex,
+                tint = G.codexTint,
+                onClick = onToggleCodex,
+                modifier = Modifier.weight(1f),
+            )
+            AgentBindingChip(
+                engine = EngineKind.CLAUDE,
+                label = "Claude",
+                selected = isClaude,
+                accent = G.claude,
+                tint = G.claudeTint,
+                onClick = onToggleClaude,
+                modifier = Modifier.weight(1f),
+            )
+            AgentBindingChip(
+                engine = agyEngine,
+                label = "Antigravity",
+                selected = isAgy,
+                accent = G.accent,
+                tint = G.accentContainer,
+                onClick = onToggleAgy,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (onTogglePi != null || onToggleOpenCode != null || onToggleOmp != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (onTogglePi != null) {
+                    AgentBindingChip(
+                        engine = piEngine,
+                        label = "Pi",
+                        selected = isPi,
+                        accent = agentAccent(piEngine),
+                        tint = agentTint(piEngine),
+                        onClick = onTogglePi,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (onToggleOpenCode != null) {
+                    AgentBindingChip(
+                        engine = ocEngine,
+                        label = "OpenCode",
+                        selected = isOpenCode,
+                        accent = agentAccent(ocEngine),
+                        tint = agentTint(ocEngine),
+                        onClick = onToggleOpenCode,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (onToggleOmp != null) {
+                    AgentBindingChip(
+                        engine = ompEngine,
+                        label = "OMP",
+                        selected = isOmp,
+                        accent = agentAccent(ompEngine),
+                        tint = agentTint(ompEngine),
+                        onClick = onToggleOmp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -200,7 +253,7 @@ private fun AgentBindingChip(
     }
 }
 
-/** 顶部当前路由总览条：一屏展示 Codex / Claude / Antigravity 当前实际生效的默认服务商或官方通道。 */
+/** 顶部当前路由总览条：展示六大内置引擎当前实际生效的默认服务商或官方通道。 */
 @Composable
 internal fun ActiveProviderRoutingOverview(
     codexLabel: String,
@@ -209,15 +262,33 @@ internal fun ActiveProviderRoutingOverview(
     claudeCustom: Boolean,
     agyLabel: String,
     agyCustom: Boolean,
+    piLabel: String? = null,
+    piCustom: Boolean = false,
+    openCodeLabel: String? = null,
+    openCodeCustom: Boolean = false,
+    ompLabel: String? = null,
+    ompCustom: Boolean = false,
 ) {
     val agyEngine = remember { EngineKind.of("antigravity") }
+    val piEngine = remember { EngineKind.of("pi") }
+    val ocEngine = remember { EngineKind.of("opencode2") }
+    val ompEngine = remember { EngineKind.of("omp") }
     CrispCard(padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
         Text("当前默认路由", style = SolTheme.typography.labelSmall, color = G.inkSubtle, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            RoutingOverviewTile(EngineKind.CODEX, "Codex", codexLabel, codexCustom, G.codex, Modifier.weight(1f))
-            RoutingOverviewTile(EngineKind.CLAUDE, "Claude", claudeLabel, claudeCustom, G.claude, Modifier.weight(1f))
-            RoutingOverviewTile(agyEngine, "Antigravity", agyLabel, agyCustom, G.accent, Modifier.weight(1f))
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RoutingOverviewTile(EngineKind.CODEX, "Codex", codexLabel, codexCustom, G.codex, Modifier.weight(1f))
+                RoutingOverviewTile(EngineKind.CLAUDE, "Claude", claudeLabel, claudeCustom, G.claude, Modifier.weight(1f))
+                RoutingOverviewTile(agyEngine, "Antigravity", agyLabel, agyCustom, G.accent, Modifier.weight(1f))
+            }
+            if (piLabel != null || openCodeLabel != null || ompLabel != null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    piLabel?.let { RoutingOverviewTile(piEngine, "Pi", it, piCustom, agentAccent(piEngine), Modifier.weight(1f)) }
+                    openCodeLabel?.let { RoutingOverviewTile(ocEngine, "OpenCode", it, openCodeCustom, agentAccent(ocEngine), Modifier.weight(1f)) }
+                    ompLabel?.let { RoutingOverviewTile(ompEngine, "OMP", it, ompCustom, agentAccent(ompEngine), Modifier.weight(1f)) }
+                }
+            }
         }
     }
 }
@@ -382,6 +453,7 @@ internal fun AgentMultiAccountPoolCard(
     agentId: String,
     refreshTrigger: Int = 0,
     onAccountChanged: () -> Unit = {},
+    onPendingSwitchChanged: (Boolean) -> Unit = {},
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val accountVersion by app.conversations.hub.accountSwitchVersion.collectAsState()
@@ -466,6 +538,9 @@ internal fun AgentMultiAccountPoolCard(
         }
     }
     val pendingSwitch = poolJson?.optJSONObject("pendingSwitch")
+    LaunchedEffect(pendingSwitch != null) {
+        onPendingSwitchChanged(pendingSwitch != null)
+    }
     val hasLastBackup = poolJson?.optBoolean("hasLastBackup", false) == true
     val liveObj = poolJson?.optJSONObject("live")
     val liveExists = liveObj?.optBoolean("exists", false) == true

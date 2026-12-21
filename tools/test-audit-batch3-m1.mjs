@@ -153,7 +153,7 @@ test -s "$LOCK_DIR/owner"
 release_update_lock
 test ! -f "$LOCK_DIR/owner"
 acquire_update_lock
-SOLBRAID_HANDOFF="$LOCK_TX" bash "$1" "$WORK_DIR" &
+GALIAIS_HANDOFF="$LOCK_TX" bash "$1" "$WORK_DIR" &
 worker=$!
 await_worker "$worker"
 read -r b p s t < "$LOCK_DIR/owner"
@@ -171,6 +171,7 @@ BACKUP_STAGE=$TX_DIR/backup
 BACKUP_APK=$WORK_DIR/last-known-good.apk
 GENERATION=$WORK_DIR/backup-new
 PKG=mock
+user_id=12
 mkdir -p "$TX_DIR" "$WORK_DIR/backup-old" installed
 echo backup-old > "$WORK_DIR/current"
 echo base > installed/base.apk
@@ -179,6 +180,7 @@ regular_or_absent() { test ! -L "$1"; }
 trusted_directory() { test -d "$1"; }
 trusted_file_or_absent() { test ! -L "$1"; }
 pm() {
+    case "$1" in path|install-create|install) [ "$2" = --user ] && [ "$3" = 12 ] || return 1 ;; esac
     case "$1" in
         path) printf 'package:%s\\n' "$PWD/installed/base.apk" "$PWD/installed/split.en.apk" ;;
         install-create) echo 'Success [42]' ;;

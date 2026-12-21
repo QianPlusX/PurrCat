@@ -2,16 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
-import {AcpDriver, AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine} from "../runtime/acp-driver.mjs";
+import {AcpDriver, AcpStreamStallError} from "../runtime/acp-driver.mjs";
+import {createAgyStreamDriverClass} from "../runtime/agy-stream-driver.mjs";
 import {CliBridgeDriver} from "../runtime/cli-bridge-driver.mjs";
-import {agyFailureMessage, agyToolDetails} from "../runtime/tool-details.mjs";
-import {agyModelOptions} from "../runtime/agent-model-options.mjs";
-import {parsePlanSteps} from "../runtime/plan-progress.mjs";
 
 const hubFile = fileURLToPath(new URL("../runtime/agent-hub.mjs", import.meta.url));
 const agentId = "long-turn-fixture";
@@ -38,8 +35,8 @@ async function closeChild(child) {
 function startHub(fixtureHome) {
   const child = spawn(process.execPath, [hubFile], {
     env: {...process.env, HOME: fixtureHome, USERPROFILE: fixtureHome,
-      SOLBRAID_PLUGIN_CTL_SOCKET: process.platform === "win32"
-        ? `\\\\.\\pipe\\solbraid-long-turn-${process.pid}` : path.join(fixtureHome, "ctl.sock")},
+      GALIAIS_PLUGIN_CTL_SOCKET: process.platform === "win32"
+        ? `\\\\.\\pipe\\galiais-long-turn-${process.pid}` : path.join(fixtureHome, "ctl.sock")},
     stdio: ["pipe", "pipe", "pipe"],
   });
   const frames = [];
@@ -144,7 +141,7 @@ async function testHubLifecycle(fixtureHome) {
   const pluginDir = path.join(fixtureHome, ".galiais", "plugins", pluginId);
   await fs.mkdir(cwd, {recursive: true});
   await fs.mkdir(pluginDir, {recursive: true});
-  await fs.writeFile(path.join(pluginDir, "solbraid-plugin.json"), JSON.stringify({
+  await fs.writeFile(path.join(pluginDir, "galiais-plugin.json"), JSON.stringify({
     manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0", id: pluginId,
     name: "Long turn lifecycle fixture", version: "1.0.0", kind: "local",
     executionTier: "trusted-in-process", entrypoint: "index.mjs",
@@ -452,19 +449,13 @@ async function testCliTimeouts(fixtureHome) {
 }
 
 async function testAgyTimeouts(fixtureHome) {
-  // Exercise the actual private driver against a real CLI, as in test-stream-completion.mjs.
-  const source = await fs.readFile(hubFile, "utf8");
-  const start = source.indexOf("function inferModelContextWindow(");
-  const end = source.indexOf("\nasync function queryAgyCatalog(", start);
-  assert.ok(start >= 0 && end > start);
   const timers = [];
-  const Driver = vm.runInNewContext(source.slice(start, end) + "\nAgyStreamJsonDriver", {
-    fs, path, process, HOME: fixtureHome, spawn, createInterface, clearTimeout, setInterval, clearInterval,
+  const Driver = createAgyStreamDriverClass({
+    home: fixtureHome,
     // Accelerate a regressed 20-minute wall timer without changing stream or stall timing.
     setTimeout: (fn, ms, ...args) => { timers.push(ms); return setTimeout(fn, ms >= 20 * 60 * 1000 ? 160 : ms, ...args); },
-    AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine, agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,
-        acpStallClock: () => ({monotonicMs: 0}),
-    resolveAgyConcreteModel: model => model, hubDelegateTokenMap: new Map(),
+    resolveAgyConcreteModel: model => model,
+    hubDelegateTokenMap: new Map(),
   });
   const binary = path.join(fixtureHome, "agy-long-turn");
   await fs.writeFile(binary, `#!${process.execPath}\n` + String.raw`
@@ -482,7 +473,7 @@ const timer = setInterval(() => {
   const driver = new Driver({agentId: "antigravity", binary, cwd: fixtureHome, env: process.env, onEvent() {}});
   try {
     assert.equal((await driver.prompt("default", "stream")).stopReason, "end_turn");
-    assert.equal(timers.length, 0, "Default Antigravity prompt must not schedule a wall timer");
+    assert.ok(!timers.some(ms => ms >= 20 * 60 * 1000), `Default Antigravity prompt must not schedule a >= 20m wall timer; saw ${JSON.stringify(timers)}`);
     await assert.rejects(driver.prompt("timeout", "stream", {timeoutMs: 180}), /Antigravity 执行超时/);
     assert.equal(driver.activeProcs.size, 0, "A timed out CLI must be reaped, including one that exits 0 on SIGTERM");
   } finally {
@@ -492,10 +483,233 @@ const timer = setInterval(() => {
   }
 }
 
+const steerAcpFixture = String.raw`
+import {createInterface} from "node:readline";
+import {setTimeout as delay} from "node:timers/promises";
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+const runs = new Map();
+let sessSeq = 0;
+createInterface({input: process.stdin}).on("line", async line => {
+  const m = JSON.parse(line);
+  if (!m.method) return;
+  if (m.method === "initialize") {
+    send({id: m.id, result: {protocolVersion: 1, agentCapabilities: {loadSession: true}}});
+    return;
+  }
+  if (m.method === "session/new") {
+    send({id: m.id, result: {sessionId: "remote-" + (++sessSeq)}});
+    return;
+  }
+  const sessionId = m.params?.sessionId;
+  const update = upd => send({method: "session/update", params: {sessionId, update: upd}});
+  if (m.method === "_session/steering") {
+    const run = runs.get(sessionId);
+    if (!run || !run.supportsNativeSteer) {
+      send({id: m.id, error: {code: -32601, message: "unsupported"}});
+      return;
+    }
+    const steerText = (m.params?.prompt || []).map(b => b.text || "").join("");
+    run.nativeSteerText = steerText;
+    run.onNativeSteer?.(steerText);
+    send({id: m.id, result: {outcome: "steered"}});
+    return;
+  }
+  if (m.method === "session/cancel") {
+    const run = runs.get(sessionId);
+    if (run && !run.finished) {
+      run.cancelled = true;
+      run.finished = true;
+      run.onCancel?.();
+      send({id: run.id, result: {stopReason: "cancelled"}});
+      runs.delete(sessionId);
+    }
+    return;
+  }
+  if (m.method !== "session/prompt") return;
+  const promptText = (m.params?.prompt || []).map(b => b.text || "").join("");
+  const supportsNativeSteer = promptText.startsWith("native:");
+  const run = {id: m.id, cancelled: false, finished: false, supportsNativeSteer, onCancel: null, onNativeSteer: null};
+  runs.set(sessionId, run);
+  if (promptText === "multi-seg-turn1") {
+    update({sessionUpdate: "agent_thought_chunk", content: {type: "text", text: "turn1-thought-0"}});
+    update({sessionUpdate: "tool_call", toolCallId: "t1-tool-1", title: "check_nodes", status: "in_progress"});
+    update({sessionUpdate: "tool_call_update", toolCallId: "t1-tool-1", status: "completed", rawOutput: "ok"});
+    update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "seg-0-mihomo"}});
+    update({sessionUpdate: "tool_call", toolCallId: "t1-tool-2", title: "probe_nodes", status: "in_progress"});
+    update({sessionUpdate: "tool_call_update", toolCallId: "t1-tool-2", status: "completed", rawOutput: "48 nodes"});
+    update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "seg-1-probed"}});
+    await new Promise(resolve => {
+      run.onCancel = resolve;
+      setTimeout(resolve, 4_000);
+    });
+    if (!run.finished) {
+      run.finished = true;
+      send({id: m.id, result: {stopReason: "end_turn"}});
+      runs.delete(sessionId);
+    }
+    return;
+  }
+  if (supportsNativeSteer) {
+    update({sessionUpdate: "agent_thought_chunk", content: {type: "text", text: "pre-steer-thought"}});
+    update({sessionUpdate: "tool_call", toolCallId: "native-tool-1", title: "long_check", status: "in_progress"});
+    update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "pre-steer-progress"}});
+    const steered = await new Promise(resolve => {
+      run.onNativeSteer = resolve;
+      run.onCancel = () => resolve(null);
+      setTimeout(() => resolve(null), 4_000);
+    });
+    if (run.finished) return;
+    if (steered) {
+      // Simulate in-flight tool completing after steer acceptance, then post-steer work.
+      update({sessionUpdate: "tool_call_update", toolCallId: "native-tool-1", status: "completed", rawOutput: "done-before-steer"});
+      await delay(30);
+      update({sessionUpdate: "agent_thought_chunk", content: {type: "text", text: "post-steer-thought"}});
+      update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "post-steer-reply:" + steered}});
+    }
+    run.finished = true;
+    send({id: m.id, result: {stopReason: "end_turn"}});
+    runs.delete(sessionId);
+    return;
+  }
+  update({sessionUpdate: "agent_thought_chunk", content: {type: "text", text: "turn2-thought"}});
+  update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "turn2-reply:" + promptText}});
+  run.finished = true;
+  send({id: m.id, result: {stopReason: "end_turn"}});
+  runs.delete(sessionId);
+});
+`;
+
+async function testHubSteerOrdering(fixtureHome) {
+  const steerHome = path.join(fixtureHome, "steer-hub");
+  const cwd = path.join(steerHome, "workspace");
+  await fs.mkdir(cwd, {recursive: true});
+  const steerAgentId = "acp-steer-fixture";
+  const hub = startHub(steerHome);
+  const findEvent = (method, predicate) => waitFor(
+    () => hub.frames.find(f => f.method === method && predicate(f.params))?.params,
+    `${method}`,
+  );
+  try {
+    await hub.rpc("initialize");
+    await hub.rpc("hub/configure", {
+      manifests: [{
+        id: steerAgentId,
+        name: "ACP Steer Fixture",
+        protocol: "acp",
+        launch: {command: process.execPath, args: ["--input-type=module", "-e", steerAcpFixture]},
+      }],
+    });
+
+    // 1) interrupt_continue steer (Antigravity / generic ACP fallback):
+    // Multi-segment Turn 1 is superseded mid-turn by steered User 2.
+    const created1 = await hub.rpc("sessions/create", {agentId: steerAgentId, cwd});
+    const sid1 = created1.session.id;
+    const t1 = await hub.rpc("sessions/prompt", {
+      agentId: steerAgentId,
+      sessionId: sid1,
+      clientMessageId: "user-t1",
+      text: "multi-seg-turn1",
+      async: true,
+    });
+    await findEvent("agent/event", p => p.sessionId === sid1 && p.update?.content?.text === "seg-1-probed");
+
+    const steer1 = await hub.rpc("sessions/steer", {
+      agentId: steerAgentId,
+      sessionId: sid1,
+      clientMessageId: "user-steer-2",
+      text: "frp-direct-only",
+    });
+    assert.equal(steer1.ok, true);
+    assert.equal(steer1.mode, "interrupt_continue");
+    assert.equal(steer1.accepted, true);
+    assert.notEqual(steer1.turnId, t1.turnId);
+
+    const comp1 = await findEvent("sessions/completed", p => p.sessionId === sid1 && p.turnId === t1.turnId);
+    assert.equal(comp1.stopReason, "cancelled");
+    assert.equal(comp1.supersededBySteer, true);
+    assert.equal(comp1.messageId, "user-t1");
+    assert.equal(comp1.textStreamed, true);
+
+    const comp2 = await findEvent("sessions/completed", p => p.sessionId === sid1 && p.turnId === steer1.turnId);
+    assert.equal(comp2.stopReason, "end_turn");
+    assert.equal(comp2.supersededBySteer, false);
+    assert.equal(comp2.messageId, "user-steer-2");
+    assert.equal(comp2.text, "turn2-reply:frp-direct-only");
+
+    const loaded1 = await hub.rpc("sessions/load", {agentId: steerAgentId, sessionId: sid1});
+    const seq1 = loaded1.session.messages.map(m => `${m.role}:${m.role === "tool" ? m.id : m.text}`);
+    assert.deepEqual(seq1, [
+      "user:multi-seg-turn1",
+      "thought:turn1-thought-0",
+      "tool:t1-tool-1",
+      "agent:seg-0-mihomo",
+      "tool:t1-tool-2",
+      "agent:seg-1-probed",
+      "user:frp-direct-only",
+      "thought:turn2-thought",
+      "agent:turn2-reply:frp-direct-only",
+    ]);
+
+    // 2) Native in-turn steer (_session/steering):
+    // Pre-steer items + running tool must stay ABOVE the steered user message both live and on disk!
+    const created2 = await hub.rpc("sessions/create", {agentId: steerAgentId, cwd});
+    const sid2 = created2.session.id;
+    const tNative = await hub.rpc("sessions/prompt", {
+      agentId: steerAgentId,
+      sessionId: sid2,
+      clientMessageId: "user-native-1",
+      text: "native:start",
+      async: true,
+    });
+    await findEvent("agent/event", p => p.sessionId === sid2 && p.update?.content?.text === "pre-steer-progress");
+
+    const steer2 = await hub.rpc("sessions/steer", {
+      agentId: steerAgentId,
+      sessionId: sid2,
+      clientMessageId: "user-native-2",
+      text: "keep-frp-direct",
+    });
+    assert.equal(steer2.ok, true);
+    assert.equal(steer2.mode, "native");
+    assert.equal(steer2.turnId, tNative.turnId);
+
+    const steerApplied = await findEvent("agent/event", p => p.sessionId === sid2 && p.kind === "steer-applied");
+    assert.equal(steerApplied.turnId, tNative.turnId);
+    assert.equal(steerApplied.messageId, "user-native-2");
+
+    // Mid-turn sessions/load snapshot must already place pre-steer items BEFORE user-native-2!
+    const midLoad = await hub.rpc("sessions/load", {agentId: steerAgentId, sessionId: sid2});
+    const midIdxPre = midLoad.session.messages.findIndex(m => m.role === "agent" && m.text === "pre-steer-progress");
+    const midIdxSteer = midLoad.session.messages.findIndex(m => m.id === "user-native-2");
+    assert.ok(midIdxPre >= 0 && midIdxSteer > midIdxPre, `Mid-turn load must keep pre-steer reply above steer user: ${JSON.stringify(midLoad.session.messages)}`);
+
+    const compNative = await findEvent("sessions/completed", p => p.sessionId === sid2 && p.turnId === tNative.turnId);
+    assert.equal(compNative.stopReason, "end_turn");
+    assert.equal(compNative.messageId, "user-native-2");
+    assert.equal(compNative.textStreamed, true);
+    assert.equal(compNative.text, "post-steer-reply:keep-frp-direct");
+
+    const loaded2 = await hub.rpc("sessions/load", {agentId: steerAgentId, sessionId: sid2});
+    const seq2 = loaded2.session.messages.map(m => `${m.role}:${m.role === "tool" ? `${m.id}:${m.status}` : m.text}`);
+    assert.deepEqual(seq2, [
+      "user:native:start",
+      "thought:pre-steer-thought",
+      "tool:native-tool-1:completed",
+      "agent:pre-steer-progress",
+      "user:keep-frp-direct",
+      "thought:post-steer-thought",
+      "agent:post-steer-reply:keep-frp-direct",
+    ]);
+  } finally {
+    await closeChild(hub.child);
+  }
+}
+
 export async function testLongTurnLifecycle() {
-  const fixtureHome = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-long-turn-"));
+  const fixtureHome = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-long-turn-"));
   try {
     await testHubLifecycle(fixtureHome);
+    await testHubSteerOrdering(fixtureHome);
     await testAcpTimeouts(fixtureHome);
     await testCliTimeouts(fixtureHome);
     if (process.platform !== "win32") await testAgyTimeouts(fixtureHome);

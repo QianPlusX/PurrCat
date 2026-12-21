@@ -20,12 +20,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,8 +42,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -119,6 +122,7 @@ import com.galiais.agent.ui.files.FilesProOverlayHost
 import com.galiais.agent.ui.files.FilesProState
 import com.galiais.agent.ui.files.dispatchSelectedDiff
 import com.galiais.agent.ui.files.triggerQuickShareFile
+import com.galiais.agent.ui.files.DirectoryPageLayers
 import com.galiais.agent.ui.files.FilterAndSortTray
 import com.galiais.agent.ui.files.MediaGridTile
 import com.galiais.agent.ui.files.MultiSelectActionBar
@@ -140,6 +144,7 @@ import com.galiais.agent.ui.ds.solLazyGridEdgeFade
 import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -283,6 +288,25 @@ internal fun projectBrowserScope(path: String, trees: List<MountedSafTree>): Fil
     else -> null
 }
 
+private data class FileSearch(
+    val directory: FileRef,
+    val query: String,
+    val content: Boolean,
+    val regex: Boolean,
+    val attempt: Int,
+)
+
+private data class BrowserPage(
+    val tabId: String,
+    val directory: FileRef,
+    val mode: ViewMode,
+    val filter: MediaFilter,
+)
+
+private class BrowserScrollPositions : LinkedHashMap<BrowserPage, Pair<Int, Int>>(32, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BrowserPage, Pair<Int, Int>>?) = size > 32
+}
+
 @Composable
 fun FilesScreen(
     app: GaliaisApplication,
@@ -297,20 +321,20 @@ fun FilesScreen(
     onReferenceFile: (cwd: String, file: String) -> Unit,
 ) {
     val fm = app.fileManager
-    val runtime by app.runtime.snapshot.collectAsState()
-    val rootAvailable by app.runtime.rootAvailable.collectAsState()
-    val tabs by fm.tabs.collectAsState()
-    val activeTabId by fm.activeTabId.collectAsState()
-    val clipboard by fm.clipboard.collectAsState()
-    val transfers by fm.transfers.collectAsState()
-    val sortField by fm.sortField.collectAsState()
-    val sortAsc by fm.sortAsc.collectAsState()
-    val viewMode by fm.viewMode.collectAsState()
-    val showHidden by fm.showHidden.collectAsState()
-    val rootWriteUnlocked by fm.rootWriteUnlocked.collectAsState()
-    val backupOnRootEdit by fm.backupOnRootEdit.collectAsState()
-    val pendingSharedUris by fm.pendingSharedUris.collectAsState()
-    val safTrees by fm.mountedSafTrees.collectAsState()
+    val runtime by app.runtime.snapshot.collectAsStateWithLifecycle()
+    val rootAvailable by app.runtime.rootAvailable.collectAsStateWithLifecycle()
+    val tabs by fm.tabs.collectAsStateWithLifecycle()
+    val activeTabId by fm.activeTabId.collectAsStateWithLifecycle()
+    val clipboard by fm.clipboard.collectAsStateWithLifecycle()
+    val transfers by fm.transfers.collectAsStateWithLifecycle()
+    val sortField by fm.sortField.collectAsStateWithLifecycle()
+    val sortAsc by fm.sortAsc.collectAsStateWithLifecycle()
+    val viewMode by fm.viewMode.collectAsStateWithLifecycle()
+    val showHidden by fm.showHidden.collectAsStateWithLifecycle()
+    val rootWriteUnlocked by fm.rootWriteUnlocked.collectAsStateWithLifecycle()
+    val backupOnRootEdit by fm.backupOnRootEdit.collectAsStateWithLifecycle()
+    val pendingSharedUris by fm.pendingSharedUris.collectAsStateWithLifecycle()
+    val safTrees by fm.mountedSafTrees.collectAsStateWithLifecycle()
 
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
     val activeScope = activeTab.scope
@@ -323,11 +347,12 @@ fun FilesScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
+    val scrollPositions = remember { BrowserScrollPositions() }
     var entries by remember { mutableStateOf<List<FileNode>>(emptyList()) }
     var gitStatuses by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var mountInfo by remember { mutableStateOf<MountInfo?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var mountInfo by remember(directory) { mutableStateOf<MountInfo?>(null) }
+    var loading by remember(directory) { mutableStateOf(true) }
+    var error by remember(directory) { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
     var loadedDirectory by remember { mutableStateOf<FileRef?>(null) }
     var revealedFile by remember { mutableStateOf<FileRevealRequest?>(null) }
@@ -336,7 +361,7 @@ fun FilesScreen(
     var showFilterTray by remember { mutableStateOf(false) }
 
     // 多选态
-    var selectedPaths by remember(activeTabId, path) { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedPaths by remember(activeTabId, directory) { mutableStateOf<Set<String>>(emptySet()) }
     val selectionMode = selectedPaths.isNotEmpty()
 
     // 搜索态（文件名搜索 + 全文 Grep 搜索）
@@ -344,11 +369,13 @@ fun FilesScreen(
     var searchQuery by remember { mutableStateOf("") }
     var searchContentMode by remember { mutableStateOf(false) }
     var searchRegex by remember { mutableStateOf(false) }
-    var searchResults by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
-    var searchBusy by remember { mutableStateOf(false) }
-    var searchGeneration by remember { mutableIntStateOf(0) }
-    var searchError by remember { mutableStateOf<String?>(null) }
     var searchRetry by remember { mutableIntStateOf(0) }
+    val searchRequest = remember(searching, directory, searchQuery, searchContentMode, searchRegex, searchRetry) {
+        if (searching && searchQuery.isNotBlank()) FileSearch(directory, searchQuery, searchContentMode, searchRegex, searchRetry) else null
+    }
+    var searchResults by remember(searchRequest) { mutableStateOf<List<SearchHit>?>(null) }
+    var searchError by remember(searchRequest) { mutableStateOf<String?>(null) }
+    val searchBusy = searchRequest != null && searchResults == null && searchError == null
     val searchRegexError = remember(searchQuery, searchRegex) { validateFileSearchRegex(searchQuery, searchRegex) }
 
     // 编辑器与全格式查看器路由态
@@ -547,70 +574,81 @@ fun FilesScreen(
         onConsumeRequestedFile()
     }
 
-    // Never leave the previous folder's actions on screen while a new directory is loading.
+    // The visible layer owns the previous rows. Only publish a result after the read succeeds.
     LaunchedEffect(directory, sortField, sortAsc, showHidden, reload, hasRoot) {
-        if (loadedDirectory != directory) {
-            entries = emptyList()
-            mountInfo = null
-            gitStatuses = emptyMap()
-        }
-        loadedDirectory = null
-        loading = true; error = null
-        try {
-            entries = fm.list(activeScope, path)
-            loadedDirectory = FileRef(activeScope, path)
-            mountInfo = if (activeScope.isRootElevated) fm.queryMountInfo(activeScope, path) else null
-            gitStatuses = if (runtime.ready && activeScope in setOf(FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT)) {
-                runCatching {
-                    val res = legacyFiles.exec(listOf("git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall"), path, timeoutMs = 4_000)
-                    if (res.exitCode != 0) emptyMap()
-                    else buildMap {
-                        res.stdout.lineSequence().forEach { line ->
-                            if (line.length >= 4) {
-                                val code = line.substring(0, 2).trim().take(1)
-                                val rel = line.substring(3).trim().removeSurrounding("\"").substringBefore('/')
-                                if (rel.isNotBlank() && code.isNotBlank()) put(rel, code)
-                            }
-                        }
-                    }
-                }.getOrDefault(emptyMap())
-            } else emptyMap()
+        loading = true
+        error = null
+        val nodes = try {
+            fm.list(activeScope, path)
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (e: Exception) {
-            error = e.message ?: "读取目录失败"
+        } catch (failure: Exception) {
+            ensureActive()
+            error = failure.message ?: "读取目录失败"
             entries = emptyList()
-        } finally {
+            selectedPaths = emptySet()
+            loadedDirectory = null
+            mountInfo = null
+            gitStatuses = emptyMap()
             loading = false
+            return@LaunchedEffect
         }
+        ensureActive()
+        if (loadedDirectory != directory) gitStatuses = emptyMap()
+        entries = nodes
+        loadedDirectory = directory
+        loading = false
+        val mount = if (activeScope.isRootElevated) {
+            try {
+                fm.queryMountInfo(activeScope, path)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        ensureActive()
+        mountInfo = mount
+        val statuses: Map<String, String> = if (runtime.ready && activeScope in setOf(FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT)) {
+            try {
+                val res = legacyFiles.exec(listOf("git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall"), path, timeoutMs = 4_000)
+                if (res.exitCode != 0) emptyMap()
+                else buildMap {
+                    res.stdout.lineSequence().forEach { line ->
+                        if (line.length >= 4) {
+                            val code = line.substring(0, 2).trim().take(1)
+                            val rel = line.substring(3).trim().removeSurrounding("\"").substringBefore('/')
+                            if (rel.isNotBlank() && code.isNotBlank()) put(rel, code)
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        } else emptyMap()
+        ensureActive()
+        gitStatuses = statuses
     }
 
     // 双模搜索防抖
-    LaunchedEffect(searching, searchQuery, searchContentMode, searchRegex, activeScope, path, searchRetry) {
-        val gen = ++searchGeneration
-        searchBusy = true
+    LaunchedEffect(searchRequest) {
+        if (searchRequest == null) return@LaunchedEffect
+        if (searchRegexError != null) {
+            searchError = searchRegexError
+            return@LaunchedEffect
+        }
+        delay(220)
         try {
-            if (searchGeneration == gen) {
-                searchError = null
-                searchResults = emptyList()
-            }
-            if (!searching || searchQuery.isBlank()) return@LaunchedEffect
-            if (searchRegexError != null) {
-                if (searchGeneration == gen) searchError = searchRegexError
-                return@LaunchedEffect
-            }
-            delay(220)
-            val results = fm.search(activeScope, path, searchQuery, contentSearch = searchContentMode, useRegex = searchRegex)
-            if (searchGeneration == gen) searchResults = results
-        } catch (c: CancellationException) {
-            throw c
-        } catch (e: Exception) {
-            if (searchGeneration == gen) {
-                searchError = e.message?.takeIf { it.isNotBlank() } ?: "搜索失败，请重试"
-                searchResults = emptyList()
-            }
-        } finally {
-            if (searchGeneration == gen) searchBusy = false
+            val results = fm.search(activeScope, path, searchRequest.query, contentSearch = searchRequest.content, useRegex = searchRequest.regex)
+            ensureActive()
+            searchResults = results
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ensureActive()
+            searchError = failure.message?.takeIf { it.isNotBlank() } ?: "搜索失败，请重试"
         }
     }
 
@@ -654,10 +692,11 @@ fun FilesScreen(
     val preview = rememberBackPreview(activeTab, pageActive && !selectionMode && !searching && backTarget != null) {
         if (fm.activeTab == activeTab && backTarget != null && fm.goBack()) {
             // Hand off the preview while the normal load refreshes the directory and its metadata.
-            entries = previewEntries.orEmpty()
-            loadedDirectory = backTarget.takeIf { previewEntries != null }
-            gitStatuses = emptyMap()
-            mountInfo = null
+            previewEntries?.let {
+                entries = it
+                loadedDirectory = backTarget
+                gitStatuses = emptyMap()
+            }
         }
     }
     LaunchedEffect(preview, backTarget, sortField, sortAsc, showHidden, hasRoot) {
@@ -672,20 +711,21 @@ fun FilesScreen(
         }
     }
 
-    val visibleEntries = remember(entries, mediaFilter, gitStatuses) {
-        entries
-            .filter { TextCodec.matchesMediaFilter(it, mediaFilter) }
-            .map { n -> val st = gitStatuses[n.name]; if (st != null) n.copy(gitStatus = st) else n }
-    }
-    val siblingImages = remember(entries) {
-        entries.filter { !it.isDirectory && it.extension in IMAGE_EXTENSIONS }.map { it.ref }
+    val ready = loadedDirectory == directory
+    val visibleEntries = remember(ready, entries, mediaFilter, gitStatuses) {
+        if (!ready) return@remember emptyList()
+        val filtered = if (mediaFilter == MediaFilter.ALL) entries
+        else entries.filter { TextCodec.matchesMediaFilter(it, mediaFilter) }
+        if (gitStatuses.isEmpty()) filtered else filtered.map { node ->
+            gitStatuses[node.name]?.let { node.copy(gitStatus = it) } ?: node
+        }
     }
 
     Box(modifier.fillMaxSize()) {
         SolWorkspaceFrame(Modifier.fillMaxSize(), header = {
             // ── 第 1 层：极简对齐页头（统一 56/64dp，与会话/SSH 页视觉节奏完全一致） ──
             Row(
-                modifier = Modifier.fillMaxWidth().height(52.dp).padding(start = if (selectionMode || backTarget != null) 6.dp else 16.dp, end = 6.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = if (selectionMode || backTarget != null) 6.dp else 16.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
@@ -722,7 +762,7 @@ fun FilesScreen(
                     }
                     TabCounterButton(count = tabs.size, onClick = { showTabSheet = true })
                     IconButton(onClick = { showBookmarksSheet = true }, modifier = Modifier.size(38.dp)) {
-                        SolIcon(GaliaisIcons.BookOpen, contentDescription = "书签与回收站", tint = G.inkMuted, modifier = Modifier.size(19.dp))
+                        SolIcon(GaliaisIcons.Bookmark, contentDescription = "书签与回收站", tint = G.inkMuted, modifier = Modifier.size(19.dp))
                     }
                     Box {
                         IconButton(onClick = { proState.showHeaderMore = true }, modifier = Modifier.size(38.dp)) {
@@ -805,7 +845,7 @@ fun FilesScreen(
                 }
             }
         }) {
-            if (searching) {
+            val searchPanel: @Composable ColumnScope.() -> Unit = {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SearchBar(
                         value = searchQuery,
@@ -841,14 +881,14 @@ fun FilesScreen(
                             }
                         }
                     }
-                    if (searchQuery.isNotBlank() && !searchBusy && searchError == null && searchResults.isNotEmpty()) {
+                    if (searchQuery.isNotBlank() && !searchBusy && searchError == null && !searchResults.isNullOrEmpty()) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                "找到 ${searchResults.size} 处匹配",
+                                "找到 ${searchResults.orEmpty().size} 处匹配",
                                 style = SolTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,
                                 color = G.inkMuted,
@@ -866,59 +906,72 @@ fun FilesScreen(
                     }
                 }
                 val floatingNavBottom = LocalFloatingNavBottomInset.current
-                val searchListState = rememberLazyListState()
-                LazyColumn(
-                    state = searchListState,
-                    modifier = Modifier.weight(1f).fillMaxWidth().solLazyListEdgeFade(searchListState),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 24.dp + floatingNavBottom),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (searchResults.isEmpty() && searchQuery.isNotBlank() && !searchBusy && searchError == null) {
-                        item {
-                            Surface(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
-                                shape = D.shape(12.dp),
-                                color = G.surface,
-                                border = BorderStroke(0.75.dp, G.border),
-                            ) {
-                                Column(
-                                    Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    SolIcon(GaliaisIcons.Search, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(28.dp))
-                                    Text("未找到与「$searchQuery」匹配的结果", style = SolTheme.typography.bodyMedium, color = G.ink, textAlign = TextAlign.Center)
-                                    Text("试试更短的关键词，或切换文件名 / 全文搜索。", style = SolTheme.typography.bodySmall, color = G.inkMuted, textAlign = TextAlign.Center)
-                                    CompactActionButton(text = "清空搜索", ghost = true, onClick = { searchQuery = "" })
-                                }
-                            }
-                        }
-                    }
-                    itemsIndexed(searchResults, key = { idx, h -> "${h.path}:${h.lineNumber}:$idx" }, contentType = { _, _ -> "search-hit" }) { _, hit ->
-                        val hitRef = FileRef(hit.scope, hit.path)
-                        CrispCard(
-                            padding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
-                            onClick = {
-                                if (hit.isDirectory) {
-                                    searching = false; searchQuery = ""
-                                    fm.navigate(hit.scope, hit.path)
-                                } else if (hit.lineNumber != null) {
-                                    editorTarget = hitRef to hit.lineNumber
-                                } else {
-                                    openNodeSmart(FileNode(hit.scope, hit.path, hit.name, isDirectory = false, size = hit.size))
-                                }
-                            },
+                if (searchRequest != null && searchError == null) {
+                    DirectoryPageLayers(
+                        requested = searchRequest,
+                        rows = searchResults,
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        animateSize = false,
+                        retainWhileLoading = { it.directory == directory },
+                        isBack = { false },
+                    ) { page, hits, _ ->
+                        if (hits == null) return@DirectoryPageLayers
+                        val searchListState = rememberLazyListState()
+                        LazyColumn(
+                            state = searchListState,
+                            modifier = Modifier.fillMaxSize().solLazyListEdgeFade(searchListState),
+                            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 24.dp + floatingNavBottom),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(hit.name, style = SolTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                hit.lineNumber?.let { TagPill("L$it", fg = G.accent, bg = G.accentContainer) }
+                            if (hits.isEmpty()) {
+                                item {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                                        shape = D.shape(12.dp),
+                                        color = G.surface,
+                                        border = BorderStroke(0.75.dp, G.border),
+                                    ) {
+                                        Column(
+                                            Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            SolIcon(GaliaisIcons.Search, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(28.dp))
+                                            Text("未找到与「${page.query}」匹配的结果", style = SolTheme.typography.bodyMedium, color = G.ink, textAlign = TextAlign.Center)
+                                            Text("试试更短的关键词，或切换文件名 / 全文搜索。", style = SolTheme.typography.bodySmall, color = G.inkMuted, textAlign = TextAlign.Center)
+                                            CompactActionButton(text = "清空搜索", ghost = true, onClick = { searchQuery = "" })
+                                        }
+                                    }
+                                }
                             }
-                            Text(hit.path, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            hit.previewLine?.let { Text(it, style = SolTextRole.CodeCaption.style(), color = G.ink, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                            itemsIndexed(hits, key = { idx, h -> "${h.path}:${h.lineNumber}:$idx" }, contentType = { _, _ -> "search-hit" }) { _, hit ->
+                                val hitRef = FileRef(hit.scope, hit.path)
+                                CrispCard(
+                                    padding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                                    onClick = {
+                                        if (hit.isDirectory) {
+                                            searching = false; searchQuery = ""
+                                            fm.navigate(hit.scope, hit.path)
+                                        } else if (hit.lineNumber != null) {
+                                            editorTarget = hitRef to hit.lineNumber
+                                        } else {
+                                            openNodeSmart(FileNode(hit.scope, hit.path, hit.name, isDirectory = false, size = hit.size))
+                                        }
+                                    },
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(hit.name, style = SolTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        hit.lineNumber?.let { TagPill("L$it", fg = G.accent, bg = G.accentContainer) }
+                                    }
+                                    Text(hit.path, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    hit.previewLine?.let { Text(it, style = SolTextRole.CodeCaption.style(), color = G.ink, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                                }
+                            }
                         }
                     }
                 }
-            } else {
+            }
+            val browserPanel: @Composable ColumnScope.() -> Unit = browser@{
                 // ── 第 2.5 层：一体化路径面包屑 + 筛选/视图工具栏 ──────────────
                 PathAndUtilityBar(
                     path = path,
@@ -949,7 +1002,7 @@ fun FilesScreen(
                     onSelectSort = { fm.setSort(it) },
                     onToggleHidden = { fm.setShowHidden(!showHidden) },
                 )
-                if (!showFilterTray && mediaFilter != MediaFilter.ALL) {
+                AnimatedExpandable(!showFilterTray && mediaFilter != MediaFilter.ALL) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1017,7 +1070,9 @@ fun FilesScreen(
                     )
                 }
 
-                if (activeScope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(context) && !hasRoot && !path.startsWith("saf://")) {
+                if (activeScope == FileScope.ANDROID_STORAGE && !hasRoot && !path.startsWith("saf://") &&
+                    !LocalFsHelper.hasAllFilesAccess(context) && !fm.isAppStorageDirectory(path)
+                ) {
                     SolCallout(
                         title = "访问外部存储需要授权",
                         body = if (safTrees.isNotEmpty()) "已挂载 ${safTrees.size} 个外部目录可在上方切换；访问完整内部存储需授予所有文件权限"
@@ -1077,40 +1132,63 @@ fun FilesScreen(
                     }
                 }
 
+                if (!ready && error != null) return@browser
                 val floatingNavBottom = LocalFloatingNavBottomInset.current
                 val tabIndex = tabs.indexOfFirst { it.id == activeTabId }.coerceAtLeast(0)
-                val change = rememberTabChange(
-                    active = directory,
+                val requested = BrowserPage(activeTab.id, directory, viewMode, mediaFilter)
+                val previewRows = remember(previewEntries, mediaFilter) {
+                    if (mediaFilter == MediaFilter.ALL) previewEntries else previewEntries?.filter { TextCodec.matchesMediaFilter(it, mediaFilter) }
+                }
+                DirectoryPageLayers(
+                    requested = requested,
+                    rows = visibleEntries.takeIf { ready },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                     index = tabIndex * FileScope.entries.size + activeScope.ordinal,
-                    previewing = preview != null,
-                    requireIndexChange = true,
-                    label = "fileSource",
-                )
-                val previous = if (preview != null) backTarget else change?.outgoing
-                val pages = if (previous != null && previous != directory) listOf(directory, previous) else listOf(directory)
-                PageLayers(pages, directory, Modifier.weight(1f).fillMaxWidth(), backTarget, preview, change) { page ->
-                    val isPreview = page != directory
-                    // Keep visible rows on the outgoing layer even after the new folder starts loading.
-                    val lastRows = remember { mutableStateOf<List<FileNode>>(emptyList()) }
-                    if (!isPreview) SideEffect { lastRows.value = visibleEntries }
-                    val rows = if (page == change?.outgoing) {
-                        lastRows.value
-                    } else if (isPreview) {
-                        val nodes = previewEntries
-                        if (nodes == null) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(page.path, style = SolTextRole.CodeCaption.style(), color = G.inkMuted,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                            return@PageLayers
+                    previous = backTarget?.let { requested.copy(directory = it) },
+                    preview = preview,
+                    previewRows = previewRows,
+                    animateSize = false,
+                    retainWhileLoading = { old ->
+                        (!old.directory.scope.isRootElevated || hasRoot) &&
+                            (!old.directory.path.startsWith("saf://") || safTrees.any { it.id == old.directory.path.removePrefix("saf://").substringBefore('/') })
+                    },
+                    isBack = { old ->
+                        val from = old.directory
+                        old.tabId == requested.tabId && when {
+                            from == directory -> if (old.mode != viewMode) viewMode < old.mode else mediaFilter < old.filter
+                            activeTab.forwardStack.lastOrNull() == "${from.scope.id}|${from.path}" -> true
+                            from.scope != directory.scope -> false
+                            else -> from.parentPath == path || from.path.startsWith(path.trimEnd('/') + "/")
                         }
-                        remember(nodes, mediaFilter) { nodes.filter { TextCodec.matchesMediaFilter(it, mediaFilter) } }
-                    } else visibleEntries
-                    if (viewMode == ViewMode.GRID) {
-                        val gridState = rememberLazyGridState()
-                        LaunchedEffect(activeTabId) { if (!isPreview) gridState.scrollToItem(0) }
-                        LaunchedEffect(pendingRevealScroll, loadedDirectory, rows) {
-                            if (isPreview) return@LaunchedEffect
+                    },
+                ) { page, rows, interactive ->
+                    if (rows == null) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(page.directory.path, style = SolTextRole.CodeCaption.style(), color = G.inkMuted,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        return@DirectoryPageLayers
+                    }
+                    if (rows.isEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 56.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SolIcon(GaliaisIcons.Folder, contentDescription = null, tint = G.inkSubtle, modifier = Modifier.size(34.dp))
+                            Text(if (page.filter == MediaFilter.ALL) "当前目录为空" else "该分类下暂无文件", style = SolTheme.typography.bodyMedium, color = G.inkMuted)
+                            Text("点击右下角 + 可新建文件、目录或从外部上传", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+                        }
+                        return@DirectoryPageLayers
+                    }
+                    val anchor = remember { scrollPositions[page] }
+                    if (page.mode == ViewMode.GRID) {
+                        val gridState = rememberLazyGridState(anchor?.first ?: 0, anchor?.second ?: 0)
+                        DisposableEffect(gridState) {
+                            onDispose { scrollPositions[page] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
+                        }
+                        LaunchedEffect(interactive, pendingRevealScroll, loadedDirectory, rows) {
+                            if (!interactive) return@LaunchedEffect
                             val target = pendingRevealScroll ?: return@LaunchedEffect
                             if (loadedDirectory != FileRef(target.scope, target.parentPath)) return@LaunchedEffect
                             val index = rows.indexOfFirst { it.ref == target }
@@ -1145,11 +1223,13 @@ fun FilesScreen(
                             }
                         }
                     } else {
-                        val listState = rememberLazyListState()
+                        val listState = rememberLazyListState(anchor?.first ?: 0, anchor?.second ?: 0)
+                        DisposableEffect(listState) {
+                            onDispose { scrollPositions[page] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+                        }
                         val (dirEntries, fileEntries) = remember(rows) { rows.partition { it.isDirectory } }
-                        LaunchedEffect(activeTabId) { if (!isPreview) listState.scrollToItem(0) }
-                        LaunchedEffect(pendingRevealScroll, loadedDirectory, dirEntries, fileEntries) {
-                            if (isPreview) return@LaunchedEffect
+                        LaunchedEffect(interactive, pendingRevealScroll, loadedDirectory, dirEntries, fileEntries) {
+                            if (!interactive) return@LaunchedEffect
                             val target = pendingRevealScroll ?: return@LaunchedEffect
                             if (loadedDirectory != FileRef(target.scope, target.parentPath)) return@LaunchedEffect
                             val index = fileRevealListIndex(dirEntries, fileEntries, target.path)
@@ -1164,19 +1244,6 @@ fun FilesScreen(
                             modifier = Modifier.fillMaxSize().solLazyListEdgeFade(listState),
                             contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 96.dp + floatingNavBottom),
                         ) {
-                            if (rows.isEmpty() && (isPreview || (!loading && error == null))) {
-                                item(key = "empty", contentType = "empty") {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 56.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        SolIcon(GaliaisIcons.Folder, contentDescription = null, tint = G.inkSubtle, modifier = Modifier.size(34.dp))
-                                        Text(if (mediaFilter == MediaFilter.ALL) "当前目录为空" else "该分类下暂无文件", style = SolTheme.typography.bodyMedium, color = G.inkMuted)
-                                        Text("点击右下角 + 可新建文件、目录或从外部上传", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
-                                    }
-                                }
-                            }
                             if (showSectionHeaders) {
                                 item(key = "sec_dirs", contentType = "section") { SectionLabel("文件夹 · ${dirEntries.size}") }
                             }
@@ -1185,7 +1252,7 @@ fun FilesScreen(
                                     isFirst = idx == 0,
                                     isLast = idx == dirEntries.lastIndex,
                                     showDividerBelow = idx < dirEntries.lastIndex,
-                                    compact = viewMode == ViewMode.COMPACT,
+                                    compact = page.mode == ViewMode.COMPACT,
                                 ) {
                                     val sel = node.path in selectedPaths
                                     // 目录大小走增量索引：命中即秒显，未命中后台统计后刷新本行。
@@ -1195,7 +1262,7 @@ fun FilesScreen(
                                     }
                                     FileListRow(
                                         node = node,
-                                        viewMode = viewMode,
+                                        viewMode = page.mode,
                                         selectionMode = selectionMode,
                                         selected = sel,
                                         highlighted = revealedFile?.ref == node.ref,
@@ -1214,12 +1281,12 @@ fun FilesScreen(
                                     isFirst = idx == 0,
                                     isLast = idx == fileEntries.lastIndex,
                                     showDividerBelow = idx < fileEntries.lastIndex,
-                                    compact = viewMode == ViewMode.COMPACT,
+                                    compact = page.mode == ViewMode.COMPACT,
                                 ) {
                                     val sel = node.path in selectedPaths
                                     FileListRow(
                                         node = node,
-                                        viewMode = viewMode,
+                                        viewMode = page.mode,
                                         selectionMode = selectionMode,
                                         selected = sel,
                                         highlighted = revealedFile?.ref == node.ref,
@@ -1232,6 +1299,9 @@ fun FilesScreen(
                         }
                     }
                 }
+            }
+            AnimatedTabContent(searching, Modifier.weight(1f).fillMaxWidth(), animateSize = false, label = "fileSearch") { search ->
+                Column(Modifier.fillMaxSize(), content = if (search) searchPanel else browserPanel)
             }
         }
 
@@ -1449,6 +1519,11 @@ fun FilesScreen(
     }
 
     viewerTarget?.let { ref ->
+        val siblingImages = remember(ready, entries) {
+            if (!ready) emptyList() else entries.mapNotNull {
+                if (!it.isDirectory && it.extension in IMAGE_EXTENSIONS) it.ref else null
+            }
+        }
         UniversalFileViewerDialog(
             app = app,
             fileRef = ref,

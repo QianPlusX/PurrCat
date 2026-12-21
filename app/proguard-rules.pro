@@ -1,4 +1,4 @@
-# Solbraid Release R8 / ProGuard 保护规则
+# Galiais Release R8 / ProGuard 保护规则
 
 # 保护所有 WebView @JavascriptInterface 原生桥接类与方法不被 R8 混淆/裁剪
 -keepattributes JavascriptInterface
@@ -31,10 +31,12 @@
 -keep class com.galiais.agent.ui.ArtifactWebViewPool$PooledArtifactWebView { *; }
 -keep class com.galiais.agent.engine.mobile.MobileDisplayHost { *; }
 -keep class com.galiais.agent.engine.mobile.MobileDisplayHost$* { *; }
--keep class com.galiais.agent.engine.mobile.SolbraidAccessibilityService { *; }
--keep class com.galiais.agent.engine.mobile.SolbraidNotificationListenerService { *; }
--keep class com.galiais.agent.engine.mobile.SolbraidShizukuUserService { *; }
--keep class com.galiais.agent.engine.mobile.ISolbraidShizukuService** { *; }
+-keep class com.galiais.agent.engine.mobile.MobileControlHost { *; }
+-keep class com.galiais.agent.engine.mobile.MobileControlHost$* { *; }
+-keep class com.galiais.agent.engine.mobile.GaliaisAccessibilityService { *; }
+-keep class com.galiais.agent.engine.mobile.GaliaisNotificationListenerService { *; }
+-keep class com.galiais.agent.engine.mobile.GaliaisShizukuUserService { *; }
+-keep class com.galiais.agent.engine.mobile.IGaliaisShizukuService** { *; }
 -keep class com.galiais.agent.engine.mobile.MobileUseStopReceiver { *; }
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }

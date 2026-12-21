@@ -210,7 +210,7 @@ internal fun TerminalVideoPlayerOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                SolIcon(GaliaisIcons.Play, contentDescription = null, tint = scheme.accentColor, modifier = Modifier.size(13.dp))
+                SolIcon(GaliaisIcons.Film, contentDescription = null, tint = scheme.accentColor, modifier = Modifier.size(13.dp))
                 Text(
                     source.title.ifBlank { "终端视频播放" },
                     style = SolTextRole.CodeCaption.style(),
@@ -374,13 +374,16 @@ internal fun TerminalVideoPlayerOverlay(
     }
 
     if (fullscreen) {
+        val dialogOrder = remember { nextModalLayerOrder() }
         Dialog(
             onDismissRequest = { fullscreen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {
-            SyncFullscreenDialogWindow()
-            Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
-                playerBody(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding())
+            InWindowModalHost(layerOrder = dialogOrder) {
+                SyncFullscreenDialogWindow()
+                Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
+                    playerBody(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding())
+                }
             }
         }
     } else {

@@ -52,13 +52,23 @@ class AuditBatch1M3Test {
         val key = ConversationKey(EngineKind.CODEX, "chat")
         val request = PendingRequest.CommandApproval(key.engine, 42, key, "command", null, null)
         val pending = listOf(request)
-        assertSame(request, pendingNotificationDecision(false, key.engine.id, "chat", "42", pending))
-        assertNull(pendingNotificationDecision(true, key.engine.id, "chat", "42", pending))
-        assertNull(pendingNotificationDecision(false, "other", "chat", "42", pending))
-        assertNull(pendingNotificationDecision(false, key.engine.id, "other", "42", pending))
-        assertNull(pendingNotificationDecision(false, key.engine.id, null, "42", pending))
-        assertNull(pendingNotificationDecision(false, key.engine.id, "chat", "41", pending))
-        assertNull(pendingNotificationDecision(false, key.engine.id, "chat", "42", emptyList()))
+        assertSame(request, pendingNotificationDecision(false, key.engine.id, "chat", "42", pending, request.surfaceId))
+        assertNull(pendingNotificationDecision(true, key.engine.id, "chat", "42", pending, request.surfaceId))
+        assertNull(pendingNotificationDecision(false, "other", "chat", "42", pending, request.surfaceId))
+        assertNull(pendingNotificationDecision(false, key.engine.id, "other", "42", pending, request.surfaceId))
+        assertNull(pendingNotificationDecision(false, key.engine.id, null, "42", pending, request.surfaceId))
+        assertNull(pendingNotificationDecision(false, key.engine.id, "chat", "41", pending, request.surfaceId))
+        assertNull(pendingNotificationDecision(false, key.engine.id, "chat", "42", emptyList(), request.surfaceId))
+    }
+
+    @Test fun oldNotificationCannotAnswerReusedRequestId() {
+        val key = ConversationKey(EngineKind.CODEX, "chat")
+        val old = PendingRequest.CommandApproval(key.engine, 42, key, "old", null, null)
+        val current = old.copy(command = "new")
+        val pending = listOf(current)
+        assertNull(pendingNotificationDecision(false, key.engine.id, key.id, "42", pending, old.surfaceId))
+        assertNull(pendingNotificationDecision(false, key.engine.id, key.id, "42", pending, null))
+        assertSame(current, pendingNotificationDecision(false, key.engine.id, key.id, "42", pending, current.surfaceId))
     }
 
     @Test fun publicNotificationsUseOnlyGenericPhaseCopy() {

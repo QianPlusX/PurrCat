@@ -9,7 +9,7 @@ import {fileURLToPath} from "node:url";
 import {detectProviderEndpoint, normalizeProviderEndpoint} from "../runtime/provider-endpoints.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-provider-setup-"));
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-provider-setup-"));
 const requests = [];
 const upstream = http.createServer(async (req, res) => {
   const chunks = [];

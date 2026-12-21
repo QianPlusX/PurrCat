@@ -173,7 +173,7 @@ internal class DebugMultiOsExecutor(private val app: GaliaisApplication) {
                 status = DebugCheckStatus.FAIL,
                 summary = ping?.error?.ifBlank { "无法连接电脑代理" } ?: "心跳超时",
                 detail = "目标端点：${host.endpointSummary}",
-                actionHint = if (host.transport == "usb") "请检查数据线与电脑端 adb reverse / solbraid-desktop 是否运行" else "请检查电脑防火墙与网络连通性",
+                actionHint = if (host.transport == "usb") "请检查数据线与电脑端 adb reverse / galiais-desktop 是否运行" else "请检查电脑防火墙与网络连通性",
             )
             return@withContext out
         }

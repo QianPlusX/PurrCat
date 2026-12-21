@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://purrcat.dev/schemas/plugin-sdui-v1.schema.json",
+  "title": "PurrCat Native SDUI Payload",
+  "type": "object",
+  "required": ["nodes"],
+  "properties": {
+    "title": { "type": "string" },
+    "subtitle": { "type": "string" },
+    "hidden": { "type": "boolean" },
+    "refreshIntervalMs": { "type": "integer", "minimum": 0 },
+    "nodes": {
+      "type": "array",
+      "maxItems": 240,
+      "items": { "$ref": "#/$defs/node" }
+    }
+  },
+  "$defs": {
+    "nodeType": {
+      "type": "string",
+      "enum": [
+        "column", "row", "flow", "card", "section", "divider", "spacer",
+        "text", "badge", "metric", "progress", "kv", "code", "list",
+        "button", "toggle", "input", "container", "field", "form_item",
+        "actions", "tag", "action", "switch", "textarea",
+        "checkbox", "number", "number_field", "avatar", "task", "tool",
+        "sources", "citations", "chart", "table", "tabs", "accordion",
+        "collapsible", "stepper", "timeline", "swimlane", "graph", "dag",
+        "slider", "select", "segmented", "chips", "radio", "combobox",
+        "multi_select", "checklist", "tree", "diff", "callout", "alert",
+        "meter", "context_meter", "banner", "kbd", "empty", "skeleton",
+        "breadcrumb", "agent_branches", "checkpoints", "trace", "waterfall",
+        "flowchart", "grid", "markdown", "image", "compare", "before_after"
+      ]
+    },
+    "actionType": {
+      "type": "string",
+      "enum": [
+        "rpc",
+        "command",
+        "panel",
+        "surface",
+        "navigate",
+        "prompt",
+        "copy",
+        "refresh",
+        "set",
+        "reset",
+        "notify",
+        "submit"
+      ]
+    },
+    "action": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "$ref": "#/$defs/actionType" },
+        "method": { "type": "string" },
+        "params": { "type": "object" },
+        "command": { "type": "string" },
+        "args": { "type": "string" },
+        "panelId": { "type": "string" },
+        "surfaceId": { "type": "string" },
+        "route": { "type": "string" },
+        "fullScreen": { "type": "boolean" },
+        "text": { "type": "string" },
+        "prefix": { "type": "string" },
+        "key": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "$ref": "#/$defs/nodeType" },
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "text": { "type": "string" },
+        "label": { "type": "string" },
+        "tone": {
+          "type": "string",
+          "enum": ["default", "accent", "success", "warning", "danger", "muted"]
+        },
+        "action": { "$ref": "#/$defs/action" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/node" }
+        }
+      }
+    }
+  }
+}

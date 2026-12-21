@@ -8,7 +8,7 @@ import {spawnSync, spawn} from "node:child_process";
 import {fileURLToPath} from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const agentPath = path.join(__dirname, "solbraid-pc-agent.mjs");
+const agentPath = path.join(__dirname, "galiais-pc-agent.mjs");
 const action = process.argv[2] || "status";
 const rest = process.argv.slice(3);
 
@@ -23,12 +23,12 @@ for (let i = 0; i < rest.length; i++) {
   else if (rest[i] === "--relay-secret") relaySecret = rest[++i] || "";
 }
 
-const cfgDir = path.join(os.homedir(), ".solbraid-pc-agent");
+const cfgDir = path.join(os.homedir(), ".galiais-pc-agent");
 const logFile = path.join(cfgDir, "agent.log");
 
 // 优先检测是否已安装 Go 原生单文件代理（自带零窗口 Win32 托盘与 USB 识别）
 function findNativeBinary() {
-  const name = process.platform === "win32" ? "solbraid-desktop.exe" : "solbraid-desktop";
+  const name = process.platform === "win32" ? "galiais-desktop.exe" : "galiais-desktop";
   const cands = [
     path.join(cfgDir, "bin", name),
     path.join(__dirname, name),
@@ -70,7 +70,7 @@ const agentArgs = [
 ];
 
 if (process.platform === "win32") {
-  const taskName = "SolbraidPcAgent";
+  const taskName = "GaliaisPcAgent";
   const runRegKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
   const trayScript = path.join(__dirname, "install-windows.ps1");
   if (action === "install") {
@@ -105,7 +105,7 @@ if (process.platform === "win32") {
     </Exec>
   </Actions>
 </Task>`;
-    const tmpXml = path.join(os.tmpdir(), "solbraid-node-agent-task.xml");
+    const tmpXml = path.join(os.tmpdir(), "galiais-node-agent-task.xml");
     fs.writeFileSync(tmpXml, xml, "utf8");
     const r = spawnSync("schtasks.exe", ["/Create", "/TN", taskName, "/XML", tmpXml, "/F"], {encoding: "utf8", windowsHide: true});
     try { fs.rmSync(tmpXml, {force: true}); } catch {}
@@ -130,7 +130,7 @@ if (process.platform === "win32") {
   }
 } else if (process.platform === "darwin") {
   const plistDir = path.join(os.homedir(), "Library", "LaunchAgents");
-  const plist = path.join(plistDir, "com.galiais.solbraid.pc-agent.plist");
+  const plist = path.join(plistDir, "com.galiais.pc-agent.plist");
   if (action === "install") {
     persistNonSecretPreConfig();
     fs.mkdirSync(plistDir, {recursive: true});
@@ -138,7 +138,7 @@ if (process.platform === "win32") {
     fs.writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.galiais.solbraid.pc-agent</string>
+  <key>Label</key><string>com.galiais.pc-agent</string>
   <key>ProgramArguments</key><array>
 ${xmlArgs}
   </array>
@@ -160,16 +160,16 @@ ${xmlArgs}
   }
 } else {
   const unitDir = path.join(os.homedir(), ".config", "systemd", "user");
-  const unit = path.join(unitDir, "solbraid-pc-agent.service");
+  const unit = path.join(unitDir, "galiais-pc-agent.service");
   const autostartDir = path.join(os.homedir(), ".config", "autostart");
-  const desktop = path.join(autostartDir, "solbraid-pc-agent.desktop");
+  const desktop = path.join(autostartDir, "galiais-pc-agent.desktop");
   if (action === "install") {
     persistNonSecretPreConfig();
     fs.mkdirSync(unitDir, {recursive: true});
     const execStart = [process.execPath, ...agentArgs].map(a => `"${a}"`).join(" ");
     fs.writeFileSync(unit, `[Unit]\nDescription=PurrCat PC Computer Use Agent\nAfter=graphical-session.target\n\n[Service]\nExecStart=${execStart}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n`, "utf8");
     spawnSync("systemctl", ["--user", "daemon-reload"], {stdio: "ignore"});
-    const en = spawnSync("systemctl", ["--user", "enable", "--now", "solbraid-pc-agent.service"], {stdio: "inherit"});
+    const en = spawnSync("systemctl", ["--user", "enable", "--now", "galiais-pc-agent.service"], {stdio: "inherit"});
     if (en.status === 0) {
       console.log(`已安装并启动 Linux systemd 用户服务：${unit}`);
     } else {
@@ -180,13 +180,13 @@ ${xmlArgs}
       console.log(`已写入 XDG 开机自启并在后台启动：${desktop} · PID ${child.pid}`);
     }
   } else if (action === "uninstall") {
-    spawnSync("systemctl", ["--user", "disable", "--now", "solbraid-pc-agent.service"], {stdio: "ignore"});
+    spawnSync("systemctl", ["--user", "disable", "--now", "galiais-pc-agent.service"], {stdio: "ignore"});
     fs.rmSync(unit, {force: true});
     fs.rmSync(desktop, {force: true});
     spawnSync("systemctl", ["--user", "daemon-reload"], {stdio: "ignore"});
     console.log("已卸载 Linux 开机自启服务");
   } else {
-    const s = spawnSync("systemctl", ["--user", "status", "solbraid-pc-agent.service"], {stdio: "inherit"});
+    const s = spawnSync("systemctl", ["--user", "status", "galiais-pc-agent.service"], {stdio: "inherit"});
     if (s.status !== 0) {
       console.log(fs.existsSync(desktop) ? `已安装 XDG 自启：${desktop}` : "未安装");
     }

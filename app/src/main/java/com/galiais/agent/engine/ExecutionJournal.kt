@@ -29,7 +29,7 @@ internal class ExecutionJournal(private val repo: ConversationRepository) {
         guard()
         val paths = resources(cwd, project)
         guard()
-        val scope = if (role == "规划" || role == "审查") "read-$id" else paths.getString("scope")
+        val scope = if (role == "规划" || role == "审查" || role == BOT_DISCUSSION_ROLE) "read-$id" else paths.getString("scope")
         store.reserve(env, id, role, key, scope, grant, since, paths.getString("project"))
         var status = "notSent"
         try {
@@ -51,7 +51,7 @@ internal class ExecutionJournal(private val repo: ConversationRepository) {
         }
     }
 
-    private suspend fun usage(session: String, since: Long, until: Long): UsageSettlement {
+    internal suspend fun usage(session: String, since: Long, until: Long): UsageSettlement {
         val raw = repo.runtime.hubRequest("maintenance/usage",
             jsonOf("sessionId" to session, "since" to since, "until" to until), 4_000)
         val n = raw.getInt("requests")

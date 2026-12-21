@@ -1,15 +1,82 @@
+import {statePath, legacyName} from "./agent-migration.mjs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import {createHash, randomUUID} from "node:crypto";
+import {createRequire} from "node:module";
 import {execFile, execFileSync, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {readCodexSessionTelemetry} from "./session-telemetry.mjs";
 
 const execFileAsync = promisify(execFile);
+const requireModule = createRequire(import.meta.url);
 
-export const SUPPORTED_POOL_AGENTS = Object.freeze(["antigravity", "claude", "codex"]);
+function loadDatabaseSync() {
+  try { return requireModule("node:sqlite").DatabaseSync; } catch { return null; }
+}
+
+function readSqliteTablesSnapshot(dbPath, tables) {
+  if (!fs.existsSync(dbPath)) return null;
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, {readOnly: true});
+    db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;");
+    const snap = {};
+    let totalRows = 0;
+    for (const table of tables) {
+      if (!/^[a-zA-Z0-9_]+$/.test(table)) continue;
+      try {
+        const rows = db.prepare(`SELECT * FROM ${table}`).all();
+        snap[table] = rows;
+        totalRows += rows.length;
+      } catch {}
+    }
+    return totalRows > 0 ? {tables: snap, totalRows} : null;
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+function writeSqliteTablesSnapshot(dbPath, tables, snapObj) {
+  if (!fs.existsSync(dbPath)) return false;
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return false;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const table of tables) {
+        if (!/^[a-zA-Z0-9_]+$/.test(table)) continue;
+        try { db.exec(`DELETE FROM ${table}`); } catch { continue; }
+        const rows = Array.isArray(snapObj?.tables?.[table]) ? snapObj.tables[table] : [];
+        for (const row of rows) {
+          if (!row || typeof row !== "object") continue;
+          const cols = Object.keys(row).filter(c => /^[a-zA-Z0-9_]+$/.test(c));
+          if (!cols.length) continue;
+          const placeholders = cols.map(() => "?").join(", ");
+          const stmt = db.prepare(`INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})`);
+          stmt.run(...cols.map(c => row[c]));
+        }
+      }
+      db.exec("COMMIT");
+      return true;
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+export const SUPPORTED_POOL_AGENTS = Object.freeze(["antigravity", "claude", "codex", "pi", "opencode2", "omp"]);
 const PENDING_SWITCH_TTL_MS = 10 * 60 * 1000;
 const EXPIRING_SOON_MS = 10 * 60 * 1000;
 
@@ -285,6 +352,25 @@ export function getAgentCredentialFiles(agentId, home = process.env.HOME || os.h
       {key: "codex_auth", path: path.join(codexHome, "auth.json"), primary: true},
     ];
   }
+  if (id === "pi") {
+    const piDir = overrides?.piAgentDir || process.env.PI_CODING_AGENT_DIR || path.join(home, ".pi", "agent");
+    return [
+      {key: "pi_auth", path: path.join(piDir, "auth.json"), primary: true},
+    ];
+  }
+  if (id === "opencode2") {
+    const xdgData = overrides?.xdgDataHome || process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
+    return [
+      {key: "opencode_db_creds", path: path.join(xdgData, "opencode", "opencode.db"), primary: true, sqliteTables: ["credential", "account", "account_state"]},
+      {key: "opencode_auth_json", path: path.join(xdgData, "opencode", "auth.json"), primary: true},
+    ];
+  }
+  if (id === "omp") {
+    const ompDir = overrides?.ompAgentDir || path.join(home, ".omp", "agent");
+    return [
+      {key: "omp_db_creds", path: path.join(ompDir, "agent.db"), primary: true, sqliteTables: ["auth_credentials"]},
+    ];
+  }
   throw new Error(`不支持的账号池 Agent：${agentId}`);
 }
 
@@ -306,6 +392,28 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
     let st;
     try { st = fs.statSync(spec.path); } catch { continue; }
     if (!st.isFile() || st.size <= 0) continue;
+    if (spec.sqliteTables) {
+      const snap = readSqliteTablesSnapshot(spec.path, spec.sqliteTables);
+      if (!snap) continue;
+      if (st.mtimeMs > latestMtimeMs) latestMtimeMs = st.mtimeMs;
+      files[spec.key] = JSON.stringify(snap);
+      if (spec.primary) hasPrimary = true;
+      if (id === "opencode2") {
+        authMethod = "opencode";
+        const accounts = Array.isArray(snap.tables?.account) ? snap.tables.account : [];
+        const creds = Array.isArray(snap.tables?.credential) ? snap.tables.credential : [];
+        const firstEmail = accounts.map(a => cleanAccountText(a.email || a.name)).find(Boolean);
+        if (firstEmail && !email) email = firstEmail;
+        if (!rtSeed) rtSeed = JSON.stringify(creds).slice(0, 256);
+      } else if (id === "omp") {
+        authMethod = "omp";
+        const rows = Array.isArray(snap.tables?.auth_credentials) ? snap.tables.auth_credentials : [];
+        const providers = [...new Set(rows.map(r => cleanAccountText(r.provider)).filter(Boolean))];
+        if (!email && providers.length) email = providers.slice(0, 3).join(", ");
+        if (!rtSeed) rtSeed = JSON.stringify(rows).slice(0, 256);
+      }
+      continue;
+    }
     let raw = "";
     try { raw = fs.readFileSync(spec.path, "utf8"); } catch { continue; }
     if (!raw.trim()) continue;
@@ -387,6 +495,24 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
           hasPrimary = true;
           authMethod = "apiKey";
           rtSeed = cleanAccountText(parsed.OPENAI_API_KEY);
+        }
+      } else if (id === "pi") {
+        const providers = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? Object.entries(parsed).filter(([, v]) => v && typeof v === "object" && (v.access || v.key || v.apiKey || v.token))
+          : [];
+        if (providers.length > 0) {
+          hasPrimary = true;
+          authMethod = `pi-auth (${providers.map(([k]) => k).slice(0, 3).join(", ")})`;
+          if (!email) email = providers.map(([k]) => k).slice(0, 3).join(", ");
+          if (!rtSeed) rtSeed = JSON.stringify(providers[0][1]).slice(0, 256);
+        }
+      } else if (id === "opencode2") {
+        const keys = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? Object.keys(parsed) : [];
+        if (keys.length > 0) {
+          hasPrimary = true;
+          authMethod = "opencode";
+          if (!email) email = keys.slice(0, 3).join(", ");
+          if (!rtSeed) rtSeed = raw.slice(0, 256);
         }
       }
     } catch {
@@ -472,7 +598,23 @@ function restoreCredentials(agentId, bundle, home, indexPaths, commit) {
   const before = new Map();
   const desired = new Map();
   let hasPrimary = false;
+  const beforeSqlite = [];
+  const desiredSqlite = [];
   for (const spec of specs) {
+    if (spec.sqliteTables) {
+      const raw = files[spec.key];
+      if (Object.hasOwn(files, spec.key) && (typeof raw !== "string" || !raw.trim())) {
+        throw new Error("无效凭据快照：" + spec.key);
+      }
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || !parsed.tables) throw new Error("无效的 SQLite 凭据快照：" + spec.key);
+        if (spec.primary) hasPrimary = true;
+        beforeSqlite.push({spec, snap: readSqliteTablesSnapshot(spec.path, spec.sqliteTables)});
+        desiredSqlite.push({spec, snap: parsed});
+      }
+      continue;
+    }
     const original = snapshotFile(spec.path);
     before.set(spec.path, original);
     let raw = files[spec.key];
@@ -505,9 +647,17 @@ function restoreCredentials(agentId, bundle, home, indexPaths, commit) {
       if (!sameFile(before.get(file), image)) replaceFile(file, image);
       if (!sameFile(snapshotFile(file), image)) throw new Error("凭据写入校验失败：" + file);
     }
+    for (const item of desiredSqlite) {
+      writeSqliteTablesSnapshot(item.spec.path, item.spec.sqliteTables, item.snap);
+    }
     return commit();
   } catch (err) {
     const errors = [];
+    for (const item of beforeSqlite) {
+      try {
+        writeSqliteTablesSnapshot(item.spec.path, item.spec.sqliteTables, item.snap || {tables: {}});
+      } catch (restoreError) { errors.push(item.spec.path + "：" + restoreError.message); }
+    }
     for (const [file, image] of before) {
       try {
         if (!sameFile(snapshotFile(file), image)) replaceFile(file, image);
@@ -527,6 +677,10 @@ export function clearLiveAgentCredential(agentId, home = process.env.HOME || os.
   const id = String(agentId || "").trim().toLowerCase();
   const specs = getAgentCredentialFiles(id, home);
   for (const spec of specs) {
+    if (spec.sqliteTables) {
+      try { writeSqliteTablesSnapshot(spec.path, spec.sqliteTables, {tables: {}}); } catch {}
+      continue;
+    }
     if (spec.oauthAccountOnly) {
       if (fs.existsSync(spec.path)) {
         try {
@@ -548,7 +702,7 @@ export function clearLiveAgentCredential(agentId, home = process.env.HOME || os.
 export class AccountPoolStore {
   constructor({dataDir, home} = {}) {
     this.home = home || process.env.HOME || os.homedir();
-    this.dataDir = dataDir || path.join(this.home, ".solbraid", "accounts");
+    this.dataDir = dataDir || statePath(this.home, "accounts");
     this.poolPath = path.join(this.dataDir, "pool.json");
     this.poolBackupPath = path.join(this.dataDir, "pool.json.bak");
     this.vaultDir = path.join(this.dataDir, "vault");
@@ -845,11 +999,9 @@ export class AccountPoolStore {
   }
 
   listAll() {
-    return {
-      antigravity: this.reconcileAgent("antigravity"),
-      claude: this.reconcileAgent("claude"),
-      codex: this.reconcileAgent("codex"),
-    };
+    const out = {};
+    for (const id of SUPPORTED_POOL_AGENTS) out[id] = this.reconcileAgent(id);
+    return out;
   }
 
   prepareAdd(agentId, {alias, expectedEmail, clearLive = true} = {}) {
@@ -1098,7 +1250,7 @@ export class AccountPoolStore {
       agentsOut[ag] = {activeKey: pool.activeKey || null, slots};
     }
     return {
-      schema: "solbraid.accounts.backup.v1",
+      schema: "galiais.accounts.backup.v1",
       exportedAt: new Date().toISOString(),
       totalSlots,
       agents: agentsOut,
@@ -1107,7 +1259,7 @@ export class AccountPoolStore {
 
   /**
    * 导入账号凭据：
-   * 1. 支持完整 `solbraid.accounts.backup.v1` 多账号池备份恢复；
+   * 1. 支持完整 `galiais.accounts.backup.v1` 多账号池备份恢复；
    * 2. 支持直接粘贴单个 Agent 原始凭据 JSON（Antigravity oauth token / Claude .credentials.json / Codex auth.json）或 OpenAI/Anthropic API Key 一键入池！
    */
   importPoolBackup(rawInput, {agentId = null, alias = "", note = "", overwrite = true, activate = false} = {}) {
@@ -1133,7 +1285,7 @@ export class AccountPoolStore {
     let lastImportedAgent = null;
     let lastImportedKey = null;
 
-    if (parsed.schema === "solbraid.accounts.backup.v1" && parsed.agents && typeof parsed.agents === "object") {
+    if (["galiais.accounts.backup.v1", legacyName + ".accounts.backup.v1"].includes(parsed.schema) && parsed.agents && typeof parsed.agents === "object") {
       const targetFilter = cleanAccountText(agentId).toLowerCase();
       for (const [ag, agData] of Object.entries(parsed.agents)) {
         if (!SUPPORTED_POOL_AGENTS.includes(ag)) continue;

@@ -1,8 +1,11 @@
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
+import {createProcessStallGuard} from "./liveness-oracle.mjs";
+import {evaluatePreToolUse, PreToolAction} from "./pre-tool-gate.mjs";
 import {
   computeUnifiedDiff,
   safeReadTextFile,
@@ -67,12 +70,24 @@ export function isAcpMetaToolName(title) {
 }
 
 export class AcpStreamStallError extends Error {
-  constructor(stallTimeoutMs) {
+  constructor(stallTimeoutMs, detail = null) {
     const sec = Math.max(1, Math.round((Number(stallTimeoutMs) || 300_000) / 1000));
-    super(`模型响应超过 ${sec} 秒无输出，连接可能已中断`);
+    const verdict = detail && typeof detail === "object" ? String(detail.verdict || "") : "";
+    const evidence = detail && typeof detail === "object" ? String(detail.evidence || "") : "";
+    let msg = `模型响应超过 ${sec} 秒无输出，连接可能已中断`;
+    if (verdict === "stuck_input") {
+      msg = "子进程疑似阻塞等待标准输入或交互确认，请改用非交互参数后重试";
+    } else if (verdict === "dead" && evidence === "root_exited") {
+      msg = "底层 Agent 进程已意外退出，会话连接中断";
+    } else if (verdict === "dead" && evidence === "no_backend_socket_flat") {
+      msg = "底层 Agent 进程无活动且上游连接已断开，已自动中止僵死回合";
+    }
+    super(msg);
     this.name = "AcpStreamStallError";
     this.code = "ACP_STREAM_STALL";
     this.retryable = true;
+    if (verdict) this.livenessVerdict = verdict;
+    if (evidence) this.livenessEvidence = evidence;
   }
 }
 
@@ -231,6 +246,7 @@ export function agyPromptErrorDetail(error) {
 export function isSocketPermissionOrNetworkBlocked(errorOrMessage) {
   if (!errorOrMessage) return false;
   if (typeof errorOrMessage === "object") {
+    if (errorOrMessage.needsNetworkWait === false || errorOrMessage.retryable === false) return false;
     if (errorOrMessage.needsNetworkWait === true || errorOrMessage.code === "ACP_MODEL_CATALOG_UNAVAILABLE") return true;
   }
   const msg = String(typeof errorOrMessage === "string" ? errorOrMessage : (errorOrMessage.message || errorOrMessage)).trim();
@@ -251,7 +267,7 @@ const SYNTHETIC_USER_INTERRUPT_RE = /^(?:\[Request interrupted(?:\s+by\s+user[^\
 const USER_INITIATED_INTERRUPT_MARKER_RE = /^\[(?:Request\s+)?(?:interrupted|aborted|cancelled|canceled)\s+by\s+user[^\]]*\]$/i;
 const SYNTHETIC_ASSISTANT_INTERRUPT_OR_PLACEHOLDER_RE = /^(?:API\s+Error:\s*)?(?:Request\s+was\s+aborted|Request\s+(?:aborted|cancelled|canceled|interrupted)(?:\s+by\s+user)?|Operation\s+(?:aborted|cancelled|canceled)|Execution\s+(?:aborted|cancelled|canceled|interrupted)|Turn\s+(?:aborted|cancelled|canceled|interrupted)(?:\s+by\s+user)?|(?:Aborted|Cancelled|Canceled|Interrupted)\s+by\s+user|No\s+response\s+requested)\.?$/i;
 const SYNTHETIC_WRAPPER_OPEN_TAG_RE = /^<(local-command-caveat|local-command-stdout|local-command-stderr|task-notification|system-reminder|system-note|turn_aborted|environment_context|permissions instructions|collaboration_mode|skills_instructions|subagent_notification|user_shell_command|recommended_plugins_instructions|agent_message_board_notification|internal_model_context|hook_prompt|user_instructions|multi_agent_[a-z0-9_]+)(?:\s[^>]*)?>/i;
-const ENGINE_ERROR_NOTICE_PREFIX_RE = /^(?:(?:Claude\s*Code|Codex|Antigravity|Pi)\s*(?:本轮失败|执行失败|出错|失败)\s*[:：]\s*|.*已自动重试\s*\d+\s*次仍失败\s*[:：]\s*|进程非零退出(?:（\d+）\s*[:：]|\s*·\s*\d+\s*·)\s*|消息未发送\s*[:：]\s*)/i;
+const ENGINE_ERROR_NOTICE_PREFIX_RE = /^(?:(?:Claude\s*Code|Codex|Antigravity|Pi|OpenCode|OMP)\s*(?:本轮失败|执行失败|出错|失败)\s*[:：]\s*|.*已自动重试\s*\d+\s*次(?:（[^）]+）)?仍失败\s*[:：]\s*|进程非零退出(?:（\d+）\s*[:：]|\s*·\s*\d+\s*·)\s*|消息未发送\s*[:：]\s*)/i;
 const SHORT_ERROR_SIGNAL_RE = /^(?:(?:API\s+Error|Error|HTTP\s*[45]\d{2}|FAILED_PRECONDITION|PERMISSION_DENIED|NOT_FOUND|INVALID_ARGUMENT|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|ABORTED)\b|\[ede_diagnostic\](?:\s|$))|\b(?:400|401|402|403|404|408|422|429|500|502|503|504|529|unauthorized|forbidden|overloaded|timeout|timed\s*out|aborted|cancelled|canceled|rate\s*limit|invalid\s+api\s+key|credit\s+balance|prompt\s+is\s+too\s+long|context\s+length)\b|失败|错误|超时|中断|限流|无权限|未授权/i;
 
 export function isSyntheticContinuationPromptText(text) {
@@ -440,9 +456,9 @@ export function splitTrailingSoftAgentError(text) {
 export function isRetryableAcpError(errorOrMessage) {
   if (!errorOrMessage) return false;
   if (typeof errorOrMessage === "object") {
+    if (errorOrMessage.retryable === false) return false;
     if (errorOrMessage.code === "ACP_STREAM_STALL" || errorOrMessage.code === "ACP_INTERNAL_RETRY_LOOP" || errorOrMessage.code === "ACP_MODEL_CATALOG_UNAVAILABLE") return true;
     if (errorOrMessage.retryable === true) return true;
-    if (errorOrMessage.retryable === false) return false;
   }
   const msg = String(typeof errorOrMessage === "string" ? errorOrMessage : (errorOrMessage.message || errorOrMessage)).trim();
   if (!msg) return false;
@@ -692,6 +708,29 @@ export function buildPerStepUsageRecords({
     }];
   }
   const n = validSteps.length;
+  if (validSteps.every(s => s.exactStepUsage && typeof s.exactStepUsage === "object")) {
+    return validSteps.map((s, idx) => {
+      const ex = s.exactStepUsage;
+      const stepMs = Math.max(1, Math.round(Number(s.apiMs || Math.max(1, Math.round(apiDurationMs / n)))));
+      const stepTtft = s.streamed ? Math.min(stepMs, Math.max(0, Math.round(Number(s.ttftMs || 0)))) : 0;
+      const stepGen = s.streamed ? Math.min(Math.max(0, stepMs - stepTtft), Math.max(0, Math.round(Number(s.genMs || 0)))) : 0;
+      return {
+        t: Number(s.endedAt) || (turnStartMs + Math.round(((idx + 1) / n) * Math.max(1, doneAt - turnStartMs))),
+        in: Math.max(0, Math.round(Number(ex.in || 0))),
+        out: Math.max(0, Math.round(Number(ex.out || 0))),
+        cacheRead: Math.max(0, Math.round(Number(ex.cacheRead || 0))),
+        cacheWrite: Math.max(0, Math.round(Number(ex.cacheWrite || 0))),
+        reasoning: Math.max(0, Math.round(Number(ex.reasoning || 0))),
+        ms: stepMs,
+        ttftMs: stepTtft,
+        genMs: stepGen,
+        streamed: Boolean(s.streamed),
+        exact: true,
+        contextUsed: Math.max(0, Math.round(Number(s.used || ((ex.in || 0) + (ex.out || 0))))),
+        contextWindow: Math.max(0, Math.round(Number(s.contextWindow || contextWindow || 0))),
+      };
+    });
+  }
   const totalIn = Math.max(0, Math.round(Number(inTok || 0)));
   const totalOut = Math.max(0, Math.round(Number(outTok || 0)));
   const totalCr = Math.min(totalIn, Math.max(0, Math.round(Number(cacheRead || 0))));
@@ -742,13 +781,21 @@ export function buildPerStepUsageRecords({
  * 标准 ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio）客户端驱动。
  * 兼容 Antigravity CLI (`agy acp`)、Gemini CLI (`gemini --acp`)、OpenCode (`opencode acp`)、Goose 及所有 ACP Agent。
  */
+const TERMINAL_TOOL_STATUSES = new Set([
+  "completed", "failed", "cancelled", "canceled", "declined",
+  "error", "errored", "rejected", "aborted", "done",
+]);
+
 export class AcpDriver {
-  constructor({agentId, manifest, env, cwd, sessionId = "", checkpointRoot = "", onEvent, onPermissionRequest, onUserInputRequest, onElicitationRequest, onExit}) {
+  constructor({agentId, manifest, env, cwd, sessionId = "", checkpointRoot = "", readOnly = false, bypassPermissions = false, sel = null, onEvent, onPermissionRequest, onUserInputRequest, onElicitationRequest, onExit}) {
     this.agentId = agentId;
     this.manifest = manifest;
     this.env = env;
     this.cwd = cwd;
     this._sessionId = sessionId;
+    this._readOnlySource = readOnly;
+    this._bypassSource = bypassPermissions;
+    this.sel = sel || null;
     this.checkpointRoot = checkpointRoot || defaultCheckpointRoot();
     this.onEvent = onEvent;
     this.onPermissionRequest = onPermissionRequest;
@@ -766,9 +813,81 @@ export class AcpDriver {
     this.authMethods = [];
     this.terminals = new Map();
     this.termSeq = 0;
+    this.advertisedModelsBySession = new Map();
+    this.advertisedConfigOptionsBySession = new Map();
     this.closed = false;
     this.stderrTail = "";
     this.lastActivity = Date.now();
+  }
+
+  _normalizeAdvertisedValues(list, keys) {
+    if (!Array.isArray(list)) return null;
+    const set = new Set();
+    const visit = items => {
+      for (const item of items) {
+        if (typeof item === "string") {
+          const clean = item.trim();
+          if (clean) set.add(clean);
+        } else if (item && typeof item === "object") {
+          if (Array.isArray(item.options)) {
+            visit(item.options);
+            continue;
+          }
+          for (const k of keys) {
+            if (typeof item[k] === "string" && item[k].trim()) {
+              set.add(item[k].trim());
+              break;
+            }
+          }
+        }
+      }
+    };
+    visit(list);
+    return set;
+  }
+
+  setAdvertisedOptions(sessionId, {models = undefined, configOptions = undefined} = {}) {
+    const sid = String(sessionId || "");
+    if (!sid) return;
+    if (models !== undefined) {
+      const normalized = this._normalizeAdvertisedValues(
+        Array.isArray(models) ? models : models?.availableModels,
+        ["modelId", "id", "value"],
+      );
+      if (normalized) this.advertisedModelsBySession.set(sid, normalized);
+    }
+    if (configOptions !== undefined) {
+      let byId = this.advertisedConfigOptionsBySession.get(sid);
+      if (!byId) {
+        byId = new Map();
+        this.advertisedConfigOptionsBySession.set(sid, byId);
+      }
+      if (Array.isArray(configOptions)) {
+        for (const opt of configOptions) {
+          if (!opt || typeof opt !== "object") continue;
+          const cid = String(opt.id || opt.configId || "").trim();
+          if (!cid || !Array.isArray(opt.options)) continue;
+          const vals = this._normalizeAdvertisedValues(opt.options, ["value", "id"]);
+          if (vals) byId.set(cid, vals);
+        }
+      } else if (configOptions && typeof configOptions === "object") {
+        for (const [cid, list] of Object.entries(configOptions)) {
+          const vals = this._normalizeAdvertisedValues(Array.isArray(list) ? list : list?.options, ["value", "id"]);
+          if (vals) byId.set(String(cid), vals);
+        }
+      }
+    }
+  }
+
+  recordSessionAdvertised(sessionId, payload) {
+    if (!payload || typeof payload !== "object") return;
+    const sid = String(sessionId || payload.sessionId || "");
+    if (!sid) return;
+    const models = payload.models?.availableModels ?? payload.availableModels;
+    const configOptions = payload.configOptions;
+    if (models !== undefined || configOptions !== undefined) {
+      this.setAdvertisedOptions(sid, {models, configOptions});
+    }
   }
 
   expandHome(raw) {
@@ -866,16 +985,20 @@ export class AcpDriver {
 
     const init = await this.request("initialize", {
       protocolVersion: 1,
-      clientCapabilities: {
+      clientCapabilities: this.manifest._isRemote ? {elicitation: {form: {}, url: {}}} : {
         fs: {readTextFile: true, writeTextFile: true},
         terminal: true,
         elicitation: {form: {}, url: {}},
+        session: {compaction: {}},
+        auth: {terminal: true},
+        _meta: {"opencode/child-session-updates": true, "terminal-auth": true},
       },
       clientInfo: {name: "galiais_android", title: "PurrCat Agent Harness", version: "1.0.0"},
     }, 30_000);
 
     this.initialized = true;
     this.agentCapabilities = init?.agentCapabilities || {};
+    this.agentInitMeta = init?._meta || {};
     this.agentInfo = init?.agentInfo || {};
     this.authMethods = Array.isArray(init?.authMethods) ? init.authMethods : [];
     return init;
@@ -925,10 +1048,28 @@ export class AcpDriver {
     this.write({jsonrpc: "2.0", id, error: {code, message}});
   }
 
+  get readOnly() {
+    return this.isReadOnly(this._sessionId);
+  }
+
+  isReadOnly(sessionId = "") {
+    if (typeof this._readOnlySource === "function") {
+      try { return Boolean(this._readOnlySource(sessionId)); } catch { return true; }
+    }
+    return Boolean(this._readOnlySource);
+  }
+
+  isBypassPermissions(sessionId = "") {
+    if (typeof this._bypassSource === "function") {
+      try { return Boolean(this._bypassSource(sessionId)); } catch { return false; }
+    }
+    return Boolean(this._bypassSource);
+  }
+
   clearPromptWatcher(id) {
     const watcher = this.promptWatchers.get(id);
     if (!watcher) return;
-    if (watcher.stallTimer) clearTimeout(watcher.stallTimer);
+    watcher.stallGuard?.stop();
     this.promptWatchers.delete(id);
   }
 
@@ -954,19 +1095,19 @@ export class AcpDriver {
     for (const watcher of this.promptWatchers.values()) {
       if (sessionId && watcher.sessionId && watcher.sessionId !== sessionId) continue;
       watcher.lastProgressAt = now;
-      watcher.clockAnchor = acpStallClock();
+      watcher.stallGuard?.touch();
       if (update && typeof update === "object") {
         const su = update.sessionUpdate;
         if (su === "tool_call" && update.toolCallId && !isAcpMetaToolName(update.title)) {
           const st = String(update.status || "").toLowerCase();
-          if (["completed", "failed", "cancelled", "canceled", "declined"].includes(st)) {
+          if (TERMINAL_TOOL_STATUSES.has(st)) {
             watcher.activeTools.delete(String(update.toolCallId));
           } else {
             watcher.activeTools.add(String(update.toolCallId));
           }
         } else if (su === "tool_call_update") {
           const st = String(update.status || "").toLowerCase();
-          if (["completed", "failed", "cancelled", "canceled", "declined"].includes(st)) {
+          if (TERMINAL_TOOL_STATUSES.has(st)) {
             if (update.toolCallId) watcher.activeTools.delete(String(update.toolCallId));
             else watcher.activeTools.clear();
           }
@@ -977,6 +1118,14 @@ export class AcpDriver {
 
   hasRunningTerminal() {
     return [...this.terminals.values()].some(t => !t.exited);
+  }
+
+  getRunningTerminalPids() {
+    const pids = [];
+    for (const t of this.terminals.values()) {
+      if (!t.exited && Number.isInteger(t.child?.pid) && t.child.pid > 0) pids.push(t.child.pid);
+    }
+    return pids;
   }
 
   failAll(err) {
@@ -1062,7 +1211,55 @@ export class AcpDriver {
       }
       return;
     }
+    if (this.manifest._isRemote && (method.startsWith("fs/") || method.startsWith("terminal/"))) {
+      this.respondError(id, -32601, "桌面会话不能访问手机文件或终端");
+      return;
+    }
+    const assertLocalToolGate = async (reqObj) => {
+      const sid = params.sessionId || this._sessionId || "";
+      const gate = evaluatePreToolUse(reqObj, {
+        agentId: this.agentId,
+        sessionId: sid,
+        cwd: this.cwd || "",
+        homeDir: this.env?.HOME || os.homedir(),
+        readOnly: this.isReadOnly(sid),
+        bypassPermissions: this.isBypassPermissions(sid),
+        isRemote: Boolean(this.manifest?._isRemote),
+        sel: this.sel,
+      });
+      if (gate.action === PreToolAction.DENY) {
+        throw new Error(gate.reason || "网关安全策略已拒绝该工具操作");
+      }
+      if (gate.action === PreToolAction.ASK) {
+        if (typeof this.onPermissionRequest !== "function") {
+          throw new Error(gate.reason || "网关安全策略要求人工确认，当前无审批通道已拒绝");
+        }
+        this.activeClientRequests += 1;
+        try {
+          const decision = await this.onPermissionRequest(this.agentId, {
+            sessionId: sid,
+            toolCall: {
+              title: reqObj.toolName || method,
+              kind: reqObj.kind || "execute",
+              rawInput: reqObj,
+            },
+            options: [
+              {optionId: "allow_once", kind: "allow_once", name: "允许"},
+              {optionId: "reject_once", kind: "reject_once", name: "拒绝"},
+            ],
+            gateNotice: gate.reason,
+          });
+          if (decision?.outcome?.outcome !== "selected" || decision?.outcome?.optionId !== "allow_once") {
+            throw new Error(gate.reason || "用户已拒绝该高危操作");
+          }
+        } finally {
+          this.activeClientRequests = Math.max(0, this.activeClientRequests - 1);
+          this.touchPromptWatchers(sid);
+        }
+      }
+    };
     if (method === "fs/read_text_file") {
+      await assertLocalToolGate({method, toolName: method, kind: "read", path: params.path});
       const target = await this.safePath(params.path);
       const res = await safeReadTextFile(target, {
         line: params.line,
@@ -1073,6 +1270,7 @@ export class AcpDriver {
       return;
     }
     if (method === "fs/write_text_file") {
+      await assertLocalToolGate({method, toolName: method, kind: "write", path: params.path});
       const target = await this.safePath(params.path, true);
       if (typeof params.content !== "string" || Buffer.byteLength(params.content, "utf8") > 4 * 1024 * 1024) {
         throw new Error("File content must be text within 4 MB");
@@ -1088,6 +1286,14 @@ export class AcpDriver {
       return;
     }
     if (method === "terminal/create") {
+      await assertLocalToolGate({
+        method,
+        toolName: method,
+        kind: "execute",
+        command: params.command,
+        args: params.args,
+        input: {cwd: params.cwd},
+      });
       const term = await this.createTerminal(params);
       this.touchPromptWatchers(params.sessionId || "");
       this.respond(id, {terminalId: term.id});
@@ -1171,6 +1377,7 @@ export class AcpDriver {
         if (e && typeof e.name === "string" && typeof e.value === "string") extraEnv[e.name] = e.value;
       }
     }
+    const sessionId = String(params.sessionId || "");
     const id = `term-${++this.termSeq}-${Date.now()}`;
     const child = spawn(command, args, {
       cwd,
@@ -1179,6 +1386,7 @@ export class AcpDriver {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const entry = {id, child, killTimer: null, output: "", outputBytes: 0, truncated: false, exited: false, exitCode: null, signal: null, exitPromise: null};
+    let lastTouchAt = 0;
     const append = chunk => {
       const str = chunk.toString("utf8");
       entry.output += str;
@@ -1188,6 +1396,11 @@ export class AcpDriver {
         entry.outputBytes = Buffer.byteLength(entry.output, "utf8");
         entry.truncated = true;
       }
+      const now = Date.now();
+      if (now - lastTouchAt >= 1000) {
+        lastTouchAt = now;
+        this.touchPromptWatchers(sessionId);
+      }
     };
     child.stdout.on("data", append);
     child.stderr.on("data", append);
@@ -1196,12 +1409,14 @@ export class AcpDriver {
         entry.output += `\n${err.message}`;
         entry.exited = true;
         entry.exitCode = 1;
+        this.touchPromptWatchers(sessionId);
         resolve();
       });
       child.once("exit", (code, sig) => {
         entry.exited = true;
         entry.exitCode = typeof code === "number" ? code : null;
         entry.signal = sig || null;
+        this.touchPromptWatchers(sessionId);
         resolve();
       });
     });
@@ -1212,15 +1427,21 @@ export class AcpDriver {
   async safePath(rawPath, allowMissing = false) {
     if (typeof rawPath !== "string" || !rawPath.length) throw new Error("Invalid path");
     const home = "/home/agent";
+    const allowedRoots = [home];
+    const profileRoot = String(this.env?.GALIAIS_PROFILE_ROOT || "").trim();
+    if (profileRoot && /^\/opt\/galiais-profiles\/[a-z0-9_-]{3,40}$/i.test(profileRoot)) {
+      allowedRoots.push(profileRoot);
+    }
+    const isAllowed = target => allowedRoots.some(root => target === root || target.startsWith(root + "/"));
     const resolved = path.resolve(this.cwd || "/home/agent/workspace", rawPath);
-    if (!resolved.startsWith(home + "/") && resolved !== home) {
+    if (!isAllowed(resolved)) {
       throw new Error("Path outside guest agent home is denied");
     }
     let ancestor = resolved;
     while (true) {
       try {
         const real = await fs.realpath(ancestor);
-        if (!real.startsWith(home + "/") && real !== home) throw new Error("Symlink outside guest agent home is denied");
+        if (!isAllowed(real)) throw new Error("Symlink outside guest agent home is denied");
         return path.join(real, path.relative(ancestor, resolved));
       } catch (error) {
         if (!allowMissing || error.code !== "ENOENT") throw error;
@@ -1230,7 +1451,7 @@ export class AcpDriver {
           return null;
         });
         if (entry?.isSymbolicLink()) throw new Error("Dangling symlink is denied");
-        if (ancestor === home) throw error;
+        if (allowedRoots.includes(ancestor) || ancestor === "/") throw error;
         ancestor = path.dirname(ancestor);
       }
     }
@@ -1240,6 +1461,7 @@ export class AcpDriver {
     if (method === "session/update") {
       const sessionId = params.sessionId || "";
       const update = params.update || params;
+      this.recordSessionAdvertised(sessionId, update);
       // 根会话里 <childUuid>: 前缀的 toolCallId 归属到子会话，避免污染主会话工具列表。
       if (typeof update?.toolCallId === "string" && update.toolCallId.includes(":")) {
         const [childUuid, ...rest] = update.toolCallId.split(":");
@@ -1254,9 +1476,16 @@ export class AcpDriver {
       this.touchPromptWatchers(sessionId, update);
       this.onEvent({agentId: this.agentId, sessionId, kind: "acp-update", update});
       return;
-    }
-    // Antigravity 子会话上报：转成带 child 归属的 acp-update。
-    if (method === "antigravity/session/child_update" && params && typeof params === "object") {
+    } else if (method === "opencode/session/child_update") {
+      const sessionId = params.parentSessionId || params.sessionId || "";
+      this.touchPromptWatchers(sessionId);
+      this.onEvent({agentId: this.agentId, sessionId, kind: "opencode-child-update", params});
+    } else if (typeof method === "string" && method.startsWith("_omp/")) {
+      const sessionId = params.sessionId || "";
+      this.touchPromptWatchers(sessionId);
+      this.onEvent({agentId: this.agentId, sessionId, kind: "omp-lifecycle", method, params});
+    } else if (method === "antigravity/session/child_update" && params && typeof params === "object") {
+      // Antigravity 子会话上报：转成带 child 归属的 acp-update。
       const rootSessionId = params.rootSessionId || this.sessionId || "";
       const childSessionId = params.childSessionId || "";
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(childSessionId || "")) &&
@@ -1320,13 +1549,6 @@ export class AcpDriver {
     return {sessions: []};
   }
 
-  async closeSession(sessionId) {
-    if (!this.child || this.closed || !sessionId) return;
-    if (this.agentCapabilities?.sessionCapabilities?.close) {
-      try { await this.request("session/close", {sessionId}, 10_000); } catch {}
-    }
-  }
-
   async newSession(cwd, mcpServers = [], additionalDirectories = [], meta = null) {
     await this.start();
     const extraDirs = Array.isArray(additionalDirectories) ? additionalDirectories.filter(Boolean) : [];
@@ -1336,7 +1558,9 @@ export class AcpDriver {
       ...(extraDirs.length && this.agentCapabilities?.sessionCapabilities?.additionalDirectories ? {additionalDirectories: extraDirs} : {}),
       ...(meta && typeof meta === "object" ? {_meta: meta} : {}),
     };
-    return await this.request("session/new", params, 60_000);
+    const res = await this.request("session/new", params, 60_000);
+    this.recordSessionAdvertised(res?.sessionId, res);
+    return res;
   }
 
   async resumeSession(sessionId, cwd, mcpServers = [], additionalDirectories = []) {
@@ -1350,7 +1574,9 @@ export class AcpDriver {
     };
     if (this.agentCapabilities?.sessionCapabilities?.resume) {
       try {
-        return await this.request("session/resume", params, 60_000);
+        const res = await this.request("session/resume", params, 60_000);
+        this.recordSessionAdvertised(res?.sessionId || sessionId, res);
+        return res;
       } catch (resumeErr) {
         // 仅当 Agent 声明支持 session/load 时才回退，避免静默吞错留下未挂载的无效会话
         if (!this.agentCapabilities?.loadSession) throw resumeErr;
@@ -1369,7 +1595,9 @@ export class AcpDriver {
         mcpServers,
         ...(extraDirs.length && this.agentCapabilities?.sessionCapabilities?.additionalDirectories ? {additionalDirectories: extraDirs} : {}),
       };
-      return await this.request("session/load", params, 60_000);
+      const res = await this.request("session/load", params, 60_000);
+      this.recordSessionAdvertised(res?.sessionId || sessionId, res);
+      return res;
     }
     return null;
   }
@@ -1384,7 +1612,9 @@ export class AcpDriver {
       mcpServers,
       ...(extraDirs.length && this.agentCapabilities?.sessionCapabilities?.additionalDirectories ? {additionalDirectories: extraDirs} : {}),
     };
-    return await this.request("session/fork", params, 60_000);
+    const res = await this.request("session/fork", params, 60_000);
+    this.recordSessionAdvertised(res?.sessionId || sessionId, res);
+    return res;
   }
 
   async prompt(sessionId, promptBlocks, options = {}) {
@@ -1406,49 +1636,32 @@ export class AcpDriver {
         lastProgressAt: Date.now(),
         clockAnchor: acpStallClock(),
         activeTools: new Set(),
-        stallTimer: null,
-        terminalHeld: false,
+        stallGuard: null,
       };
       this.promptWatchers.set(id, watcher);
       if (stallTimeoutMs > 0) {
-        const scheduleStallCheck = (delayMs) => {
-          watcher.stallTimer = setTimeout(() => {
-            watcher.stallTimer = null;
+        watcher.stallGuard = createProcessStallGuard({
+          getPid: () => this.child?.pid || 0,
+          getExtraPids: () => this.getRunningTerminalPids(),
+          stallTimeoutMs,
+          toolStallTimeoutMs: Number(options.toolStallTimeoutMs) > 0 ? Number(options.toolStallTimeoutMs) : 0,
+          multiTenant: () => this.promptWatchers.size > 1,
+          hasActiveTools: () => watcher.activeTools.size > 0 || this.hasRunningTerminal(),
+          hasActiveClientRequest: () => this.activeClientRequests > 0,
+          onStall: (detail) => {
             if (!this.pending.has(id)) {
               this.clearPromptWatcher(id);
               return;
             }
-            // 等待用户审批/提问或正在执行工具（如编译/命令）时不判定为模型流卡死
-            if (this.activeClientRequests > 0 || watcher.activeTools.size > 0 || this.hasRunningTerminal()) {
-              watcher.terminalHeld = true;
-              this.markWatcherProgress(watcher);
-              scheduleStallCheck(Math.min(stallTimeoutMs, 30_000));
-              return;
-            }
-            // 工具刚退出视为一次进展：给足完整的一轮安静窗口，避免在退出边界立刻判卡死。
-            if (watcher.terminalHeld) {
-              watcher.terminalHeld = false;
-              this.markWatcherProgress(watcher);
-              scheduleStallCheck(stallTimeoutMs);
-              return;
-            }
-            // 静止时长用单调钟：改系统时间或设备休眠不会虚增/虚减已静默秒数（Orca socket-deadline-clock 同类处理）。
-            const elapsed = acpStallClock().monotonicMs - watcher.clockAnchor.monotonicMs;
-            if (elapsed >= stallTimeoutMs) {
-              this.clearPromptWatcher(id);
-              const entry = this.pending.get(id);
-              if (!entry) return;
-              this.pending.delete(id);
-              if (entry.timer) clearTimeout(entry.timer);
-              try { this.notify("session/cancel", {sessionId}); } catch {}
-              entry.reject(new AcpStreamStallError(stallTimeoutMs));
-              return;
-            }
-            scheduleStallCheck(Math.max(40, stallTimeoutMs - elapsed));
-          }, Math.max(40, delayMs));
-          watcher.stallTimer.unref?.();
-        };
-        scheduleStallCheck(stallTimeoutMs);
+            this.clearPromptWatcher(id);
+            const entry = this.pending.get(id);
+            if (!entry) return;
+            this.pending.delete(id);
+            if (entry.timer) clearTimeout(entry.timer);
+            try { this.notify("session/cancel", {sessionId}); } catch {}
+            entry.reject(new AcpStreamStallError(stallTimeoutMs, detail));
+          },
+        });
       }
       try {
         this.write({jsonrpc: "2.0", id, method: "session/prompt", params: {sessionId, prompt: promptBlocks}});
@@ -1470,6 +1683,7 @@ export class AcpDriver {
     const matchingPromptIds = [];
     for (const [id, watcher] of this.promptWatchers.entries()) {
       if (!targetSession || !watcher.sessionId || watcher.sessionId === targetSession) {
+        watcher.stallGuard?.stop();
         matchingPromptIds.push(id);
       }
     }
@@ -1501,18 +1715,114 @@ export class AcpDriver {
     return await this.request("session/set_mode", {sessionId, modeId}, 30_000);
   }
 
-  async setModel(sessionId, modelId) {
+  async setModel(sessionId, modelId, options = {}) {
+    if (options?.validateAdvertised) {
+      const explicit = options.advertisedModels !== undefined
+        ? this._normalizeAdvertisedValues(
+          Array.isArray(options.advertisedModels) ? options.advertisedModels : options.advertisedModels?.availableModels,
+          ["modelId", "id", "value"],
+        )
+        : this.advertisedModelsBySession.get(String(sessionId || ""));
+      if (explicit && !explicit.has(String(modelId ?? ""))) {
+        const preview = [...explicit].slice(0, 12).join(", ") || "none";
+        const err = new Error(`Model "${modelId}" is not in advertised models for ${this.agentId} (allowed: ${preview})`);
+        err.code = "MODEL_NOT_ADVERTISED";
+        throw err;
+      }
+    }
     await this.start();
     return await this.request("session/set_model", {sessionId, modelId}, 30_000);
   }
 
-  async setConfigOption(sessionId, configId, value) {
+  async setConfigOption(sessionId, configId, value, options = {}) {
+    if (options?.validateAdvertised) {
+      const cid = String(configId || "");
+      let allowed = null;
+      if (options.advertisedOptions !== undefined) {
+        if (Array.isArray(options.advertisedOptions)) {
+          const matchedEntry = options.advertisedOptions.find(
+            item => item && typeof item === "object" && (item.id === cid || item.configId === cid) && Array.isArray(item.options),
+          );
+          allowed = this._normalizeAdvertisedValues(matchedEntry ? matchedEntry.options : options.advertisedOptions, ["value", "id"]);
+        } else if (options.advertisedOptions && typeof options.advertisedOptions === "object") {
+          const entry = Object.hasOwn(options.advertisedOptions, cid) ? options.advertisedOptions[cid] : options.advertisedOptions.options;
+          if (entry !== undefined) {
+            allowed = this._normalizeAdvertisedValues(Array.isArray(entry) ? entry : entry?.options, ["value", "id"]);
+          }
+        }
+      } else {
+        allowed = this.advertisedConfigOptionsBySession.get(String(sessionId || ""))?.get(cid) || null;
+      }
+      if (allowed && !allowed.has(String(value ?? ""))) {
+        const preview = [...allowed].slice(0, 12).join(", ") || "none";
+        const isModelOpt = cid === "model";
+        const err = new Error(
+          isModelOpt
+            ? `Model "${value}" is not in advertised models for config "${cid}" on ${this.agentId} (allowed: ${preview})`
+            : `Config option "${cid}" value "${value}" is not in advertised options for ${this.agentId} (allowed: ${preview})`,
+        );
+        err.code = isModelOpt ? "MODEL_NOT_ADVERTISED" : "CONFIG_OPTION_NOT_ADVERTISED";
+        throw err;
+      }
+    }
     await this.start();
     return await this.request("session/set_config_option", {sessionId, configId, value}, 30_000);
   }
 
+  /** Native mid-turn steering supported by OpenCode v2.5+ and OMP v19.4+ (`_session/steering`). */
+  async steerSession(sessionId, promptBlocks, meta = undefined) {
+    await this.start();
+    const params = {sessionId, prompt: promptBlocks, ...(meta ? {_meta: meta} : {})};
+    return await this.request("_session/steering", params, 30_000);
+  }
+
+  /** Fire-and-forget mid-turn steering notification (`_session/steer`, e.g. Kiro/KAS/Goose). */
+  sendSteerNotification(sessionId, promptBlocks) {
+    const prompt = typeof promptBlocks === "string"
+      ? [{type: "text", text: promptBlocks}]
+      : promptBlocks;
+    this.notify("_session/steer", {sessionId, prompt});
+  }
+
+  /** Retract a previously queued mid-turn steering notification (`_session/steer/clear`). */
+  retractSteer(sessionId) {
+    if (!this.child || this.closed) return false;
+    this.notify("_session/steer/clear", {sessionId});
+    return true;
+  }
+
+  /** OMP v19.4+ follow-up queue via `_session/steering`. */
+  async followUpSession(sessionId, promptBlocks) {
+    return await this.steerSession(sessionId, promptBlocks, {steering: {queue: "followUp"}});
+  }
+
+  /** Native session close supported by OpenCode v2.5+ and OMP v19.4+ (`session/close`). Never spawns a closed/idle driver. */
+  async closeSession(sessionId) {
+    const sid = String(sessionId || "");
+    if (sid) {
+      this.advertisedModelsBySession.delete(sid);
+      this.advertisedConfigOptionsBySession.delete(sid);
+    }
+    if (!this.child || this.closed || !sid) return {ok: false, closed: true};
+    if (!this.agentCapabilities?.sessionCapabilities?.close) return {ok: false, unsupported: true};
+    return await this.request("session/close", {sessionId: sid}, 15_000);
+  }
+
+  /** Native session deletion supported by OpenCode v2.5+ (`session/delete`). */
+  async deleteSession(sessionId) {
+    await this.start();
+    const sid = String(sessionId || "");
+    if (sid) {
+      this.advertisedModelsBySession.delete(sid);
+      this.advertisedConfigOptionsBySession.delete(sid);
+    }
+    return await this.request("session/delete", {sessionId}, 30_000);
+  }
+
   close() {
     this.closed = true;
+    this.advertisedModelsBySession.clear();
+    this.advertisedConfigOptionsBySession.clear();
     for (const term of this.terminals.values()) {
       this.terminateTerminal(term);
     }
@@ -1593,7 +1903,10 @@ export function deduplicateTimelineThoughts(entries) {
       stepThoughts.push({outIdx: out.length, norm});
       out.push(entry);
     } else {
-      if (entry.type === "tool" || entry.type === "plan" || entry.type === "receipt") {
+      if (entry.type === "user") {
+        seen.clear();
+        stepThoughts.length = 0;
+      } else if (entry.type === "tool" || entry.type === "plan" || entry.type === "receipt") {
         stepThoughts.length = 0;
       }
       out.push(entry);

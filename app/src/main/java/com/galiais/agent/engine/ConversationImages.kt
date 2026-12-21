@@ -1,5 +1,6 @@
 package com.galiais.agent.engine
 
+import com.galiais.agent.engine.browser.InAppBrowserPromptFormatter
 import com.galiais.agent.newId
 import org.json.JSONArray
 import org.json.JSONObject
@@ -7,7 +8,13 @@ import org.json.JSONObject
 /** An image source from a message, independent of the agent's wire format. */
 data class MessageImage(val source: String, val mimeType: String = "image/jpeg", val name: String = "图片")
 
-data class MessageDocument(val name: String, val mimeType: String, val sha256: String? = null)
+data class MessageDocument(
+    val name: String,
+    val mimeType: String,
+    val sha256: String? = null,
+    val sizeBytes: Int = 0,
+    val stagedPath: String? = null,
+)
 
 internal fun ImageAttachment.messageImage() = MessageImage("data:$mimeType;base64,$base64", mimeType, name)
 
@@ -30,7 +37,7 @@ internal fun messageImages(blocks: List<JSONObject>): List<MessageImage> = block
 internal fun codexUserMessage(item: JSONObject): TimelineItem.UserMessage {
     val blocks = item.arr("content").objects()
     val images = messageImages(blocks.filter { it.optString("type") in setOf("image", "localImage", "input_image", "image_url") })
-    val text = blocks.mapNotNull { block ->
+    val rawText = blocks.mapNotNull { block ->
         when (block.optString("type")) {
             "text" -> block.optString("text")
             "mention", "skill" -> "@" + block.optString("name")
@@ -38,8 +45,15 @@ internal fun codexUserMessage(item: JSONObject): TimelineItem.UserMessage {
             else -> "[${block.optString("type")}]"
         }
     }.joinToString("\n")
-    return TimelineItem.UserMessage(item.str("clientId") ?: item.optString("id"), text,
-        imageCount = blocks.count { it.optString("type") in setOf("image", "localImage", "input_image", "image_url") }, images = images)
+    val documents = extractAttachedFileDocuments(rawText)
+    val text = InAppBrowserPromptFormatter.stripAmbientContext(rawText)
+    return TimelineItem.UserMessage(
+        item.str("clientId") ?: item.optString("id"),
+        text,
+        imageCount = blocks.count { it.optString("type") in setOf("image", "localImage", "input_image", "image_url") },
+        images = images,
+        documents = documents,
+    )
 }
 
 /** 提取 Claude `user` 事件中的原始文本内容（含合成中断标记，供中断判定与过滤共用）。 */
@@ -68,20 +82,30 @@ internal fun claudeUserMessage(message: JSONObject): TimelineItem.UserMessage? {
     val content = message.optJSONObject("message")?.opt("content") ?: return null
     val id = message.str("uuid") ?: newId()
     if (content is String) {
-        val commandText = parseClaudeCommandMessageText(content)
-        return (commandText ?: content).takeIf { it.isNotBlank() && !isSyntheticNonUserTimelineMessage(it) }
+        val stripped = InAppBrowserPromptFormatter.stripAmbientContext(content)
+        return stripped.takeIf { it.isNotBlank() && !isSyntheticNonUserTimelineMessage(it) }
             ?.let { TimelineItem.UserMessage(id, it) }
     }
     val blocks = (content as? JSONArray)?.objects() ?: return null
     val images = blocks.filter { it.optString("type") == "image" }
+    val rawJoinedText = blocks
+        .filter { it.optString("type") == "text" }
+        .joinToString("\n") { it.optString("text") }
     val visibleTexts = blocks
         .filter { it.optString("type") == "text" }
-        .map { block -> parseClaudeCommandMessageText(block.optString("text")) ?: block.optString("text") }
+        .map { InAppBrowserPromptFormatter.stripAmbientContext(it.optString("text")) }
         .filter { it.isNotBlank() && !isSyntheticNonUserTimelineMessage(it) }
     val joinedText = visibleTexts.joinToString("\n")
     val cleanedText = joinedText.takeUnless { isSyntheticNonUserTimelineMessage(it) }.orEmpty()
-    val documents = blocks.filter { it.optString("type") == "document" }.map {
+    val nativeDocs = blocks.filter { it.optString("type") == "document" }.map {
         MessageDocument(it.str("title") ?: "文档", it.str("mimeType") ?: it.optJSONObject("source")?.str("media_type") ?: "application/octet-stream")
+    }
+    val stagedDocs = extractAttachedFileDocuments(rawJoinedText)
+    val documents = buildList {
+        addAll(nativeDocs)
+        stagedDocs.forEach { staged ->
+            if (none { it.name == staged.name && (staged.stagedPath == null || it.stagedPath == staged.stagedPath) }) add(staged)
+        }
     }
     val text = cleanedText.ifBlank {
         if (documents.isNotEmpty()) documents.joinToString("\n") { it.name.ifBlank { "[文档]" } } else ""
@@ -90,11 +114,16 @@ internal fun claudeUserMessage(message: JSONObject): TimelineItem.UserMessage? {
     return TimelineItem.UserMessage(id, text, imageCount = images.size, images = messageImages(images), documents = documents)
 }
 
-internal fun hubUserMessage(message: JSONObject) = TimelineItem.UserMessage(
-    message.str("id") ?: newId(), message.optString("text"),
-    imageCount = maxOf(message.optInt("imageCount"), message.arr("images").length()),
-    images = messageImages(message.arr("images").objects()),
-)
+internal fun hubUserMessage(message: JSONObject): TimelineItem.UserMessage {
+    val rawText = message.optString("text")
+    return TimelineItem.UserMessage(
+        message.str("id") ?: newId(),
+        InAppBrowserPromptFormatter.stripAmbientContext(rawText),
+        imageCount = maxOf(message.optInt("imageCount"), message.arr("images").length()),
+        images = messageImages(message.arr("images").objects()),
+        documents = extractAttachedFileDocuments(rawText),
+    )
+}
 
 /** Stream acknowledgements may omit attachments and timing metadata already held locally. */
 internal fun TimelineItem.preserveUserImages(previous: TimelineItem?): TimelineItem {

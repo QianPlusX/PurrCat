@@ -1,6 +1,7 @@
 package com.galiais.agent.ui
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.Saver
@@ -23,8 +24,10 @@ internal class ChatDraftSession(val route: String, val handle: String = java.uti
     var editBodyMissing by mutableStateOf(false)
     var images: SnapshotStateList<ImageAttachment>? = null
     var stashedImages by mutableStateOf<List<ImageAttachment>>(emptyList())
-    var stashedDocument by mutableStateOf<PendingClaudeDocument?>(null)
-    var document by mutableStateOf<PendingClaudeDocument?>(null)
+    var stashedDocuments by mutableStateOf<List<PendingClaudeDocument>>(emptyList())
+    val documents = mutableStateListOf<PendingClaudeDocument>()
+    val pastedTexts = mutableStateListOf<PastedTextAttachment>()
+    var stashedPastedTexts by mutableStateOf<List<PastedTextAttachment>>(emptyList())
     var missingImages by mutableStateOf(0)
 
     fun shouldExitEdit(loaded: Boolean, target: TimelineItem.UserMessage?) =
@@ -124,6 +127,33 @@ internal data class ApprovalDockBudget(
     val guaranteedApprovalHeightDp: Float,
 )
 
+internal const val INLINE_SUGGESTION_GAP_DP = 6f
+internal const val FLOATING_SCROLL_SPACE_DP = 40f + 10f
+
+/** The running delivery bar already measures its own scroll button. */
+internal fun inlineSuggestionHeightDp(remainingDp: Float, floatingScrollControl: Boolean): Float {
+    val room = (remainingDp - INLINE_SUGGESTION_GAP_DP).coerceAtLeast(0f)
+    val reserve = if (floatingScrollControl && room >= FLOATING_SCROLL_SPACE_DP + 48f) FLOATING_SCROLL_SPACE_DP else 0f
+    return (room - reserve).coerceAtMost(240f)
+}
+
+/**
+ * 仅当运行中投递条（排队/引导条）处于底部停靠区最顶层时，才将回到底部按钮内嵌其顶部；
+ * 若上方存在实时执行步骤、待确认审批、实时预览条或状态/快捷横幅，必须由最外层浮置在整块底栏之上，
+ * 避免按钮被夹在「执行步骤」与「排队/引导条」正中间割裂底栏。
+ */
+internal fun shouldEmbedScrollControlInDeliveryBar(
+    showDeliveryBar: Boolean,
+    hasContentAboveDeliveryBar: Boolean,
+): Boolean = showDeliveryBar && !hasContentAboveDeliveryBar
+
+/** 仅当时间线剩余可视高度足够容纳悬浮回到底部按钮时才展示，防止键盘与底栏叠加时顶出标题栏。 */
+internal fun hasFloatingScrollControlRoom(
+    maxHeightDp: Float,
+    dockBottomPadDp: Float,
+): Boolean = maxHeightDp.isFinite() && dockBottomPadDp.isFinite() &&
+    (maxHeightDp - dockBottomPadDp) >= FLOATING_SCROLL_SPACE_DP
+
 /** Cap the other dock sections proportionally so approvals always have room to scroll. */
 internal fun computeApprovalDockBudget(
     availableHeightDp: Float,
@@ -146,7 +176,8 @@ enum class ComposerPrimaryAction { SEND, STEER, RESEND, INTERRUPT }
 
 enum class SendBlockReason {
     NONE, PLUGIN_DRIVER_MISSING, RUNTIME_NOT_READY, SESSION_LOADING, NEEDS_TRUST,
-    PROVIDER_DELETED, PROVIDER_DISABLED, APPROVAL_PENDING, REVERTING, EMPTY_PAYLOAD, RUNNING_NO_STEER,
+    PROVIDER_DELETED, PROVIDER_DISABLED, APPROVAL_PENDING, REVERTING,
+    IMAGES_PREPARING, VISION_UNSUPPORTED, EMPTY_PAYLOAD, RUNNING_NO_STEER,
 }
 
 data class ComposerStateSnapshot(
@@ -176,7 +207,11 @@ fun computeComposerState(
     hasImages: Boolean = false,
     hasDocument: Boolean = false,
     submitting: Boolean = false,
+    hasPastedText: Boolean = false,
+    preparingImages: Boolean = false,
+    visionUnsupported: Boolean = false,
 ): ComposerStateSnapshot {
+    val hasAnyPayload = hasText || hasImages || hasDocument || hasPastedText
     val steer = running && canSteerMode && !editingPreviousMessage && !hasDocument
     val reason = when {
         pluginDriverMissing -> SendBlockReason.PLUGIN_DRIVER_MISSING
@@ -187,8 +222,10 @@ fun computeComposerState(
         needsTrust -> SendBlockReason.NEEDS_TRUST
         awaitingApproval -> SendBlockReason.APPROVAL_PENDING
         reverting || submitting -> SendBlockReason.REVERTING
+        preparingImages -> SendBlockReason.IMAGES_PREPARING
+        visionUnsupported && hasImages && !hasDocument -> SendBlockReason.VISION_UNSUPPORTED
         running && !steer -> SendBlockReason.RUNNING_NO_STEER
-        !hasText && !hasImages && !hasDocument -> SendBlockReason.EMPTY_PAYLOAD
+        !hasAnyPayload -> SendBlockReason.EMPTY_PAYLOAD
         else -> SendBlockReason.NONE
     }
     val action = when {
@@ -206,10 +243,12 @@ fun computeComposerState(
         SendBlockReason.NEEDS_TRUST -> "信任此项目后即可发送，草稿会保留"
         SendBlockReason.APPROVAL_PENDING -> "请先处理待确认请求，草稿会保留"
         SendBlockReason.REVERTING -> when {
-            reverting -> if (hasText || hasImages || hasDocument) "正在回退会话，草稿会保留" else "正在回退会话…"
-            submitting -> if (hasText || hasImages || hasDocument) "正在提交消息，草稿会保留" else "正在提交消息…"
+            reverting -> if (hasAnyPayload) "正在回退会话，草稿会保留" else "正在回退会话…"
+            submitting -> if (hasAnyPayload) "正在提交消息，草稿会保留" else "正在提交消息…"
             else -> "正在回退会话…"
         }
+        SendBlockReason.IMAGES_PREPARING -> "正在压缩处理图片，请稍候…"
+        SendBlockReason.VISION_UNSUPPORTED -> "当前模型不支持图片输入，请移除图片或切换视觉模型"
         SendBlockReason.RUNNING_NO_STEER -> "任务运行中，可先编辑下一条消息"
         SendBlockReason.NONE, SendBlockReason.EMPTY_PAYLOAD -> null
     }
@@ -217,7 +256,7 @@ fun computeComposerState(
         canEditDraft = !pluginDriverMissing,
         canSendPrimary = reason == SendBlockReason.NONE,
         canQueue = (reason == SendBlockReason.NONE || reason == SendBlockReason.RUNNING_NO_STEER) &&
-            running && !editingPreviousMessage && hasText && !hasImages && !hasDocument,
+            running && !editingPreviousMessage && hasAnyPayload,
         primaryAction = action,
         primaryLabel = when {
             editingPreviousMessage -> "重发"
@@ -245,7 +284,10 @@ internal fun shouldShowInlineBlockBanner(
     if (pluginDriverMissing) return false
     if (composerState.blockBannerText == null) return false
     if (composerState.blockReason == SendBlockReason.RUNNING_NO_STEER && composerState.canQueue) return false
-    return hasPayload || composerState.blockReason == SendBlockReason.REVERTING
+    return hasPayload ||
+        composerState.blockReason == SendBlockReason.REVERTING ||
+        composerState.blockReason == SendBlockReason.IMAGES_PREPARING ||
+        composerState.blockReason == SendBlockReason.VISION_UNSUPPORTED
 }
 
 /** 外置运行中投递条左侧简短语义说明（随能力自动适配，避免重复「任务运行中」噪音）。 */
@@ -325,5 +367,17 @@ fun findTurnSearchMatches(blocks: List<TurnBlock>, query: String): List<ChatSear
             field.substring(start, end).replace(Regex("\\s+"), " ").trim() +
             (if (end < field.length) "…" else "")
         ChatSearchMatch(index, block.id, snippet, itemId)
+    }
+}
+
+/** 匹配用户手动输入的宿主插件斜杠命令（如 `/hello arg`），防止绕过补全点击时直接泄漏给模型。 */
+internal fun matchTypedHostPluginSlashCommand(
+    cmdName: String,
+    pluginCommands: List<com.galiais.agent.engine.SlashCommand>,
+): com.galiais.agent.engine.SlashCommand? {
+    val clean = cmdName.trim()
+    if (clean.isEmpty()) return null
+    return pluginCommands.firstOrNull {
+        it.localAction?.startsWith("hostplugin:") == true && it.name.equals(clean, ignoreCase = true)
     }
 }

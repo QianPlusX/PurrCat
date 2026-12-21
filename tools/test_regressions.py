@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,8 @@ from unittest.mock import patch
 
 import regressions as guard
 import acceptance
+
+COMMIT_CHECK = Path(__file__).resolve().with_name("check_commits.py")
 
 
 class RepositoryTest(unittest.TestCase):
@@ -130,6 +133,57 @@ class RepositoryTest(unittest.TestCase):
         self.path.write_text("updated")
         self.assertNotEqual(guard.source_id(), original)
 
+    def test_commit_check_reads_the_proposed_range(self):
+        base = guard.revision("HEAD")
+        self.git("commit", "--allow-empty", "-qm", "fix(chat): keep drafts on resume")
+        good = guard.revision("HEAD")
+        self.git("commit", "--allow-empty", "-qm", "fix(chat): WIP")
+        self.git("commit", "--allow-empty", "-qm", "feat(bots): schedule discussions")
+
+        def check(tip):
+            return subprocess.run([sys.executable, COMMIT_CHECK, base, tip], capture_output=True, text=True)
+
+        self.assertEqual(check(good).returncode, 0)
+        result = check("HEAD")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(guard.revision("HEAD^")[:10], result.stderr)
+        self.assertNotIn(good[:10], result.stderr)
+        for subject in ["update", "fix: missing scope", "feat(chat): 临时提交", "fix(ui): " + "a" * 64]:
+            with self.subTest(subject=subject):
+                self.git("commit", "--allow-empty", "-qm", subject)
+                self.assertIn(guard.revision("HEAD")[:10], check("HEAD").stderr)
+
+    def test_main_push_rejects_fixups_and_merges(self):
+        self.git("init", "-q", "--bare", "upstream.git")
+        self.git("remote", "add", "origin", "upstream.git")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
+        hook = Path(".git/hooks/pre-push")
+        hook.parent.mkdir(exist_ok=True)
+        shutil.copyfile(COMMIT_CHECK, hook)
+        hook.chmod(0o755)
+        self.git("commit", "--allow-empty", "-qm", "fix(chat): preserve drafts")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
+        original = guard.revision("origin/main")
+        self.git("switch", "-qc", "draft")
+        self.git("commit", "--allow-empty", "-qm", "fixup! fix(chat): preserve drafts")
+        self.git("commit", "--allow-empty", "-qm", "fix(chat): restore selection")
+        self.git("push", "-q", "origin", "draft")
+        self.git("switch", "-qc", "candidate", original)
+        self.git("merge", "-q", "--no-ff", "-m", "feat(chat): restore drafts", "draft")
+        for source, reason in [("draft", "标题"), ("candidate", "合并"), ("", "删除")]:
+            with self.subTest(source=source):
+                result = subprocess.run(["git", "push", "origin", source + ":refs/heads/main"],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(guard.git("--git-dir=upstream.git", "rev-parse", "main"), original)
+
+        self.git("switch", "-qc", "clean", original + "^")
+        self.git("commit", "--allow-empty", "-qm", "fix(chat)!: restore drafts and selections")
+        lease = "--force-with-lease=refs/heads/main:" + original
+        self.git("push", "-q", lease, "origin", "clean:refs/heads/main")
+        self.assertEqual(guard.git("--git-dir=upstream.git", "rev-parse", "main"), guard.revision("clean"))
+
     def test_node_needs_completion_and_each_registered_call(self):
         with self.assertRaises(SystemExit):
             guard.node_receipts("tools/self-test.mjs", "ALL_SELF_TESTS_PASSED")
@@ -137,6 +191,31 @@ class RepositoryTest(unittest.TestCase):
             guard.node_receipts("tools/test-native-ctl.mjs", "")
         with self.assertRaises(SystemExit):
             guard.node_receipts("tools/test-catalog-frames.mjs", "# tests 1\n# skipped 1\n# pass 0")
+
+    def test_file_line_cap_and_ratchet_monotonicity(self):
+        Path("tools/baselines").mkdir(parents=True, exist_ok=True)
+        big = Path("runtime/huge-fixture.mjs")
+        big.write_text("\n".join(["// line"] * 2005) + "\n")
+        Path("tools/baselines/file-line-cap-baseline.txt").write_text("2005 runtime/huge-fixture.mjs\n")
+        self.commit()
+        guard.verify_file_line_cap()
+        # Growth beyond baseline fails
+        big.write_text("\n".join(["// line"] * 2006) + "\n")
+        with self.assertRaises(SystemExit):
+            guard.verify_file_line_cap()
+        # Loosening baseline vs base fails
+        Path("tools/baselines/file-line-cap-baseline.txt").write_text("2006 runtime/huge-fixture.mjs\n")
+        with self.assertRaises(SystemExit):
+            guard.verify_ratchet_monotonic("HEAD")
+        # Stale entry <= 2000 fails
+        big.write_text("// small\n")
+        Path("tools/baselines/file-line-cap-baseline.txt").write_text("2005 runtime/huge-fixture.mjs\n")
+        with self.assertRaises(SystemExit):
+            guard.verify_file_line_cap()
+        # Node .skip( is forbidden
+        Path("tools/test-skip-bad.mjs").write_text("test.skip('nope', () => {});\n")
+        with self.assertRaises(SystemExit):
+            guard.verify_node_no_skip()
 
 
 class DeviceReportTest(unittest.TestCase):

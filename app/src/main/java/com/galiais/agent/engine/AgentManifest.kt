@@ -43,6 +43,9 @@ data class AgentCapabilities(
     val skills: Boolean = false,
     val delegation: Boolean = false,
     val customProvider: Boolean = false,
+    val steerProtocol: String = "interrupt-continue",
+    val compactsInline: Boolean = false,
+    val effortFromAdvertised: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("streaming", streaming)
@@ -63,6 +66,9 @@ data class AgentCapabilities(
         .put("skills", skills)
         .put("delegation", delegation)
         .put("customProvider", customProvider)
+        .put("steerProtocol", steerProtocol)
+        .put("compactsInline", compactsInline)
+        .put("effortFromAdvertised", effortFromAdvertised)
 
     companion object {
         val CODEX = AgentCapabilities(
@@ -70,18 +76,21 @@ data class AgentCapabilities(
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true, mcp = true,
             skills = true, delegation = true, customProvider = true,
+            steerProtocol = "steering-request", compactsInline = true, effortFromAdvertised = false,
         )
         val CLAUDE = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true, mcp = true,
             skills = true, delegation = true, customProvider = true,
+            steerProtocol = "steering-request", compactsInline = true, effortFromAdvertised = false,
         )
         val PI = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true, mcp = true,
             skills = true, delegation = true, customProvider = true,
+            steerProtocol = "pi-rpc", compactsInline = true, effortFromAdvertised = true,
         )
         val ACP_DEFAULT = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
@@ -114,6 +123,9 @@ data class AgentCapabilities(
                 skills = obj.optBoolean("skills", fallback.skills),
                 delegation = obj.optBoolean("delegation", fallback.delegation),
                 customProvider = obj.optBoolean("customProvider", fallback.customProvider),
+                steerProtocol = obj.str("steerProtocol") ?: fallback.steerProtocol,
+                compactsInline = obj.optBoolean("compactsInline", fallback.compactsInline),
+                effortFromAdvertised = obj.optBoolean("effortFromAdvertised", fallback.effortFromAdvertised),
             )
         }
     }
@@ -124,6 +136,7 @@ data class AgentInstallSpec(
     /** builtin / npm / script / custom */
     val strategy: String = "custom",
     val packageName: String? = null,
+    val packages: List<String> = emptyList(),
     val command: String? = null,
     val binaryPath: String? = null,
     val versionArgs: List<String> = listOf("--version"),
@@ -132,7 +145,8 @@ data class AgentInstallSpec(
 ) {
     fun previewCommand(): String = when (strategy) {
         "builtin" -> "按需下载并校验官方组件"
-        "npm" -> "npm install --prefix ~/.galiais/npm-global -g ${packageName.orEmpty()}"
+        "npm" -> "npm install --prefix ~/.galiais/npm-global -g " +
+            (packages.ifEmpty { listOfNotNull(packageName) }).joinToString(" ")
         else -> command.orEmpty()
     }
 
@@ -140,6 +154,7 @@ data class AgentInstallSpec(
         .put("strategy", strategy)
         .apply {
             packageName?.let { put("package", it) }
+            if (packages.isNotEmpty()) put("packages", JSONArray(packages))
             command?.let { put("command", it) }
             binaryPath?.let { put("binaryPath", it) }
             put("versionArgs", JSONArray(versionArgs))
@@ -153,6 +168,9 @@ data class AgentInstallSpec(
             return AgentInstallSpec(
                 strategy = obj.str("strategy") ?: "custom",
                 packageName = obj.str("package") ?: obj.str("packageName"),
+                packages = obj.optJSONArray("packages")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+                } ?: emptyList(),
                 command = obj.str("command"),
                 binaryPath = obj.str("binaryPath"),
                 versionArgs = obj.optJSONArray("versionArgs")?.let { arr ->
@@ -218,11 +236,15 @@ data class AgentProviderBridge(
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("gatewayRoute", gatewayRoute)
-        .put("envMapping", JSONObject().apply {
-            baseUrlEnv?.let { put("baseUrl", it) }
-            apiKeyEnv?.let { put("apiKey", it) }
-            modelEnv?.let { put("model", it) }
-        })
+        .apply {
+            if (baseUrlEnv != null || apiKeyEnv != null || modelEnv != null) {
+                put("envMapping", JSONObject().apply {
+                    baseUrlEnv?.let { put("baseUrl", it) }
+                    apiKeyEnv?.let { put("apiKey", it) }
+                    modelEnv?.let { put("model", it) }
+                })
+            }
+        }
 
     companion object {
         fun fromJson(obj: JSONObject?): AgentProviderBridge? {
@@ -272,6 +294,8 @@ data class AgentManifest(
         .put("description", description)
         .put("accentColor", String.format("#%06X", accentHex and 0xFFFFFF))
         .put("protocol", protocol.wireId)
+        .put("builtIn", builtIn)
+        .put("preinstalled", preinstalled)
         .put("homepage", homepage)
         .put("install", install.toJson())
         .put("launch", launch.toJson())
@@ -391,6 +415,9 @@ data class CliAuthStatus(
 
 /** 内置适配清单。所有 Agent 由用户选择安装。 */
 object BuiltInAgents {
+    /** Marker bridge: these agents reach custom providers through the local unified gateway. */
+    private val UNIFIED_GATEWAY = AgentProviderBridge(gatewayRoute = "openai-chat")
+
     val CODEX = AgentManifest(
         id = "codex",
         name = "Codex",
@@ -450,6 +477,7 @@ object BuiltInAgents {
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
             mcp = true, skills = true, delegation = true, customProvider = true,
+            steerProtocol = "steering-request", compactsInline = false, effortFromAdvertised = true,
         ),
     )
 
@@ -482,7 +510,69 @@ object BuiltInAgents {
         capabilities = AgentCapabilities.PI,
     )
 
-    val ALL: List<AgentManifest> = listOf(CODEX, CLAUDE, ANTIGRAVITY, PI)
+    val OPENCODE2 = AgentManifest(
+        id = "opencode2",
+        name = "OpenCode",
+        vendor = "OpenCode",
+        description = "支持多模型、计划模式、会话分支与 ACP 权限确认。",
+        accentHex = 0xFF131010,
+        protocol = AgentProtocol.ACP,
+        builtIn = true,
+        preinstalled = false,
+        homepage = "https://opencode.ai",
+        install = AgentInstallSpec(
+            strategy = "npm",
+            packageName = "@opencode/cli@2.5.1",
+            versionArgs = listOf("--version"),
+        ),
+        launch = AgentLaunchSpec(
+            command = "opencode",
+            args = listOf("acp"),
+            authLoginCommand = "opencode auth login",
+        ),
+        providerBridge = UNIFIED_GATEWAY,
+        capabilities = AgentCapabilities(
+            streaming = true, approval = true, reasoning = true, plan = true, diff = true,
+            images = true, modes = true, models = true, effort = true, steer = true,
+            revert = true, fork = true, archive = true, slashCommands = true,
+            mcp = true, skills = true, delegation = true, customProvider = true,
+            steerProtocol = "concurrent-prompt", compactsInline = false, effortFromAdvertised = true,
+        ),
+    )
+
+    val OMP = AgentManifest(
+        id = "omp",
+        name = "OMP",
+        vendor = "Stencil Labs",
+        description = "Bun 运行时编码 Agent，支持子代理、LSP、调试器与审批模式。",
+        accentHex = 0xFF7C3AED,
+        protocol = AgentProtocol.ACP,
+        builtIn = true,
+        preinstalled = false,
+        homepage = "https://omp.sh",
+        install = AgentInstallSpec(
+            strategy = "npm",
+            packages = listOf("bun@1.4.5", "@oh-my-pi/pi-coding-agent@19.4.11"),
+            binaryPath = "omp",
+            versionArgs = listOf("--version"),
+            requiredCommands = listOf("node", "npm"),
+        ),
+        launch = AgentLaunchSpec(
+            command = "omp",
+            args = listOf("acp"),
+            authLoginCommand = "omp login",
+        ),
+        providerBridge = UNIFIED_GATEWAY,
+        capabilities = AgentCapabilities(
+            streaming = true, approval = true, reasoning = true, plan = true, diff = true,
+            images = true, modes = true, models = true, effort = true, steer = true,
+            revert = true, fork = true, archive = true, slashCommands = true,
+            mcp = true, skills = true, delegation = true, customProvider = true,
+            steerProtocol = "steering-request", compactsInline = false, effortFromAdvertised = true,
+        ),
+    )
+
+    val ALL: List<AgentManifest> = listOf(CODEX, CLAUDE, ANTIGRAVITY, OPENCODE2, PI, OMP)
     val EXTERNAL: List<AgentManifest> = ALL.filterNot { it.protocol.isNative }
 }
 
@@ -502,7 +592,9 @@ fun AgentProfile.toManifest(): AgentManifest {
         baseEngineId = baseEngineId,
         profileId = id,
         launch = base.launch.copy(
-            args = base.launch.args + extraCliArgs,
+            args = base.launch.args + extraCliArgs + if (baseEngineId == "pi" && systemPromptPrefix.isNotBlank()) {
+                listOf("--append-system-prompt", systemPromptPrefix)
+            } else emptyList(),
             env = base.launch.env + extraEnv,
         ),
     )
@@ -524,14 +616,16 @@ object AgentCatalog {
     fun profileOf(id: String): AgentProfile? = clonedProfiles.firstOrNull { it.id == id }
 
     fun isClonedProfile(id: String): Boolean =
-        id !in setOf("codex", "claude", "antigravity", "pi") &&
-            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("ag_") || id.startsWith("pi_"))
+        id !in setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp") &&
+            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("cl_") || id.startsWith("ag_") || id.startsWith("pi_") || id.startsWith("oc_") || id.startsWith("omp_"))
 
     fun baseEngineOf(id: String): String = profileOf(id)?.baseEngineId ?: when {
         id.startsWith("cx_") -> "codex"
-        id.startsWith("cc_") -> "claude"
+        id.startsWith("cc_") || id.startsWith("cl_") -> "claude"
         id.startsWith("ag_") -> "antigravity"
         id.startsWith("pi_") -> "pi"
+        id.startsWith("oc_") -> "opencode2"
+        id.startsWith("omp_") -> "omp"
         else -> id
     }
 

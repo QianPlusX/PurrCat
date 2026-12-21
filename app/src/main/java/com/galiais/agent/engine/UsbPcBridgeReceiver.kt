@@ -6,7 +6,7 @@ import android.content.Intent
 import com.galiais.agent.GaliaisApplication
 
 /**
- * 接收来自电脑端 Solbraid 代理（经由 ADB）的 USB 插线唤醒信号或系统 USB 状态变化。
+ * 接收来自电脑端 Galiais 代理（经由 ADB）的 USB 插线唤醒信号或系统 USB 状态变化。
  * 安全边界：严禁信任或解析任何 Intent 附带的 URL/令牌/端口，仅触发本机 127.0.0.1 环回探测。
  */
 class UsbPcBridgeReceiver : BroadcastReceiver() {

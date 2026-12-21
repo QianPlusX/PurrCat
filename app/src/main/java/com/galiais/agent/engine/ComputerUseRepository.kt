@@ -3,6 +3,7 @@ package com.galiais.agent.engine
 import androidx.compose.runtime.Immutable
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -116,7 +117,7 @@ data class PcHostInfo(
     }
 }
 
-/** 新增或编辑远程电脑主机的表单模型，支持直接解析 solbraid-pc-agent.mjs 输出的配对 JSON。 */
+/** 新增或编辑远程电脑主机的表单模型，支持直接解析 galiais-pc-agent.mjs 输出的配对 JSON。 */
 @Immutable
 data class PcHostDraft(
     val id: String = "",
@@ -142,6 +143,7 @@ data class PcHostDraft(
 ) {
     fun toRpcParams(action: String = "add"): JSONObject = JSONObject()
         .put("action", action)
+        .put("createOnly", action == "add")
         .put("id", id.trim())
         .put("name", name.trim().ifBlank { id.trim().ifBlank { "我的电脑" } })
         .put("os", os)
@@ -174,7 +176,7 @@ data class PcHostDraft(
             token = "", setDefault = h.isDefault,
         )
 
-        /** 解析电脑端 `solbraid-pc-agent.mjs` 启动横幅打印的 JSON 配对串。 */
+        /** 解析电脑端 `galiais-pc-agent.mjs` 启动横幅打印的 JSON 配对串。 */
         fun parsePairingJson(raw: String): PcHostDraft {
             val trimmed = raw.trim()
             val start = trimmed.indexOf('{')
@@ -183,20 +185,26 @@ data class PcHostDraft(
             val o = JSONObject(trimmed.substring(start, end + 1))
             val tok = o.optString("token").trim()
             require(tok.isNotBlank()) { "配对 JSON 缺少 token 字段" }
-            val trans = o.optString("transport", "usb").lowercase().takeIf { it in setOf("usb", "lan", "ssh", "public", "relay") } ?: "usb"
+            val trans = o.optString("transport", "usb").lowercase()
+            require(trans in setOf("usb", "lan", "ssh", "public", "relay")) { "电脑连接方式无效" }
+            fun port(key: String, fallback: Int): Int {
+                if (!o.has(key)) return fallback
+                return o.optString(key).toIntOrNull()?.takeIf { it in 1..65535 }
+                    ?: throw IllegalArgumentException("配对端口应在 1 到 65535 之间")
+            }
             return PcHostDraft(
                 id = o.optString("id"),
                 name = o.optString("name", o.optString("id", "我的电脑")),
                 os = o.optString("os", "auto"),
                 transport = trans,
                 address = o.optString("address", if (trans == "usb") "127.0.0.1" else ""),
-                port = o.optInt("port", 29840),
+                port = port("port", 29840),
                 url = o.optString("url"),
                 relayUrl = o.optString("relayUrl"),
                 relaySecret = o.optString("relaySecret"),
                 pairId = o.optString("pairId"),
                 sshAlias = o.optString("sshAlias"),
-                sshPort = o.optInt("sshPort", 22),
+                sshPort = port("sshPort", 22),
                 tls = o.optBoolean("tls", false),
                 // 配对 JSON 的 tlsFingerprint 属于电脑；中继的证书由中继服务器提供。
                 tlsFingerprint = if (trans == "relay") o.optString("relayTlsFingerprint") else o.optString("tlsFingerprint"),
@@ -326,6 +334,8 @@ data class PcUsbDetectedHost(
     val matchedHostId: String = "",
     val matchedHostName: String = "",
     val verified: Boolean = false,
+    val emergencyStopActive: Boolean = false,
+    val usbAutoPair: Boolean = false,
     val latencyMs: Int = 0,
 ) {
     val displayName: String
@@ -340,6 +350,7 @@ data class PcUsbDetectedHost(
         port = port,
         tls = tls,
         tlsFingerprint = tlsFingerprint,
+        pairId = pairId,
         mac = mac,
         permissionLevel = permissionLevel.ifBlank { "operate" },
         token = token,
@@ -366,10 +377,25 @@ data class PcUsbDetectedHost(
             matchedHostId = o.optString("matchedHostId"),
             matchedHostName = o.optString("matchedHostName"),
             verified = o.optBoolean("verified", false),
+            emergencyStopActive = o.optBoolean("emergencyStopActive"),
+            usbAutoPair = o.optBoolean("usbAutoPair", false),
             latencyMs = o.optInt("latencyMs", 0),
         )
     }
 }
+
+@Immutable
+data class PcUsbTokenClaimResult(
+    val draft: PcHostDraft,
+    val latencyMs: Int = 0,
+)
+
+@Immutable
+data class PcUsbAutoPairResult(
+    val hostId: String,
+    val hostName: String,
+    val latencyMs: Int = 0,
+)
 
 @Immutable
 data class PcBuildTarget(
@@ -545,6 +571,47 @@ data class PcAuditEntry(
     }
 }
 
+/** 哈希链安全审计日志完整性校验摘要（对应 runtime `SecurityEventLog.verifyIntegrity()`）。 */
+@Immutable
+data class PcAuditIntegrity(
+    val verified: Boolean = true,
+    val total: Int = 0,
+    val valid: Int = 0,
+    val tampered: Int = 0,
+    val chainBreaks: Int = 0,
+    val hmacMismatches: Int = 0,
+    val errorCount: Int = 0,
+    val firstErrorReason: String = "",
+) {
+    companion object {
+        fun fromJson(o: JSONObject): PcAuditIntegrity {
+            val errs = o.optJSONArray("errors")
+            val errCount = errs?.length() ?: 0
+            val firstReason = if (errs != null && errCount > 0) {
+                when (val first = errs.opt(0)) {
+                    is JSONObject -> first.optString("reason")
+                        .ifBlank { first.optString("error") }
+                        .ifBlank { first.optString("message") }
+                    is String -> first
+                    else -> ""
+                }.trim()
+            } else {
+                o.optString("error").ifBlank { o.optString("reason") }.trim()
+            }
+            return PcAuditIntegrity(
+                verified = o.optBoolean("verified", false),
+                total = o.optInt("total", 0),
+                valid = o.optInt("valid", 0),
+                tampered = o.optInt("tampered", 0),
+                chainBreaks = o.optInt("chainBreaks", 0),
+                hmacMismatches = o.optInt("hmacMismatches", 0),
+                errorCount = errCount,
+                firstErrorReason = firstReason,
+            )
+        }
+    }
+}
+
 @Immutable
 data class PcHighRiskApproval(
     val id: String,
@@ -554,7 +621,134 @@ data class PcHighRiskApproval(
     val subAction: String,
     val reason: String,
     val summary: String,
+    val riskLevel: String = "high",
+    val requiresDwellMs: Int = 500,
+    val ruleTitle: String = "",
 )
+
+/** 电脑操控内置命令/行为安全护栏规则（支持独立设为 deny / confirm / allow）。 */
+@Immutable
+data class PcGuardBuiltinRule(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val severity: String = "high",
+    val defaultAction: String = "confirm", // "deny" | "confirm" | "allow"
+    val action: String = defaultAction,    // "deny" | "confirm" | "allow"
+    val patternPreview: String = "",
+) {
+    companion object {
+        fun fromJson(o: JSONObject, actionsObj: JSONObject?): PcGuardBuiltinRule {
+            val id = o.optString("id")
+            val def = o.optString("defaultAction", "confirm").ifBlank { "confirm" }
+            val configured = actionsObj?.optString(id)?.takeIf { it in setOf("deny", "confirm", "allow") } ?: def
+            return PcGuardBuiltinRule(
+                id = id,
+                title = o.optString("title", id),
+                detail = o.optString("detail"),
+                severity = o.optString("severity", "high"),
+                defaultAction = def,
+                action = configured,
+                patternPreview = o.optString("patternPreview"),
+            )
+        }
+    }
+}
+
+/** 用户自定义电脑操控命令规则（支持包含/前缀/正则匹配与 放行/确认/拦截 动作）。 */
+@Immutable
+data class PcGuardCustomRule(
+    val id: String = "",
+    val title: String = "",
+    val pattern: String = "",
+    val matchType: String = "contains", // "contains" | "prefix" | "regex"
+    val action: String = "confirm",     // "allow" | "confirm" | "deny"
+    val enabled: Boolean = true,
+    val createdAt: Long = 0L,
+) {
+    val matchTypeLabel: String
+        get() = when (matchType) {
+            "prefix" -> "前缀"
+            "regex" -> "正则"
+            else -> "包含"
+        }
+
+    val actionLabel: String
+        get() = when (action) {
+            "deny" -> "拦截"
+            "allow" -> "放行"
+            else -> "确认"
+        }
+
+    companion object {
+        fun fromJson(o: JSONObject) = PcGuardCustomRule(
+            id = o.optString("id"),
+            title = o.optString("title", o.optString("pattern")),
+            pattern = o.optString("pattern"),
+            matchType = o.optString("matchType", "contains").takeIf { it in setOf("contains", "prefix", "regex") } ?: "contains",
+            action = o.optString("action", "confirm").takeIf { it in setOf("deny", "confirm", "allow") } ?: "confirm",
+            enabled = o.optBoolean("enabled", true),
+            createdAt = o.optLong("createdAt", 0L),
+        )
+    }
+}
+
+/** 电脑操控底层命令安全护栏策略（独立于 Codex 侧的「Guardian 子代理」审批设置）。 */
+@Immutable
+data class PcGuardPolicy(
+    val enabled: Boolean = true,
+    val sensitiveAppGuard: Boolean = true,
+    val builtinRules: List<PcGuardBuiltinRule> = emptyList(),
+    val customRules: List<PcGuardCustomRule> = emptyList(),
+) {
+    val hasRelaxedDefaults: Boolean
+        get() = !enabled || !sensitiveAppGuard || builtinRules.any { it.action != it.defaultAction }
+
+    companion object {
+        fun fromJson(o: JSONObject?): PcGuardPolicy {
+            if (o == null) return PcGuardPolicy()
+            val actionsObj = o.optJSONObject("builtinActions")
+            val catalog = o.arr("builtinCatalog").objects().map { PcGuardBuiltinRule.fromJson(it, actionsObj) }
+            val custom = o.arr("customRules").objects().map(PcGuardCustomRule::fromJson)
+            return PcGuardPolicy(
+                enabled = o.optBoolean("enabled", true),
+                sensitiveAppGuard = o.optBoolean("sensitiveAppGuard", true),
+                builtinRules = catalog,
+                customRules = custom,
+            )
+        }
+    }
+}
+
+/** 命令护栏规则实时试测结果。 */
+@Immutable
+data class PcGuardTestResult(
+    val command: String,
+    val verdict: String, // "denied" | "require_confirm" | "allow"
+    val riskLevel: String = "low",
+    val rationale: String = "",
+    val matchedRuleId: String = "",
+    val matchedRuleTitle: String = "",
+    val explicitlyAllowed: Boolean = false,
+    val bypassedByPolicy: Boolean = false,
+    val requiresConfirm: Boolean = false,
+    val requiredTier: String = "operate",
+) {
+    companion object {
+        fun fromJson(o: JSONObject) = PcGuardTestResult(
+            command = o.optString("command"),
+            verdict = o.optString("verdict", "allow"),
+            riskLevel = o.optString("riskLevel", "low"),
+            rationale = o.optString("rationale"),
+            matchedRuleId = o.optString("matchedRuleId"),
+            matchedRuleTitle = o.optString("matchedRuleTitle"),
+            explicitlyAllowed = o.optBoolean("explicitlyAllowed", false),
+            bypassedByPolicy = o.optBoolean("bypassedByPolicy", false),
+            requiresConfirm = o.optBoolean("requiresConfirm", false),
+            requiredTier = o.optString("requiredTier", "operate"),
+        )
+    }
+}
 
 /** Computer Use Android 原生状态仓库（chroot / PRoot 通用，经 Agent Hub RPC 驱动 computer-use-hub.mjs）。 */
 class ComputerUseRepository(
@@ -575,11 +769,18 @@ class ComputerUseRepository(
     private val emergencyStopFlow = MutableStateFlow(false)
     val emergencyStop: StateFlow<Boolean> = emergencyStopFlow.asStateFlow()
 
+    private val guardPolicyFlow = MutableStateFlow(PcGuardPolicy())
+    val guardPolicy: StateFlow<PcGuardPolicy> = guardPolicyFlow.asStateFlow()
+
     private val pingsFlow = MutableStateFlow<Map<String, PcPingResult>>(emptyMap())
     val pings: StateFlow<Map<String, PcPingResult>> = pingsFlow.asStateFlow()
 
     private val auditFlow = MutableStateFlow<List<PcAuditEntry>>(emptyList())
     val auditEntries: StateFlow<List<PcAuditEntry>> = auditFlow.asStateFlow()
+
+    private val _auditIntegrityFlow = MutableStateFlow<PcAuditIntegrity?>(null)
+    val auditIntegrityFlow: StateFlow<PcAuditIntegrity?> = _auditIntegrityFlow.asStateFlow()
+    val auditIntegrity: StateFlow<PcAuditIntegrity?> = auditIntegrityFlow
 
     private val liveFrameFlow = MutableStateFlow<PcScreenFrame?>(null)
     val liveFrame: StateFlow<PcScreenFrame?> = liveFrameFlow.asStateFlow()
@@ -624,24 +825,126 @@ class ComputerUseRepository(
         hostsFlow.value = res.arr("hosts").objects().map(PcHostInfo::fromJson)
         defaultHostIdFlow.value = res.optString("defaultHostId")
         acceptEmergencyStop(res.optBoolean("emergencyStop", false))
+        res.optJSONObject("guardPolicy")?.let { guardPolicyFlow.value = PcGuardPolicy.fromJson(it) }
+    }
+
+    suspend fun refreshGuardPolicy(): PcGuardPolicy {
+        if (!runtime.hubAvailable) return guardPolicyFlow.value
+        val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "get_guard_policy"), timeoutMs = 12_000)
+        val parsed = PcGuardPolicy.fromJson(res.optJSONObject("guardPolicy"))
+        guardPolicyFlow.value = parsed
+        return parsed
+    }
+
+    suspend fun updateGuardPolicy(
+        enabled: Boolean? = null,
+        sensitiveAppGuard: Boolean? = null,
+        builtinActions: Map<String, String>? = null,
+        allCriticalConfirm: Boolean = false,
+    ): PcGuardPolicy {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val params = JSONObject().put("action", "set_guard_policy")
+        if (enabled != null) params.put("enabled", enabled)
+        if (sensitiveAppGuard != null) params.put("sensitiveAppGuard", sensitiveAppGuard)
+        if (allCriticalConfirm) params.put("allCriticalConfirm", true)
+        if (!builtinActions.isNullOrEmpty()) {
+            val mapJson = JSONObject()
+            builtinActions.forEach { (k, v) -> mapJson.put(k, v) }
+            params.put("builtinActions", mapJson)
+        }
+        val res = runtime.hubRequest("computerUse/hosts", params, timeoutMs = 12_000)
+        val parsed = PcGuardPolicy.fromJson(res.optJSONObject("guardPolicy"))
+        guardPolicyFlow.value = parsed
+        return parsed
+    }
+
+    suspend fun upsertCustomGuardRule(
+        id: String = "",
+        title: String,
+        pattern: String,
+        matchType: String = "contains",
+        action: String = "confirm",
+        enabled: Boolean = true,
+    ): PcGuardPolicy {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val ruleJson = JSONObject()
+            .put("title", title.trim())
+            .put("pattern", pattern.trim())
+            .put("matchType", matchType)
+            .put("action", action)
+            .put("enabled", enabled)
+            .apply { if (id.isNotBlank()) put("id", id) }
+        val res = runtime.hubRequest(
+            "computerUse/hosts",
+            jsonOf("action" to "upsert_guard_rule", "rule" to ruleJson),
+            timeoutMs = 12_000,
+        )
+        val parsed = PcGuardPolicy.fromJson(res.optJSONObject("guardPolicy"))
+        guardPolicyFlow.value = parsed
+        onNotify(if (id.isBlank()) "已添加自定义命令规则" else "已更新命令规则")
+        return parsed
+    }
+
+    suspend fun removeCustomGuardRule(ruleId: String): PcGuardPolicy {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val res = runtime.hubRequest(
+            "computerUse/hosts",
+            jsonOf("action" to "remove_guard_rule", "id" to ruleId),
+            timeoutMs = 12_000,
+        )
+        val parsed = PcGuardPolicy.fromJson(res.optJSONObject("guardPolicy"))
+        guardPolicyFlow.value = parsed
+        onNotify("已移除自定义命令规则")
+        return parsed
+    }
+
+    suspend fun resetGuardPolicy(keepCustomRules: Boolean = true): PcGuardPolicy {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val res = runtime.hubRequest(
+            "computerUse/hosts",
+            jsonOf("action" to "reset_guard_policy", "keepCustomRules" to keepCustomRules),
+            timeoutMs = 12_000,
+        )
+        val parsed = PcGuardPolicy.fromJson(res.optJSONObject("guardPolicy"))
+        guardPolicyFlow.value = parsed
+        onNotify("已恢复默认安全护栏策略")
+        return parsed
+    }
+
+    suspend fun testGuardCommand(command: String, elevated: Boolean = false): PcGuardTestResult {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val res = runtime.hubRequest(
+            "computerUse/hosts",
+            jsonOf("action" to "test_guard_command", "command" to command, "elevated" to elevated),
+            timeoutMs = 12_000,
+        )
+        return PcGuardTestResult.fromJson(res)
     }
 
     fun refreshHostsAsync() {
         scope.launch { runCatching { refreshHosts() } }
     }
 
-    suspend fun saveHost(draft: PcHostDraft, isUpdate: Boolean = false) {
+    suspend fun saveHost(draft: PcHostDraft, isUpdate: Boolean = false): String {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        runtime.hubRequest("computerUse/hosts", draft.toRpcParams(if (isUpdate) "update" else "add"), timeoutMs = 12_000)
+        val response = runtime.hubRequest("computerUse/hosts", draft.toRpcParams(if (isUpdate) "update" else "add"), timeoutMs = 12_000)
+        val hostId = response.getJSONObject("host").getString("id")
+        clearHostStatus(hostId)
         refreshHosts()
-        onNotify("已保存电脑主机：${draft.name.ifBlank { draft.id }}")
+        onNotify("已保存电脑主机 ${draft.name.ifBlank { hostId }}")
+        return hostId
+    }
+
+    private fun clearHostStatus(hostId: String) {
+        pingsFlow.value = pingsFlow.value - hostId
+        if (liveFrameFlow.value?.hostId == hostId) liveFrameFlow.value = null
+        usbDetectedFlow.value = usbDetectedFlow.value.filterNot { it.matchedHostId == hostId }
     }
 
     suspend fun removeHost(hostId: String) {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         runtime.hubRequest("computerUse/hosts", jsonOf("action" to "remove", "hostId" to hostId), timeoutMs = 12_000)
-        pingsFlow.value = pingsFlow.value - hostId
-        if (liveFrameFlow.value?.hostId == hostId) liveFrameFlow.value = null
+        clearHostStatus(hostId)
         refreshHosts()
         onNotify("已移除电脑主机")
     }
@@ -670,6 +973,9 @@ class ComputerUseRepository(
     fun acceptEmergencyStop(enabled: Boolean) {
         emergencyStopFlow.value = enabled
         if (enabled) {
+            liveFrameFlow.value = null
+            pingsFlow.value = emptyMap()
+            usbDetectedFlow.value = emptyList()
             approvalWaiters.values.toList().forEach { it.complete(false) }
             approvalWaiters.clear()
             pendingApprovalFlow.value = null
@@ -706,6 +1012,8 @@ class ComputerUseRepository(
             pingsFlow.value = pingsFlow.value + (hostId to res)
             runCatching { refreshHosts() }
             res
+        } catch (c: CancellationException) {
+            throw c
         } catch (e: Exception) {
             val res = PcPingResult(ok = false, error = e.message ?: "连通探测失败")
             pingsFlow.value = pingsFlow.value + (hostId to res)
@@ -723,6 +1031,27 @@ class ComputerUseRepository(
         if (!runtime.hubAvailable) return
         val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "audit", "limit" to limit), timeoutMs = 10_000)
         auditFlow.value = res.arr("entries").objects().map(PcAuditEntry::fromJson)
+        res.optJSONObject("integrity")?.let { _auditIntegrityFlow.value = PcAuditIntegrity.fromJson(it) }
+    }
+
+    suspend fun verifyAudit(): PcAuditIntegrity? {
+        if (!runtime.hubAvailable) return null
+        return try {
+            val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "verify_audit"), timeoutMs = 10_000)
+            val parsed = res.optJSONObject("integrity")?.let(PcAuditIntegrity::fromJson)
+                ?: PcAuditIntegrity(verified = false, errorCount = 1, firstErrorReason = "未返回审计校验摘要")
+            _auditIntegrityFlow.value = parsed
+            parsed
+        } catch (c: CancellationException) {
+            throw c
+        } catch (err: Exception) {
+            _auditIntegrityFlow.value = PcAuditIntegrity(
+                verified = false,
+                errorCount = 1,
+                firstErrorReason = err.message?.takeIf { it.isNotBlank() } ?: "校验失败",
+            )
+            throw err
+        }
     }
 
     suspend fun captureScreenshot(hostId: String, maxWidth: Int = 1080, quality: Int = 70, monitor: Int? = null): PcScreenFrame {
@@ -785,8 +1114,10 @@ class ComputerUseRepository(
     suspend fun discoverUsbHosts(autoNotify: Boolean = false, timeoutMs: Int = 1200): List<PcUsbDetectedHost> = usbProbeMutex.withLock {
         if (!runtime.hubAvailable) return@withLock emptyList()
         val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "discover_usb", "timeoutMs" to timeoutMs), timeoutMs = 8_000)
+        if (emergencyStopFlow.value) return@withLock emptyList()
         val list = res.arr("hosts").objects().map(PcUsbDetectedHost::fromJson)
         usbDetectedFlow.value = list
+        pingsFlow.value = pingsFlow.value.filterValues { it.via != "usb(auto)" }
         if (list.isEmpty()) {
             lastUsbNotifiedKey = ""
             return@withLock list
@@ -801,6 +1132,7 @@ class ComputerUseRepository(
                     platform = h.os,
                     hostname = h.hostname,
                     permissionLevel = h.permissionLevel,
+                    emergencyStopActive = h.emergencyStopActive,
                 )
             }
         }
@@ -840,13 +1172,67 @@ class ComputerUseRepository(
     }
 
     fun clearUsbDetectedHosts() {
+        pingsFlow.value = pingsFlow.value.filterValues { it.via != "usb(auto)" }
         usbDetectedFlow.value = emptyList()
         lastUsbNotifiedKey = ""
     }
 
     fun onUsbDetectedEvent(o: JSONObject) {
+        if (emergencyStopFlow.value) return
         val list = o.arr("hosts").objects().map(PcUsbDetectedHost::fromJson)
         usbDetectedFlow.value = list
+    }
+
+    /** 仅限 USB 直连（127.0.0.1 adb reverse）自动拉取并校验电脑端配对令牌，供表单自动填入。 */
+    suspend fun fetchUsbPairingDraft(port: Int = 29840, pairId: String = ""): PcUsbTokenClaimResult {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val params = jsonOf("action" to "usb_fetch_token", "port" to port.coerceIn(1, 65535))
+        if (pairId.isNotBlank()) params.put("pairId", pairId.trim())
+        val res = runtime.hubRequest("computerUse/hosts", params, timeoutMs = 10_000)
+        val h = res.getJSONObject("host")
+        val tok = h.optString("token").trim()
+        check(tok.isNotBlank()) { "USB 通道未返回有效配对令牌" }
+        val draft = PcHostDraft(
+            id = h.optString("id"),
+            name = h.optString("name", h.optString("id", "USB 电脑")),
+            os = h.optString("os", "auto"),
+            transport = "usb",
+            address = "127.0.0.1",
+            port = h.optInt("port", port).coerceIn(1, 65535),
+            pairId = h.optString("pairId"),
+            tls = h.optBoolean("tls", false),
+            tlsFingerprint = h.optString("tlsFingerprint"),
+            mac = h.optString("mac"),
+            permissionLevel = h.optString("permissionLevel", "operate").takeIf { it in setOf("observe", "operate", "admin") } ?: "operate",
+            token = tok,
+            setDefault = true,
+        )
+        return PcUsbTokenClaimResult(draft = draft, latencyMs = res.optInt("latencyMs", 0))
+    }
+
+    /** 一键 USB 直连自动配对：自动通过 USB 环回获取令牌、HMAC 验签并保存主机。 */
+    suspend fun quickPairUsbHost(port: Int = 29840, pairId: String = "", name: String = ""): PcUsbAutoPairResult {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val params = jsonOf("action" to "usb_auto_pair", "port" to port.coerceIn(1, 65535))
+        if (pairId.isNotBlank()) params.put("pairId", pairId.trim())
+        if (name.isNotBlank()) params.put("name", name.trim())
+        val res = runtime.hubRequest("computerUse/hosts", params, timeoutMs = 12_000)
+        val h = res.getJSONObject("host")
+        val hostId = h.getString("id")
+        val hostName = h.optString("name", hostId)
+        val latencyMs = res.optInt("latencyMs", 0)
+        refreshHosts()
+        pingsFlow.value = pingsFlow.value + (hostId to PcPingResult(
+            ok = true,
+            via = "usb(adb-reverse)",
+            latencyMs = latencyMs,
+            platform = h.optString("os"),
+            hostname = hostName,
+            permissionLevel = h.optString("permissionLevel"),
+        ))
+        runCatching { discoverUsbHosts(autoNotify = false) }
+        onNotify("已通过 USB 自动配对 $hostName · $latencyMs ms")
+        return PcUsbAutoPairResult(hostId = hostId, hostName = hostName, latencyMs = latencyMs)
     }
 
     suspend fun refreshBuildStatus(): PcBuildStatus? {
@@ -1097,6 +1483,9 @@ class ComputerUseRepository(
             subAction = params.optString("subAction"),
             reason = params.optString("reason", "检测到高危电脑操控请求"),
             summary = params.optString("summary"),
+            riskLevel = params.optString("riskLevel", "high"),
+            requiresDwellMs = params.optInt("requiresDwellMs", 500).coerceIn(0, 3000),
+            ruleTitle = params.optString("ruleTitle"),
         )
         val deferred = CompletableDeferred<Boolean>()
         approvalWaiters[req.id] = deferred

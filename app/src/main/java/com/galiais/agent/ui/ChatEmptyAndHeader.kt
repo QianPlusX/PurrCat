@@ -7,6 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
@@ -24,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -224,14 +228,17 @@ internal fun ChatTopBarStatusRowWithDesktop(
     turnStartedAt: Long?,
 ) {
     val remoteState by app.remoteConnections.state.collectAsState()
-    val desktopName = remoteState.activeEndpointFor(key.engine.id)?.name
+    val desktop by remember(app, key) { app.conversations.conversations.map { it[key]?.desktop } }
+        .collectAsState(initial = app.conversations.state(key)?.desktop)
+    val desktopConnected = desktop?.matches(remoteState.activeEndpointFor(key.engine.id)) == true
     ChatTopBarStatusRow(
         key = key,
         cwd = cwd,
         status = status,
         running = running,
         turnStartedAt = turnStartedAt,
-        remoteDesktopName = desktopName,
+        remoteDesktopName = desktop?.name,
+        desktopConnected = desktopConnected,
     )
 }
 
@@ -243,47 +250,66 @@ internal fun ChatTopBarStatusRow(
     running: Boolean?,
     turnStartedAt: Long?,
     remoteDesktopName: String? = null,
+    desktopConnected: Boolean = true,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        EngineLabel(key.engine)
-        if (!remoteDesktopName.isNullOrBlank()) {
-            TagPill("桌面 · ${remoteDesktopName.take(14)}", fg = G.success, bg = G.successTint)
-        }
-        cwd?.let {
-            Text(
-                projectDisplayName(it),
-                style = SolTextRole.CodeCaption.style(),
-                color = G.inkMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-        }
-        when (status) {
-            ChatTopBarStatus.PROVIDER_DELETED -> Text(
-                "服务商已删",
-                style = SolTheme.typography.labelSmall,
-                color = G.danger,
-                maxLines = 1,
-                softWrap = false,
-            )
-            ChatTopBarStatus.PROVIDER_DISABLED -> Text(
-                "已停用",
-                style = SolTheme.typography.labelSmall,
-                color = G.warning,
-                maxLines = 1,
-                softWrap = false,
-            )
-            ChatTopBarStatus.AWAITING_APPROVAL -> {
-                Box(Modifier.size(5.5.dp).background(G.warning, CircleShape))
-                Text("等待确认", style = SolTheme.typography.labelSmall, color = G.warning, maxLines = 1, softWrap = false)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val agentMaxWidth = maxWidth * 0.48f
+        val compact = maxWidth / LocalDensity.current.fontScale.coerceAtLeast(1f) < 176.dp
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (compact) {
+                AgentAppIcon(key.engine, size = 16.dp, modifier = Modifier.semantics { contentDescription = key.engine.label })
+            } else {
+                EngineLabel(key.engine, modifier = Modifier.widthIn(max = agentMaxWidth))
             }
-            ChatTopBarStatus.RUNNING -> {
-                val fallbackTurnStart = remember(key, running) { System.currentTimeMillis() }
-                PulsingDot(agentAccent(key.engine), size = 5.5.dp)
-                ElapsedTimerText(turnStartedAt ?: fallbackTurnStart)
+            val remote = remoteDesktopName?.takeIf { it.isNotBlank() }
+            val project = cwd?.let { projectDisplayName(it) }
+            val location = when {
+                remote == null -> project
+                !desktopConnected -> "未连接 · $remote"
+                compact || project == null -> "桌面 · $remote"
+                else -> "桌面 · $remote · $project"
             }
-            ChatTopBarStatus.IDLE -> Unit
+            if (!location.isNullOrBlank()) {
+                Text(
+                    location,
+                    style = SolTextRole.CodeCaption.style(),
+                    color = when { remote == null -> G.inkMuted; desktopConnected -> G.success; else -> G.warning },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            ChatRunStatus(key, status, running, turnStartedAt)
         }
+    }
+}
+
+@Composable
+private fun ChatRunStatus(key: ConversationKey, status: ChatTopBarStatus, running: Boolean?, turnStartedAt: Long?) {
+    when (status) {
+        ChatTopBarStatus.PROVIDER_DELETED -> Text(
+            "服务商已删",
+            style = SolTheme.typography.labelSmall,
+            color = G.danger,
+            maxLines = 1,
+            softWrap = false,
+        )
+        ChatTopBarStatus.PROVIDER_DISABLED -> Text(
+            "已停用",
+            style = SolTheme.typography.labelSmall,
+            color = G.warning,
+            maxLines = 1,
+            softWrap = false,
+        )
+        ChatTopBarStatus.AWAITING_APPROVAL -> {
+            SolIcon(GaliaisIcons.Clock, contentDescription = null, tint = G.warning, modifier = Modifier.size(13.dp))
+            Text("等待确认", style = SolTheme.typography.labelSmall, color = G.warning, maxLines = 1, softWrap = false)
+        }
+        ChatTopBarStatus.RUNNING -> {
+            val fallbackTurnStart = remember(key, running) { System.currentTimeMillis() }
+            SolIcon(GaliaisIcons.Clock, contentDescription = "正在运行", tint = agentAccent(key.engine), modifier = Modifier.size(13.dp))
+            ElapsedTimerText(turnStartedAt ?: fallbackTurnStart)
+        }
+        ChatTopBarStatus.IDLE -> Unit
     }
 }

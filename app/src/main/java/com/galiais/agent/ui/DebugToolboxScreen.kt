@@ -263,7 +263,7 @@ fun DebugToolboxScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
-                    .padding(top = 6.dp, bottom = 8.dp),
+                    .padding(top = 10.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
@@ -384,7 +384,14 @@ fun DebugToolboxScreen(
                                 networkPrefill = "http://$hostAddr:$port"
                                 activeModule = "net"
                             },
-                            onOpenSshWorkspace = { onNavigate("tab/ssh") },
+                            onCopyForwardCmd = { port ->
+                                val ssh = activeTarget.sshHost
+                                val alias = ssh?.alias?.ifBlank { ssh.host } ?: "host"
+                                val cmd = "ssh -N -L $port:127.0.0.1:$port $alias"
+                                app.getSystemService(android.content.ClipboardManager::class.java)
+                                    ?.setPrimaryClip(android.content.ClipData.newPlainText("ssh-forward", cmd))
+                                app.conversations.notify("已复制端口转发命令：$cmd")
+                            },
                         )
                         "net" -> DebugNetworkPanel(
                             app = app,

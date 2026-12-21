@@ -30,7 +30,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,8 +59,9 @@ import com.galiais.agent.ui.PrimaryPillButton
 import com.galiais.agent.ui.SecondaryPillButton
 import com.galiais.agent.ui.SelectableChip
 import com.galiais.agent.ui.TagPill
-import com.galiais.agent.ui.ds.SolLinearProgress
+import com.galiais.agent.ui.HeaderProgressSlot
 import com.galiais.agent.ui.galiaisTextFieldColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -84,35 +84,22 @@ internal fun RemoteVfsBrowserSheet(
     var editingMount by remember { mutableStateOf<RemoteMountConfig?>(null) }
     var showAddMount by remember { mutableStateOf(false) }
     var remotePath by remember { mutableStateOf("/") }
-    var entries by remember { mutableStateOf<List<RemoteFileEntry>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var downloads by remember { mutableStateOf(0) }
     var previewText by remember { mutableStateOf<Pair<String, String>?>(null) }
     var streamUrlPair by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showMkdir by remember { mutableStateOf(false) }
     var reloadNonce by remember { mutableStateOf(0) }
-
-    LaunchedEffect(activeMount, remotePath, reloadNonce) {
-        val m = activeMount ?: return@LaunchedEffect
-        loading = true; error = null
-        runCatching { app.remoteVfs.list(m, remotePath) }
-            .onSuccess { entries = it.sortedWith(compareByDescending<RemoteFileEntry> { e -> e.isDirectory }.thenBy { e -> e.name.lowercase() }) }
-            .onFailure { error = "列目录失败：${it.message}" }
-        loading = false
-    }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(activeMount?.name ?: "远程存储 VFS", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink, modifier = Modifier.weight(1f))
                 if (activeMount != null) {
-                    CompactActionButton("返回挂载列表", onClick = { activeMount = null; entries = emptyList(); error = null })
+                    CompactActionButton("返回挂载列表", onClick = { activeMount = null })
                 } else {
                     CompactActionButton("新增挂载", icon = GaliaisIcons.Add, primary = true, onClick = { showAddMount = true })
                 }
             }
-            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
-            error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
 
             val mount = activeMount
             if (mount == null) {
@@ -152,72 +139,85 @@ internal fun RemoteVfsBrowserSheet(
                     CompactActionButton("新建目录", icon = GaliaisIcons.FolderPlus, onClick = { showMkdir = true })
                     CompactActionButton("刷新", onClick = { reloadNonce++ })
                 }
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 380.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(entries, key = { it.path }) { item ->
-                        val ext = item.name.substringAfterLast('.', "").lowercase()
-                        val isStreamableMedia = !item.isDirectory && ext in setOf("mp4", "mkv", "webm", "mov", "mp3", "m4a", "aac", "flac", "wav")
-                        Surface(
-                            shape = D.shape(8.dp),
-                            color = G.surfaceSubtle,
-                            border = BorderStroke(D.hairline, G.border),
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                if (item.isDirectory) {
-                                    remotePath = item.path
-                                } else if (isStreamableMedia) {
-                                    val mime = TextCodec.guessMimeType(item.name)
-                                    val url = app.mobileServers.mediaServer.registerStream(item.name, mime, item.size.coerceAtLeast(1L)) { off, len ->
-                                        runBlocking { app.remoteVfs.openRangeInputStream(mount, item.path, off, len) }
-                                    }
-                                    streamUrlPair = item.name to url
-                                } else {
-                                    scope.launch {
-                                        runCatching {
-                                            val bytes = app.remoteVfs.readBytes(mount, item.path, 256 * 1024)
-                                            if (TextCodec.looksBinary(bytes)) "二进制文件 · ${formatFileSize(item.size)}。请点按右侧下载"
-                                            else TextCodec.decodeBytes(bytes).text
-                                        }.onSuccess { previewText = item.name to it }
-                                            .onFailure { app.conversations.notify("预览失败：${it.message}") }
-                                    }
-                                }
-                            },
-                        ) {
-                            Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                SolIcon(
-                                    if (item.isDirectory) GaliaisIcons.Folder else GaliaisIcons.File,
-                                    contentDescription = null,
-                                    tint = if (item.isDirectory) G.codex else G.inkMuted,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Column(Modifier.weight(1f)) {
-                                    Text(item.name, style = SolTheme.typography.bodySmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (!item.isDirectory) {
-                                        Text(
-                                            formatFileSize(item.size) + if (isStreamableMedia) " · 点击流式秒播" else "",
-                                            style = SolTextRole.CodeCaption.style(), color = if (isStreamableMedia) G.accent else G.inkMuted,
-                                        )
-                                    }
-                                }
-                                if (!item.isDirectory) {
-                                    CompactActionButton("下载", onClick = {
+                val listing = rememberDirectoryListing(remotePath, reloadNonce, mount.id) { path ->
+                    path to app.remoteVfs.list(mount, path).sortedWith(
+                        compareByDescending<RemoteFileEntry> { it.isDirectory }.thenBy { it.name.lowercase() },
+                    )
+                }
+                HeaderProgressSlot(listing.loading || downloads > 0)
+                DirectoryListContent(listing) { _, entries, _ ->
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 380.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(entries, key = { it.path }) { item ->
+                            val ext = item.name.substringAfterLast('.', "").lowercase()
+                            val isStreamableMedia = !item.isDirectory && ext in setOf("mp4", "mkv", "webm", "mov", "mp3", "m4a", "aac", "flac", "wav")
+                            Surface(
+                                shape = D.shape(8.dp),
+                                color = G.surfaceSubtle,
+                                border = BorderStroke(D.hairline, G.border),
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    if (item.isDirectory) {
+                                        remotePath = item.path
+                                    } else if (isStreamableMedia) {
+                                        val mime = TextCodec.guessMimeType(item.name)
+                                        val url = app.mobileServers.mediaServer.registerStream(item.name, mime, item.size.coerceAtLeast(1L)) { off, len ->
+                                            runBlocking { app.remoteVfs.openRangeInputStream(mount, item.path, off, len) }
+                                        }
+                                        streamUrlPair = item.name to url
+                                    } else {
                                         scope.launch {
-                                            loading = true
                                             runCatching {
-                                                val dest = File(localDownloadDir, item.name)
-                                                app.remoteVfs.downloadToFile(mount, item.path, dest) { _, _ -> }
-                                                dest
-                                            }.onSuccess { f -> app.conversations.notify("已下载：${f.name}"); onDownloaded() }
-                                                .onFailure { app.conversations.notify("下载失败：${it.message}") }
-                                            loading = false
+                                                val bytes = app.remoteVfs.readBytes(mount, item.path, 256 * 1024)
+                                                if (TextCodec.looksBinary(bytes)) "二进制文件 · ${formatFileSize(item.size)}。请点按右侧下载"
+                                                else TextCodec.decodeBytes(bytes).text
+                                            }.onSuccess { previewText = item.name to it }
+                                                .onFailure { app.conversations.notify("预览失败：${it.message}") }
+                                        }
+                                    }
+                                },
+                            ) {
+                                Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SolIcon(
+                                        if (item.isDirectory) GaliaisIcons.Folder else GaliaisIcons.File,
+                                        contentDescription = null,
+                                        tint = if (item.isDirectory) G.codex else G.inkMuted,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(item.name, style = SolTheme.typography.bodySmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (!item.isDirectory) {
+                                            Text(
+                                                formatFileSize(item.size) + if (isStreamableMedia) " · 点击流式秒播" else "",
+                                                style = SolTextRole.CodeCaption.style(), color = if (isStreamableMedia) G.accent else G.inkMuted,
+                                            )
+                                        }
+                                    }
+                                    if (!item.isDirectory) {
+                                        CompactActionButton("下载", onClick = {
+                                            scope.launch {
+                                                downloads++
+                                                try {
+                                                    val dest = File(localDownloadDir, item.name)
+                                                    app.remoteVfs.downloadToFile(mount, item.path, dest) { _, _ -> }
+                                                    app.conversations.notify("已下载：${dest.name}")
+                                                    onDownloaded()
+                                                } catch (cancel: CancellationException) {
+                                                    throw cancel
+                                                } catch (failure: Exception) {
+                                                    app.conversations.notify("下载失败：${failure.message}")
+                                                } finally {
+                                                    downloads--
+                                                }
+                                            }
+                                        })
+                                    }
+                                    CompactActionButton("删", danger = true, onClick = {
+                                        scope.launch {
+                                            runCatching { app.remoteVfs.delete(mount, item.path, item.isDirectory) }
+                                                .onSuccess { reloadNonce++ }
+                                                .onFailure { app.conversations.notify("删除失败：${it.message}") }
                                         }
                                     })
                                 }
-                                CompactActionButton("删", danger = true, onClick = {
-                                    scope.launch {
-                                        runCatching { app.remoteVfs.delete(mount, item.path, item.isDirectory) }
-                                            .onSuccess { reloadNonce++ }
-                                            .onFailure { app.conversations.notify("删除失败：${it.message}") }
-                                    }
-                                })
                             }
                         }
                     }

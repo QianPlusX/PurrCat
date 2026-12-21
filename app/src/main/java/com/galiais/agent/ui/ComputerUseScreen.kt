@@ -60,7 +60,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.PcHostDraft
 import com.galiais.agent.engine.PcHostInfo
+import com.galiais.agent.engine.PcUsbDetectedHost
 import com.galiais.agent.engine.PcWindowItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -72,8 +74,11 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     val hosts by app.computerUse.hosts.collectAsState()
     val defaultHostId by app.computerUse.defaultHostId.collectAsState()
     val emergencyStop by app.computerUse.emergencyStop.collectAsState()
+    val guardPolicy by app.computerUse.guardPolicy.collectAsState()
     val pings by app.computerUse.pings.collectAsState()
     val auditEntries by app.computerUse.auditEntries.collectAsState()
+    val auditIntegrity by app.computerUse.auditIntegrity.collectAsState()
+    var verifyingAudit by remember { mutableStateOf(false) }
     val liveFrame by app.computerUse.liveFrame.collectAsState()
     val discoveredHosts by app.computerUse.discoveredHosts.collectAsState()
     val usbDetectedHosts by app.computerUse.usbDetectedHosts.collectAsState()
@@ -90,6 +95,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     var lanScanOpen by remember { mutableStateOf(false) }
     var lanScanning by remember { mutableStateOf(false) }
     var usbScanning by remember { mutableStateOf(false) }
+    var usbPairingKey by remember { mutableStateOf<String?>(null) }
     var showGuide by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<PcHostInfo?>(null) }
     var filesSheetHost by remember { mutableStateOf<PcHostInfo?>(null) }
@@ -120,6 +126,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     LaunchedEffect(runtime.ready) {
         if (runtime.ready) {
             runCatching { app.computerUse.refreshHosts() }
+            runCatching { app.computerUse.refreshGuardPolicy() }
             runCatching { app.computerUse.discoverUsbHosts(autoNotify = false) }
             runCatching { app.computerUse.refreshAudit() }
             runCatching { app.computerUse.refreshBuildStatus() }
@@ -140,7 +147,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                         try {
                             app.computerUse.captureScreenshot(activeHost.id, maxWidth = mw, quality = q, monitor = selectedMonitor)
                             remoteError = null
-                        } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        } catch (cancel: CancellationException) {
                             throw cancel
                         } catch (e: Exception) {
                             remoteError = e.message
@@ -161,6 +168,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             remoteError = null
             try {
                 app.computerUse.captureScreenshot(hostId, maxWidth = 1080, quality = 72, monitor = mon)
+            } catch (c: CancellationException) {
+                throw c
             } catch (e: Exception) {
                 remoteError = e.message ?: "截屏失败"
             } finally {
@@ -174,6 +183,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
         lanScanning = true
         scope.launch {
             try { app.computerUse.discoverLanHosts() }
+            catch (c: CancellationException) { throw c }
             catch (e: Exception) { app.conversations.notify("局域网扫描失败：${e.message}") }
             finally { lanScanning = false }
         }
@@ -195,6 +205,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                         app.conversations.notify("发现 USB 电脑：${first.displayName}，可点击卡片配对")
                     }
                 }
+            } catch (c: CancellationException) {
+                throw c
             } catch (e: Exception) {
                 app.conversations.notify("USB 探测失败：${e.message}")
             } finally {
@@ -231,12 +243,20 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                 "hosts" to "主机 · ${hosts.size}",
                 "remote" to "遥控",
                 "build" to "构建部署",
-                "audit" to "审计",
+                "audit" to "安全审计",
             ),
             selected = section,
             onSelect = {
                 section = it
-                if (it == "audit" && runtime.ready) scope.launch { runCatching { app.computerUse.refreshAudit() } }
+                if (it == "remote" && runtime.ready && !emergencyStop && activeHost != null && liveFrame?.hostId != activeHost.id) {
+                    refreshFrameOnce(activeHost.id)
+                }
+                if (it == "audit" && runtime.ready) {
+                    scope.launch {
+                        runCatching { app.computerUse.refreshGuardPolicy() }
+                        runCatching { app.computerUse.refreshAudit() }
+                    }
+                }
                 if (it == "build" && runtime.ready) scope.launch { runCatching { app.computerUse.refreshBuildStatus() } }
             },
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
@@ -296,65 +316,41 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
         when (activeSection) {
             "hosts" -> {
                 if (usbDetectedHosts.isNotEmpty()) {
-                    CrispCard(
-                        background = G.successTint,
-                        borderColor = G.success.copy(alpha = 0.45f),
-                        padding = PaddingValues(12.dp),
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    "已通过 USB 识别 ${usbDetectedHosts.size} 台电脑",
-                                    style = SolTheme.typography.titleSmall,
-                                    color = G.success,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TagPill(if (usbScanning) "刷新中…" else "刷新", fg = G.success, bg = G.surface, onClick = ::triggerUsbScan)
-                            }
-                            usbDetectedHosts.forEachIndexed { idx, u ->
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(
-                                            u.displayName,
-                                            style = SolTheme.typography.bodyMedium,
-                                            color = G.ink,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false),
-                                        )
-                                        if (u.verified && u.matchedHostId.isNotBlank()) {
-                                            TagPill("USB 直连 · ${u.latencyMs}ms", fg = G.success, bg = G.surface)
-                                        } else {
-                                            TagPill("未配对 · :${u.port}", fg = G.accent, bg = G.accentContainer)
-                                        }
-                                    }
-                                    Text(
-                                        "127.0.0.1:${u.port} · ${u.os}/${u.arch.ifBlank { "auto" }} · ${if (u.engine == "native-go") "原生引擎" else "Node 代理"}",
-                                        style = SolTextRole.CodeCaption.style(),
-                                        color = G.inkMuted,
-                                    )
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        if (u.verified && u.matchedHostId.isNotBlank()) {
-                                            CompactActionButton("进入 USB 遥控", primary = true, onClick = {
-                                                selectedHostId = u.matchedHostId
-                                                section = "remote"
-                                                refreshFrameOnce(u.matchedHostId)
-                                            })
-                                        } else {
-                                            CompactActionButton("预填配对", primary = true, onClick = {
-                                                prefillDraft = u.toDraft()
-                                                creatingHost = true
-                                            })
-                                            CompactActionButton("粘贴配对 JSON", onClick = { pastePairOpen = true })
-                                        }
+                    UsbDetectedHostsCard(
+                        detected = usbDetectedHosts,
+                        usbScanning = usbScanning,
+                        usbPairingKey = usbPairingKey,
+                        emergencyStop = emergencyStop,
+                        onRescan = ::triggerUsbScan,
+                        onEnterRemote = { hostId ->
+                            selectedHostId = hostId
+                            section = "remote"
+                            refreshFrameOnce(hostId)
+                        },
+                        onQuickPair = { u ->
+                            val key = "${u.id}:${u.port}"
+                            if (usbPairingKey == null) {
+                                usbPairingKey = key
+                                scope.launch {
+                                    try {
+                                        val res = app.computerUse.quickPairUsbHost(port = u.port, pairId = u.pairId, name = u.name)
+                                        selectedHostId = res.hostId
+                                    } catch (c: CancellationException) {
+                                        throw c
+                                    } catch (e: Exception) {
+                                        app.conversations.notify("USB 自动配对失败：${e.message}")
+                                    } finally {
+                                        usbPairingKey = null
                                     }
                                 }
-                                if (idx < usbDetectedHosts.lastIndex) Hairline()
                             }
-                        }
-                    }
+                        },
+                        onCustomizePair = { u ->
+                            prefillDraft = u.toDraft()
+                            creatingHost = true
+                        },
+                        onPasteJson = { pastePairOpen = true },
+                    )
                 }
                 SectionHeader("已配对电脑") {
                     CompactActionButton(if (usbScanning) "识别中" else "扫 USB", enabled = runtime.ready && !usbScanning, onClick = ::triggerUsbScan)
@@ -402,9 +398,13 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                 Text(h.endpointSummary, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (ping != null) {
                                     TagPill(
-                                        text = if (ping.ok) "在线 · ${ping.latencyMs} ms · ${ping.hostname.ifBlank { ping.platform }} · ${ping.via}" else "离线 · ${ping.error.take(36)}",
-                                        fg = if (ping.ok) G.success else G.danger,
-                                        bg = if (ping.ok) G.successTint else G.dangerTint,
+                                        text = when {
+                                            !ping.ok -> "连接失败 · ${ping.error.take(50)}"
+                                            ping.emergencyStopActive -> "电脑端已急停"
+                                            else -> "在线 · ${ping.latencyMs} ms · ${ping.hostname.ifBlank { ping.platform }} · ${ping.via}"
+                                        },
+                                        fg = if (ping.ok && !ping.emergencyStopActive) G.success else G.danger,
+                                        bg = if (ping.ok && !ping.emergencyStopActive) G.successTint else G.dangerTint,
                                     )
                                 }
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -423,7 +423,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                         },
                                     )
                                     if (runtime.ready) {
-                                        CompactActionButton("进入遥控", primary = true, onClick = {
+                                        CompactActionButton("进入遥控", enabled = !emergencyStop && ping?.emergencyStopActive != true, primary = true, onClick = {
                                             selectedHostId = h.id
                                             section = "remote"
                                             refreshFrameOnce(h.id)
@@ -587,6 +587,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                                             app.computerUse.mouseDragNormalized(activeHost.id, start.first, start.second, nx, ny)
                                                             delay(350L)
                                                             refreshFrameOnce(activeHost.id)
+                                                        } catch (c: CancellationException) {
+                                                            throw c
                                                         } catch (e: Exception) {
                                                             remoteError = e.message
                                                         }
@@ -600,6 +602,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                                     app.computerUse.mouseNormalized(activeHost.id, tapMode, nx, ny)
                                                     delay(350L)
                                                     refreshFrameOnce(activeHost.id)
+                                                } catch (c: CancellationException) {
+                                                    throw c
                                                 } catch (e: Exception) {
                                                     remoteError = e.message
                                                 }
@@ -692,20 +696,35 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                     }
 
                     // 快捷热键、滚轮与窗口管理
+                    val isMac = activeHost.os.equals("darwin", ignoreCase = true) || activeHost.os.equals("macos", ignoreCase = true)
+                    val hotkeys = remember(isMac) {
+                        if (isMac) listOf(
+                            "Cmd+Space" to listOf("Meta", "Space"),
+                            "Cmd+Tab" to listOf("Meta", "Tab"),
+                            "Cmd+C" to listOf("Meta", "c"),
+                            "Cmd+V" to listOf("Meta", "v"),
+                            "Cmd+Z" to listOf("Meta", "z"),
+                            "Esc" to listOf("Escape"),
+                            "Tab" to listOf("Tab"),
+                            "退格" to listOf("Backspace"),
+                            "Enter" to listOf("Enter"),
+                        ) else listOf(
+                            "Win" to listOf("Win"),
+                            "Alt+Tab" to listOf("Alt", "Tab"),
+                            "Ctrl+C" to listOf("Ctrl", "c"),
+                            "Ctrl+V" to listOf("Ctrl", "v"),
+                            "Ctrl+Z" to listOf("Ctrl", "z"),
+                            "任务管理器" to listOf("Ctrl", "Shift", "Esc"),
+                            "Esc" to listOf("Escape"),
+                            "退格" to listOf("Backspace"),
+                            "Enter" to listOf("Enter"),
+                        )
+                    }
                     CrispCard(padding = PaddingValues(12.dp)) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("快捷热键与桌面操作", style = SolTheme.typography.labelMedium, color = G.inkMuted)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf(
-                                    "Win" to listOf("Win"),
-                                    "Alt+Tab" to listOf("Alt", "Tab"),
-                                    "Ctrl+C" to listOf("Ctrl", "c"),
-                                    "Ctrl+V" to listOf("Ctrl", "v"),
-                                    "Ctrl+Z" to listOf("Ctrl", "z"),
-                                    "任务管理器" to listOf("Ctrl", "Shift", "Esc"),
-                                    "Esc" to listOf("Escape"),
-                                    "Enter" to listOf("Enter"),
-                                ).forEach { (label, keys) ->
+                                hotkeys.forEach { (label, keys) ->
                                     CompactActionButton(text = label, onClick = {
                                         scope.launch {
                                             runCatching { app.computerUse.sendHotkey(activeHost.id, keys) }
@@ -724,6 +743,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                     windowsLoading = true
                                     scope.launch {
                                         try { remoteWindows = app.computerUse.listWindows(activeHost.id) }
+                                        catch (c: CancellationException) { throw c }
                                         catch (e: Exception) { app.conversations.notify("获取窗口失败：${e.message}") }
                                         finally { windowsLoading = false }
                                     }
@@ -818,13 +838,45 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             }
 
             "audit" -> {
+                ComputerUseGuardPanel(
+                    app = app,
+                    policy = guardPolicy,
+                    runtimeReady = runtime.ready,
+                )
+                SelAuditIntegrityCard(
+                    integrity = auditIntegrity,
+                    runtimeReady = runtime.ready,
+                    verifying = verifyingAudit,
+                    onVerify = {
+                        verifyingAudit = true
+                        scope.launch {
+                            try {
+                                val res = app.computerUse.verifyAudit()
+                                app.conversations.notify(when {
+                                    res == null -> "未获取到审计校验结果"
+                                    res.verified -> "审计链完整 · ${res.valid}/${res.total}"
+                                    res.tampered + res.chainBreaks + res.hmacMismatches == 0 ->
+                                        if (res.firstErrorReason.isNotBlank()) "审计异常：${res.firstErrorReason}"
+                                        else "检测到 ${res.errorCount.coerceAtLeast(1)} 处异常"
+                                    else -> "检测到 ${res.tampered.coerceAtLeast(1)} 处异常"
+                                })
+                            } catch (c: CancellationException) {
+                                throw c
+                            } catch (e: Exception) {
+                                app.conversations.notify("校验失败：${e.message}")
+                            } finally {
+                                verifyingAudit = false
+                            }
+                        }
+                    },
+                )
                 CrispCard(padding = PaddingValues(12.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("权限与急停", style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
+                        Text("权限档位与急停", style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
                         Text(
-                            "电脑代理可设为只读、常规操控或管理。\n" +
-                                "关机、重启、锁屏、结束进程、删除文件等高风险操作需在手机上确认。\n" +
-                                "点「急停」，或在电脑上创建 ~/.solbraid-pc-agent/STOP 文件，可停止操控。",
+                            "主机权限分只读观察、常规操控、完全管理。\n" +
+                                "高危操作须在手机确认后执行；规则可在上方安全护栏调整。\n" +
+                                "点击「急停」或在电脑创建 ~/.galiais-pc-agent/STOP 可立即中止。",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )
@@ -885,11 +937,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             sshAliases = sshHosts.map { it.alias }.filter { it.isNotBlank() },
             onDismiss = { creatingHost = false; editingHost = null; prefillDraft = null },
             onSave = { draft, isUpdate ->
-                creatingHost = false; editingHost = null; prefillDraft = null
-                scope.launch {
-                    runCatching { app.computerUse.saveHost(draft, isUpdate) }
-                        .onFailure { app.conversations.notify("保存主机失败：${it.message}") }
-                }
+                val hostId = app.computerUse.saveHost(draft, isUpdate)
+                if (!emergencyStop) scope.launch { app.computerUse.pingHost(hostId) }
             },
         )
     }
@@ -931,13 +980,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             app = app,
             onDismiss = { pastePairOpen = false },
             onParsed = { draft ->
-                scope.launch {
-                    runCatching {
-                        app.computerUse.saveHost(draft, isUpdate = false)
-                        val targetId = draft.id.ifBlank { app.computerUse.defaultHostId.value }
-                        if (targetId.isNotBlank()) app.computerUse.pingHost(targetId)
-                    }.onFailure { app.conversations.notify("配对失败：${it.message}") }
-                }
+                prefillDraft = draft
+                creatingHost = true
             },
         )
     }
@@ -970,6 +1014,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                 windowsLoading = true
                 scope.launch {
                     try { remoteWindows = app.computerUse.listWindows(activeHost.id) }
+                    catch (c: CancellationException) { throw c }
                     catch (e: Exception) { app.conversations.notify("刷新窗口失败：${e.message}") }
                     finally { windowsLoading = false }
                 }
@@ -990,5 +1035,97 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             },
             onDismiss = { pendingDelete = null },
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun UsbDetectedHostsCard(
+    detected: List<PcUsbDetectedHost>,
+    usbScanning: Boolean,
+    usbPairingKey: String?,
+    emergencyStop: Boolean,
+    onRescan: () -> Unit,
+    onEnterRemote: (String) -> Unit,
+    onQuickPair: (PcUsbDetectedHost) -> Unit,
+    onCustomizePair: (PcUsbDetectedHost) -> Unit,
+    onPasteJson: () -> Unit,
+) {
+    CrispCard(
+        background = G.successTint,
+        borderColor = G.success.copy(alpha = 0.45f),
+        padding = PaddingValues(12.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "已通过 USB 识别 ${detected.size} 台电脑",
+                    style = SolTheme.typography.titleSmall,
+                    color = G.success,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                TagPill(if (usbScanning) "刷新中…" else "刷新", fg = G.success, bg = G.surface, onClick = onRescan)
+            }
+            detected.forEachIndexed { idx, u ->
+                val pairingThis = usbPairingKey == "${u.id}:${u.port}"
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            u.displayName,
+                            style = SolTheme.typography.bodyMedium,
+                            color = G.ink,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (u.verified && u.matchedHostId.isNotBlank()) {
+                            TagPill(
+                                if (u.emergencyStopActive) "电脑端已急停" else "USB 直连 · ${u.latencyMs} ms",
+                                fg = if (u.emergencyStopActive) G.danger else G.success,
+                                bg = G.surface,
+                            )
+                        } else if (u.usbAutoPair) {
+                            TagPill("USB 免输令牌 · :${u.port}", fg = G.success, bg = G.surface)
+                        } else {
+                            TagPill("未配对 · :${u.port}", fg = G.accent, bg = G.accentContainer)
+                        }
+                    }
+                    Text(
+                        "127.0.0.1:${u.port} · ${u.os}/${u.arch.ifBlank { "auto" }} · ${if (u.engine == "native-go") "原生引擎" else "Node 代理"}",
+                        style = SolTextRole.CodeCaption.style(),
+                        color = G.inkMuted,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (u.verified && u.matchedHostId.isNotBlank()) {
+                            CompactActionButton(
+                                "进入 USB 遥控",
+                                enabled = !u.emergencyStopActive && !emergencyStop,
+                                primary = true,
+                                onClick = { onEnterRemote(u.matchedHostId) },
+                            )
+                        } else {
+                            CompactActionButton(
+                                text = if (pairingThis) "配对中…" else "一键 USB 配对",
+                                primary = true,
+                                enabled = !u.emergencyStopActive && !emergencyStop && usbPairingKey == null,
+                                onClick = { onQuickPair(u) },
+                            )
+                            CompactActionButton(
+                                text = "自定义配置",
+                                tonal = true,
+                                enabled = usbPairingKey == null,
+                                onClick = { onCustomizePair(u) },
+                            )
+                            if (!u.usbAutoPair) {
+                                CompactActionButton("粘贴配对 JSON", onClick = onPasteJson)
+                            }
+                        }
+                    }
+                }
+                if (idx < detected.lastIndex) Hairline()
+            }
+        }
     }
 }

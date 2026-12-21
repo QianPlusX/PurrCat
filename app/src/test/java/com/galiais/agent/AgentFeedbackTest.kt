@@ -14,10 +14,10 @@ class AgentFeedbackTest {
     @Test fun onlyOneProgressOwnerPerAgent() {
         for (agent in BuiltInAgents.ALL) {
             val status = AgentRuntimeStatus(agent.id, installing = true)
-            assertEquals(agent.id == "pi", status.showInstallationProgress(agent))
+            assertEquals(!agent.managedCli, status.showInstallationProgress(agent))
             for (phase in AgentInstallPhase.entries) {
                 val progress = AgentInstallProgress("test", phase, 1)
-                assertEquals(agent.id == "pi" && phase != AgentInstallPhase.COMPLETED,
+                assertEquals(!agent.managedCli && phase != AgentInstallPhase.COMPLETED,
                     status.copy(installation = progress).showInstallationProgress(agent))
             }
             val clone = agent.copy(id = "other", builtIn = false, baseEngineId = agent.id)

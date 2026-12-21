@@ -9,7 +9,7 @@ export async function testRuntimeDeployment() {
   if (process.platform === "win32") return;
   const runtime = fileURLToPath(new URL("../runtime/", import.meta.url));
   const manifest = JSON.parse(fs.readFileSync(path.join(runtime, "components.json"), "utf8"));
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-deploy-test-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-deploy-test-"));
   try {
     const source = path.join(home, "source");
     fs.mkdirSync(source);

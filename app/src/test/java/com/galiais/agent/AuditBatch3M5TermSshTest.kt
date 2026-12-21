@@ -47,7 +47,7 @@ class AuditBatch3M5TermSshTest {
     }
 
     @Test(timeout = 2000) fun hugeChtAndCbtStopAtScreenEdges() {
-        val engine = SolbraidTerminalEngine(12, 3)
+        val engine = GaliaisTerminalEngine(12, 3)
         repeat(12) {
             engine.writeText("\u001b[99999999I")
             assertEquals(11, engine.captureViewport(0).cursorCol)
@@ -57,7 +57,7 @@ class AuditBatch3M5TermSshTest {
     }
 
     @Test fun masksWholeLogicalLineEvenForPartialCopyOrViewport() {
-        val engine = SolbraidTerminalEngine(10, 2)
+        val engine = GaliaisTerminalEngine(10, 2)
         val token = "ghp_" + "a".repeat(36)
         engine.writeText("界 " + token)
         val frame = engine.captureViewport(0, redact = true)

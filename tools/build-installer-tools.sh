@@ -4,16 +4,23 @@ set -euo pipefail
 project=$(cd "$(dirname "$0")/.." && pwd)
 architectures=("${@:-arm64 amd64}")
 if [[ $# == 0 ]]; then architectures=(arm64 amd64); fi
-mkdir -p "$project/.agent-notes"
+work_dirs=()
+cleanup_work() {
+    for d in "${work_dirs[@]:-}"; do
+        [[ -n "$d" && -d "$d" ]] && rm -rf "$d"
+    done
+}
+trap cleanup_work EXIT
 for architecture in "${architectures[@]}"; do
     case "$architecture" in
         arm64) abi=arm64-v8a; triplet=aarch64-linux-gnu ;;
         amd64) abi=x86_64; triplet=x86_64-linux-gnu ;;
         *) echo "Unsupported architecture: $architecture" >&2; exit 2 ;;
     esac
-    work=$(mktemp -d "$project/.agent-notes/installer-tools-$architecture.XXXXXX")
+    work=$(mktemp -d "${TMPDIR:-/tmp}/purrcat-installer-tools-$architecture.XXXXXX")
+    work_dirs+=("$work")
     mkdir -p "$work/state/lists/partial" "$work/cache/archives/partial" "$work/log" "$work/payload" "$work/sourceparts"
-    base_archive="${SOLBRAID_BASE_ROOTFS_OVERRIDE:-$project/downloads/offline/$abi/libpayload_rootfs.so}"
+    base_archive="${GALIAIS_BASE_ROOTFS_OVERRIDE:-$project/downloads/offline/$abi/libpayload_rootfs.so}"
     tar -xOf "$base_archive" ./var/lib/dpkg/status > "$work/status" 2>/dev/null || tar -xOf "$base_archive" var/lib/dpkg/status > "$work/status"
     # 使用目标根系统的包状态及签名源，只下载依赖，不修改构建主机的系统包。
     apt_options=(

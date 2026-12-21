@@ -35,8 +35,8 @@ function viewer() {
   const stage = new Element("div"), events = {}, actions = [], requests = [];
   const window = {
     addEventListener(type, fn) { events[type] = fn; }, scrollTo() {},
-    SolbraidStudioBridge: {onWidgetAction(...args) { actions.push(args); }},
-    SolbraidPluginRpcBridge: {onPluginRpc(...args) { requests.push(args); }},
+    GaliaisStudioBridge: {onWidgetAction(...args) { actions.push(args); }},
+    GaliaisPluginRpcBridge: {onPluginRpc(...args) { requests.push(args); }},
   };
   const document = {
     getElementById: () => stage, createElement: tag => new Element(tag),
@@ -45,7 +45,7 @@ function viewer() {
   const ctx = vm.createContext({window, document});
   for (const script of ["artifact-mermaid.js", "artifact-renderer.js"]) vm.runInContext(asset(script), ctx);
   return {stage, window, ctx, actions, requests,
-    render: payload => window.SolbraidStudio.render(payload),
+    render: payload => window.GaliaisStudio.render(payload),
     message: (source, data) => events.message({source, data}),
   };
 }
@@ -64,7 +64,7 @@ test("chart series, dataset and gauge reject unsafe colors, legend labels are te
       assert.equal(chip.childNodes[1].text, "<label>");
     }
   }
-  const m = v.window.SolbraidMermaid;
+  const m = v.window.GaliaisMermaid;
   for (const color of ["#1234", "red", "rgb(0, 4, 255)", "rgba(2, 3, 4, 0.5)", "hsla(30, 20%, 40%, 1)"]) {
     assert.equal(m.sanitizeCssColor(color), color);
   }
@@ -78,7 +78,7 @@ test("generated SVG shares a fail-closed element and attribute filter", () => {
   root.appendChild(svg);
   svg.append(rect, new Element("script"), new Element("foreignObject"));
   for (const [key, val] of Object.entries({fill: "url(#a)", href: "data:", "xlink:href": "javascript:", onload: "bad", "data-tip": "42", stroke: "red"})) rect.setAttribute(key, val);
-  const clean = v.window.SolbraidMermaid.sanitizeGeneratedSvg;
+  const clean = v.window.GaliaisMermaid.sanitizeGeneratedSvg;
   assert.equal(clean("<svg/>"), "");
   v.ctx.DOMParser = class { parseFromString() { return {body: {firstElementChild: root}}; } };
   clean("<svg/>");
@@ -98,16 +98,16 @@ test("HTML and React load inside an opaque child with a separate script policy",
     assert.ok(!frame.attrs.get("sandbox").includes("allow-same-origin"));
     frame.events.load();
     const init = frame.contentWindow.messages[0];
-    assert.equal(init.type, "solbraid:init");
-    assert.ok(init.html.includes("preview") && init.html.includes("SolbraidWidget"));
-    assert.ok(!init.html.includes("host-secret") && !init.html.includes("window.SolbraidPlugin="));
+    assert.equal(init.type, "galiais:init");
+    assert.ok(init.html.includes("preview") && init.html.includes("GaliaisWidget"));
+    assert.ok(!init.html.includes("host-secret") && !init.html.includes("window.GaliaisPlugin="));
   }
 });
 
 test("only the current frame can suggest a draft or request RPC, stale replies are dropped", () => {
   const v = viewer();
-  const prompt = {type: "solbraid:widget_action", action: "prompt", payload: "draft"};
-  const rpc = {type: "solbraid:plugin_rpc", reqId: "r", method: "read"};
+  const prompt = {type: "galiais:widget_action", action: "prompt", payload: "draft"};
+  const rpc = {type: "galiais:plugin_rpc", reqId: "r", method: "read"};
   v.render({kind: "html", documentToken: "one", pluginId: "plugin"});
   const first = v.stage.querySelector().contentWindow;
   v.message(first, rpc);
@@ -124,7 +124,7 @@ test("only the current frame can suggest a draft or request RPC, stale replies a
   assert.deepEqual(v.actions, [["two", "prompt", "draft"]]);
   assert.equal(v.requests.length, 1);
   assert.equal(second.messages[0].ok, false);
-  v.window.SolbraidStudio.resolvePluginRpc("one", "r", true, "old result");
+  v.window.GaliaisStudio.resolvePluginRpc("one", "r", true, "old result");
   assert.equal(second.messages.length, 1);
 });
 
@@ -136,7 +136,7 @@ test("both native preview entry points load the sandbox and route prompts into c
     assert.match(source, /LocalArtifactDraft\.current/);
     assert.doesNotMatch(source, /LocalChatPromptSender\.current|conversations\.send\(/);
   }
-  assert.match(kotlin("ChatScreen"), /LocalArtifactDraft provides \{ text -> restoreDraft\(text\) \}/);
+  assert.match(kotlin("ChatScreen"), /LocalArtifactDraft provides (?:remember\([^)]*\)\s*\{\s*)?\{\s*text(?::\s*String)?\s*->\s*restoreDraft\(text\)\s*\}/);
   const bootstrap = inline.match(/<!doctype html><meta charset="utf-8"><script>([\s\S]*?)<\/script>/)[1];
   const writes = [], parent = {};
   let listener;
@@ -144,7 +144,7 @@ test("both native preview entry points load the sandbox and route prompts into c
     removeEventListener: () => { listener = null; },
     document: {open() {}, write(html) { writes.push(html); }, close() {}}};
   vm.runInNewContext(bootstrap, context);
-  const data = {type: "solbraid:init", html: "<p>preview</p>"};
+  const data = {type: "galiais:init", html: "<p>preview</p>"};
   listener({source: {}, data});
   listener({source: parent, data: {type: "unexpected"}});
   assert.deepEqual(writes, []);
@@ -162,7 +162,7 @@ test("island notifications install private content, redacted public copy and aut
   assert.doesNotMatch(publicCopy, /copy\.|state\.(?!phase)|addAction|addExtras/);
   assert.match(notification, /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.S\) setAuthenticationRequired\(true\)/);
   for (const label of ["允许本次", "拒绝"]) assert.ok(notification.includes('addAction(approvalAction("' + label + '"'));
-  const service = src("VmRuntimeService");
+  const service = src("VmRuntimeService") + "\n" + src("VmRuntimeMaintenance");
   assert.match(service, /KeyguardManager::class\.java\)\?\.isKeyguardLocked != false/);
-  assert.match(service, /pendingNotificationDecision\(locked, engine, conversation,[\s\S]*?requests\.value\) \?: return/);
+  assert.match(service, /pendingNotificationDecision\(locked, engine, conversation,[\s\S]*?requests\.value(?:,\s*instance)?\) \?: return/);
 });

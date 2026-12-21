@@ -23,12 +23,20 @@ internal fun checkedLocalChild(anchor: File, child: File): File {
     val base = anchor.absoluteFile.toPath()
     val path = child.absoluteFile.toPath()
     require(path == path.normalize() && path.startsWith(base) && path != base) { "路径越出受管目录：$child" }
+    fun assertNotSymlinkFailClosed(target: java.nio.file.Path, msg: String) {
+        val attrs = try {
+            Files.readAttributes(target, java.nio.file.attribute.BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: java.nio.file.NoSuchFileException) {
+            return
+        }
+        check(!attrs.isSymbolicLink) { msg }
+    }
     var parent = path.parent
     while (parent != base) {
-        check(!Files.isSymbolicLink(parent)) { "路径经过符号链接：$parent" }
+        assertNotSymlinkFailClosed(parent, "路径经过符号链接：$parent")
         parent = parent.parent
     }
-    check(!Files.isSymbolicLink(base)) { "受管目录是符号链接：$base" }
+    assertNotSymlinkFailClosed(base, "受管目录是符号链接：$base")
     return child
 }
 
@@ -52,7 +60,7 @@ internal fun publishLocalTree(anchor: File, stage: File, target: File) {
     if (hadTarget) deleteManagedTree(anchor, backup)
 }
 
-/** 本地 Linux 根环境（Root chroot 或免 Root PRoot）+ QEMU 虚拟机的安装状态与真实磁盘占用快照。 */
+/** 本地 Linux 根环境（Root chroot 或免 Root PRoot）的安装状态与真实磁盘占用快照。 */
 data class EnvironmentStatus(
     val mode: String = RUNTIME_MODE_ROOT,
     val chrootInstalled: Boolean = false,
@@ -204,13 +212,22 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
     private fun symlinkOrFileExists(file: File): Boolean =
         runCatching { Os.lstat(file.absolutePath); true }.getOrDefault(false)
 
+    internal fun muxChannels(): Set<String> = buildSet {
+        addAll(listOf("gateway", "codex", "claude", "agent-hub"))
+        muxDir.list()?.forEach { file ->
+            val id = file.substringBeforeLast('.')
+            if (file.substringAfterLast('.') in setOf("sock", "pid", "generation") &&
+                id.matches(Regex("(?:codex-cx|claude-c[cl])_[a-z0-9_-]{1,29}"))) add(id)
+        }
+    }
+
     fun hasAnyMuxArtifacts(): Boolean =
-        listOf("gateway", "codex", "claude", "agent-hub").any { channel ->
+        muxChannels().any { channel ->
             listOf("sock", "pid", "generation").any { ext -> symlinkOrFileExists(File(muxDir, "$channel.$ext")) }
         }
 
     fun daemonGenerationMatches(generation: String): Boolean =
-        listOf("gateway", "codex", "claude", "agent-hub").all { channel ->
+        muxChannels().all { channel ->
             val hasChannel = symlinkOrFileExists(File(muxDir, "$channel.sock")) ||
                 symlinkOrFileExists(File(muxDir, "$channel.generation"))
             !hasChannel || runCatching {
@@ -338,10 +355,11 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         requireRoot(control)
         val uid = Process.myUid()
         log("正在校验进程并重置工作区与会话记录")
+        val pkg = context.packageName
         val script = """
             set -eu
             base=${'$'}(readlink -f ${quote(context.filesDir.absolutePath)})
-            case "${'$'}base" in */com.galiais.agent/files) ;; *) echo "拒绝操作非应用目录：${'$'}base"; exit 64 ;; esac
+            case "${'$'}base" in */$pkg/files) ;; *) echo "拒绝操作非应用目录：${'$'}base"; exit 64 ;; esac
             target="${'$'}base/linux"
             if test -d "${'$'}target"; then
                 ${chrootProcessGuardScript()}
@@ -374,10 +392,11 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         }
         requireRoot(control)
         log("正在校验 chroot 进程与挂载点")
+        val pkg = context.packageName
         val script = """
             set -eu
             base=${'$'}(readlink -f ${quote(context.filesDir.absolutePath)})
-            case "${'$'}base" in */com.galiais.agent/files) ;; *) echo "拒绝操作非应用目录：${'$'}base"; exit 64 ;; esac
+            case "${'$'}base" in */$pkg/files) ;; *) echo "拒绝操作非应用目录：${'$'}base"; exit 64 ;; esac
             target="${'$'}base/linux"
             if test -e "${'$'}target"; then
                 ${chrootProcessGuardScript()}
@@ -406,9 +425,12 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
      * 可能显示为 /data/data/... 或 /data/user/0/...，路径比较不可靠），先 TERM 后 KILL；
      * 再检查两种路径形式的残留挂载点，任何无法解除的挂载都会拒绝删除，保证 rm 永远不会穿透到 Android 宿主文件。
      */
-    private fun chrootProcessGuardScript(): String = """
+    private fun chrootProcessGuardScript(): String {
+        val pkg = context.packageName
+        return """
         target_id=${'$'}(stat -c '%d:%i' "${'$'}target")
-        alt_target="/data/data/com.galiais.agent/files/linux"
+        alt_target="/data/data/$pkg/files/linux"
+        alt_user_target="/data/user/0/$pkg/files/linux"
         list_chroot_procs() {
             for p in /proc/[0-9]*; do
                 test -d "${'$'}p" || continue
@@ -437,7 +459,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         list_chroot_mounts() {
             while IFS=' ' read -r _ mp _rest; do
                 case "${'$'}mp" in
-                    "${'$'}target"|"${'$'}target"/*|"${'$'}alt_target"|"${'$'}alt_target"/*) printf '%s\n' "${'$'}mp" ;;
+                    "${'$'}target"|"${'$'}target"/*|"${'$'}alt_target"|"${'$'}alt_target"/*|"${'$'}alt_user_target"|"${'$'}alt_user_target"/*) printf '%s\n' "${'$'}mp" ;;
                 esac
             done < /proc/mounts
         }
@@ -456,6 +478,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             fi
         }
     """.trimIndent()
+    }
 
     private fun allocatedBytes(rootFile: File): Long {
         val rootStat = try { Os.lstat(rootFile.absolutePath) } catch (_: Exception) { return 0L }
@@ -552,20 +575,59 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             set -eu
             cd ${quote(etc.absolutePath)}
             test "${'$'}(pwd -P)" = ${quote(etc.absolutePath)}
-            test ! -d resolv.conf
-            tmp=${'$'}(mktemp .resolv.XXXXXXXX)
-            trap 'rm -f -- "${'$'}tmp"' EXIT
-            printf '%s' ${quote(content)} > "${'$'}tmp"
-            chmod 644 "${'$'}tmp"
-            mv -f -- "${'$'}tmp" resolv.conf
+            if [ ! -d resolv.conf ]; then
+                tmp=${'$'}(mktemp .resolv.XXXXXXXX)
+                trap 'rm -f -- "${'$'}tmp"' EXIT
+                printf '%s' ${quote(content)} > "${'$'}tmp"
+                chmod 644 "${'$'}tmp"
+                mv -f -- "${'$'}tmp" resolv.conf
+            fi
         """.trimIndent()
         val result = runCommand(script, control, 15)
         check(result.code == 0) { "无法更新 Linux 环境的 DNS：${result.text}" }
     }
 
+    /** 刷新已安装主 Linux 环境的 `/etc/timezone`、`/usr/share/zoneinfo/<tz>` 与 `/etc/localtime`，默认对齐 Android 本机时间并支持用户自定义时区。 */
+    fun syncTimezone(control: RunControl, timezoneId: String) {
+        if (!ready) return
+        val tz = com.galiais.agent.engine.canonicalizeLinuxTimezoneId(timezoneId)
+        require(com.galiais.agent.engine.isValidLinuxTimezoneId(tz)) { "无效的时区标识：$timezoneId" }
+        val etc = File(context.filesDir.canonicalFile, "${root.name}/etc")
+        val tzFile = File(etc, "timezone")
+        val localtimeFile = File(etc, "localtime")
+        val zoneFile = File(context.filesDir.canonicalFile, "${root.name}/usr/share/zoneinfo/$tz")
+        val expectedText = "$tz\n"
+        val expectedLink = "/usr/share/zoneinfo/$tz"
+        val tzMatches = !Files.isSymbolicLink(tzFile.toPath()) && tzFile.isFile &&
+            runCatching { tzFile.readText(Charsets.UTF_8) }.getOrNull() == expectedText
+        val linkMatches = zoneFile.isFile && Files.isSymbolicLink(localtimeFile.toPath()) &&
+            runCatching { Files.readSymbolicLink(localtimeFile.toPath()).toString() }.getOrNull() == expectedLink
+        if (tzMatches && linkMatches) return
+        if (isProot) {
+            com.galiais.agent.engine.LinuxEnvTimezone.syncProotRootfsDirect(context.filesDir, root, tz)
+            return
+        }
+        val script = com.galiais.agent.engine.LinuxEnvTimezone.buildRootfsSyncScript(root, tz)
+        val result = runCommand(script, control, 15)
+        check(result.code == 0) { "无法更新 Linux 环境的时区：${result.text}" }
+    }
+
+    private fun resolveInitialPrimaryTuning(): com.galiais.agent.engine.LinuxRuntimeTuning =
+        (context.applicationContext as? GaliaisApplication)?.settings?.state?.value
+            ?.linuxEnv(com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID)?.tuning
+            ?: com.galiais.agent.engine.LinuxRuntimeTuning()
+
     private fun installRootStage(archive: File, stage: File, control: RunControl, onProgress: (Float, String) -> Unit) {
         val uid = Process.myUid()
         val resolvContent = buildResolvConfContent()
+        val initialTuning = resolveInitialPrimaryTuning()
+        val initialTz = com.galiais.agent.engine.resolveEffectiveLinuxTimezone(initialTuning)
+        com.galiais.agent.engine.LinuxEnvTimezone.writeEnvTimezoneMarker(
+            context.filesDir,
+            com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID,
+            initialTuning,
+        )
+        val timezoneSnippet = com.galiais.agent.engine.LinuxEnvTimezone.buildRootfsSyncSnippetForVar("stage", initialTz)
         onProgress(0.35f, "正在解压 Linux 系统文件")
         val setup = """
             set -eu
@@ -583,6 +645,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             rm -f "${'$'}stage/etc/resolv.conf"
             printf '%s' ${quote(resolvContent)} > "${'$'}stage/etc/resolv.conf"
             printf '127.0.0.1 localhost\n::1 localhost\n' > "${'$'}stage/etc/hosts"
+            $timezoneSnippet
             chmod 1777 "${'$'}stage/tmp"
             chown -R $uid:$uid "${'$'}stage/home/agent"
             chmod -R ug+rwX "${'$'}stage/home/agent"
@@ -612,6 +675,14 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         val nlib = context.applicationInfo.nativeLibraryDir
         val prootTmp = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
         val resolvContent = buildResolvConfContent()
+        val initialTuning = resolveInitialPrimaryTuning()
+        val initialTz = com.galiais.agent.engine.resolveEffectiveLinuxTimezone(initialTuning)
+        com.galiais.agent.engine.LinuxEnvTimezone.writeEnvTimezoneMarker(
+            context.filesDir,
+            com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID,
+            initialTuning,
+        )
+        val timezoneSnippet = com.galiais.agent.engine.LinuxEnvTimezone.buildRootfsSyncSnippetForVar("stage", initialTz)
         val setup = """
             set -eu
             nlib=${quote(nlib)}
@@ -629,6 +700,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             rm -f "${'$'}stage/etc/resolv.conf"
             printf '%s' ${quote(resolvContent)} > "${'$'}stage/etc/resolv.conf"
             printf '127.0.0.1 localhost\n::1 localhost\n' > "${'$'}stage/etc/hosts"
+            $timezoneSnippet
             chmod 1777 "${'$'}stage/tmp"
             export LD_LIBRARY_PATH="${'$'}nlib"
             export PROOT_LOADER="${'$'}nlib/libproot-loader.so"

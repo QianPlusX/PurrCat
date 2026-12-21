@@ -31,6 +31,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -50,6 +51,7 @@ import kotlinx.coroutines.launch
 
 /** 支持拖动手柄、内容到顶下拉、轻点遮罩和系统返回的底部抽屉。 */
 @Composable
+@UiComposable
 fun GaliaisSheet(
     onDismissRequest: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
@@ -147,6 +149,7 @@ fun GaliaisSheet(
     }
 
     KeepHighRefreshWhile(reveal.isRunning || dragOffsetPx.isRunning)
+    val sheetOrder = remember { nextModalLayerOrder() }
 
     Dialog(
         onDismissRequest = ::requestAnimatedDismiss,
@@ -155,6 +158,10 @@ fun GaliaisSheet(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(
+            layerOrder = sheetOrder,
+            registerAsActiveDialog = !dismissing,
+        ) {
         SyncTransparentModalDialogWindow()
         // 独立窗口弹窗登记到全局栈：后显示的弹窗必须完全盖住先显示的弹窗。
         val windowKey = remember {
@@ -167,7 +174,6 @@ fun GaliaisSheet(
         }
         val windowOnTop = ModalWindowStack.isTop(windowKey)
         val scrimMaxAlpha = if (G.dark) 0.56f else 0.34f
-        InWindowModalHost {
             Box(
                 modifier = Modifier
                     .fillMaxSize()

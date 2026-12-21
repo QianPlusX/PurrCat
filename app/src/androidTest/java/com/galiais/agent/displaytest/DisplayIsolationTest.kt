@@ -5,6 +5,8 @@ import android.app.Instrumentation
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.acceptance.requireMainImeIdle
+import com.galiais.agent.engine.mobile.focusedPackageOnDisplay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +23,8 @@ class DisplayIsolationTest : Instrumentation() {
             .bufferedReader().use { it.readText().trim() }
         val testPackage = context.packageName
         val success = runCatching {
+            check(app.packageName == "com.galiais.agent.acceptance")
+            requireMainImeIdle()
             runBlocking {
                 val engine = app.mobileUse
                 val status = engine.execute("status")
@@ -28,10 +32,18 @@ class DisplayIsolationTest : Instrumentation() {
                 val opened = engine.execute("app", JSONObject().put("operation","launch").put("packageName",testPackage))
                 val id = opened.getInt("displayId")
                 check(id > 0)
+                requireMainImeIdle()
                 val main = shell("am start -W --display 0 -f 0x18000000 -n $testPackage/com.galiais.agent.displaytest.InputActivity")
                 check(!main.contains("Error")) { main }
                 delay(350)
-                val front = async(Dispatchers.IO) { shell("input text FRONT1"); shell("input text FRONT2") }
+                val front = async(Dispatchers.IO) {
+                    for (text in listOf("FRONT1", "FRONT2")) {
+                        requireMainImeIdle()
+                        val windows = shell("dumpsys window displays")
+                        check(focusedPackageOnDisplay(windows, 0) == testPackage)
+                        shell("input -d 0 text $text")
+                    }
+                }
                 fun target() = JSONObject().put("displayId", id)
                 check(runCatching { engine.execute("type", JSONObject().put("text","untargeted")) }.isFailure)
                 engine.execute("tap", target().put("x", 120).put("y", 120))

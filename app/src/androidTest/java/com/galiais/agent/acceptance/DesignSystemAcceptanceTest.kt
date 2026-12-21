@@ -16,15 +16,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.HostPluginReview
 import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.ui.*
 import com.galiais.agent.ui.ds.*
+import kotlinx.coroutines.CompletableDeferred
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -35,7 +36,7 @@ import java.io.ByteArrayOutputStream
 
 @RunWith(AndroidJUnit4::class)
 class DesignSystemAcceptanceTest {
-    @get:Rule val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule val compose = mainScreenComposeRule()
 
     private fun screenshot(name: String) {
         val image = compose.onRoot().captureToImage().asAndroidBitmap()
@@ -56,6 +57,184 @@ class DesignSystemAcceptanceTest {
                 Column(Modifier.fillMaxSize().systemBarsPadding().padding(16.dp)) { content() }
             }
         }
+    }
+
+    @Test fun pluginImportRequiresReviewAndRetainsDraftOnFailure() {
+        val app = compose.activity.application as GaliaisApplication
+        val raw = """{"manifest":{"id":"local.example","name":"验收插件","capabilities":{"optional":["commands"]}}}"""
+        var attempts = 0
+        var saved: Set<String>? = null
+        var dismissed = false
+        show {
+            HostPluginImportSheet(
+                app = app, dismiss = { dismissed = true },
+                host = { PluginReviewHost("sample", "sample") },
+                preview = { text ->
+                    check(++attempts > 1) { "预检失败样本" }
+                    val bundle = HostPluginReview.parseBundle(text)
+                    HostPluginReview.fromPreview(bundle, JSONObject()
+                        .put("manifest", bundle.getJSONObject("manifest"))
+                        .put("fileCount", 0).put("expectedGenerationId", "sample")
+                        .put("signed", false).put("trusted", false).put("sourceId", "").put("fingerprint", "")
+                        .put("reviewToken", "a".repeat(64)))
+                },
+                install = { _, selected -> saved = selected },
+            )
+        }
+        val submit = compose.onNodeWithTag("plugin-import-submit")
+        compose.onNode(hasSetTextAction()).performTextReplacement(raw)
+        submit.performClick()
+        compose.onNodeWithText("预检失败样本").assertExists()
+        compose.onNode(hasSetTextAction()).assertTextContains(raw)
+        submit.performClick()
+        compose.onNodeWithText("验收插件").assertExists()
+        compose.runOnIdle { assertNull(saved); assertFalse(dismissed) }
+        compose.onNode(hasText("注册快捷命令") and isToggleable()).performScrollTo().assertIsOff().performClick()
+        submit.performClick()
+        compose.runOnIdle { assertEquals(setOf("commands"), saved); assertTrue(dismissed) }
+    }
+
+    @Test fun pluginImportDropsStaleReviewAndKeepsSignedDraft() {
+        val app = compose.activity.application as GaliaisApplication
+        val raw = """{"files":{},"manifest":{"capabilities":{"optional":["commands"]},"id":"signed.sample","kind":"community","name":"签名样本","version":"1.0.0"},"signature":{"algorithm":"Ed25519","publicKey":"MCowBQYDK2VwAyEAXebbxyUTqGw9Ef8EevZTfc5FEHdtNHNfnJmKHC6oJ7E=","value":"aBARey8XPJQwzoCmrqH94T3kQulq8fmJX6IQcU4lgz818cb5AnSrfRpl6glAhCyohUPkz7d8oXrSPilHvM0yBw=="}}"""
+        val original = PluginReviewHost("sample/one", "g1")
+        var host by mutableStateOf(original)
+        val reply = CompletableDeferred<Unit>()
+        var trustAttempts = 0
+        var installs = 0
+        var closed = false
+        var saved = emptySet<String>()
+        fun reviewed(generation: String, trusted: Boolean): HostPluginReview {
+            val bundle = HostPluginReview.parseBundle(raw)
+            return HostPluginReview.fromPreview(bundle, JSONObject()
+                .put("manifest", bundle.getJSONObject("manifest")).put("fileCount", 0)
+                .put("expectedGenerationId", generation).put("reviewToken", "a".repeat(64))
+                .put("signed", true).put("trusted", trusted).put("sourceId", if (trusted) "signed.sample" else "")
+                .put("fingerprint", "219695e559b9062696f6d7ad81ac777c41f770ffc1b171d7f151cf40b40f046d"))
+        }
+        show {
+            HostPluginImportSheet(app, dismiss = { closed = true }, host = { host },
+                preview = { text -> check(raw == text); reviewed(host.generation, false) },
+                trust = { pending ->
+                    trustAttempts++
+                    reply.await()
+                    reviewed(pending.generation, true)
+                },
+                install = { review, selected ->
+                    check(review.trusted && review.generation == "g2")
+                    check(++installs > 1) { "安装失败样本" }
+                    saved = selected
+                })
+        }
+        val submit = compose.onNodeWithTag("plugin-import-submit")
+        compose.onNode(hasSetTextAction()).performTextReplacement(raw)
+        submit.performClick()
+        compose.onNodeWithText("信任此来源").assertExists()
+        submit.performSemanticsAction(SemanticsActions.OnClick) { click -> click(); click() }
+        submit.assertIsNotEnabled()
+        compose.runOnIdle {
+            assertEquals(1, trustAttempts)
+            host = original.copy(environment = "sample/two")
+            reply.complete(Unit)
+        }
+        compose.onNode(hasSetTextAction()).assertTextContains(raw)
+        submit.assertIsNotEnabled()
+        compose.runOnIdle {
+            assertEquals(0, installs)
+            host = original.copy(generation = "g2")
+        }
+        submit.assertIsEnabled().performClick()
+        compose.onNodeWithText("信任此来源").performClick()
+        compose.onNode(hasText("注册快捷命令") and isToggleable()).performScrollTo().assertIsOff().performClick()
+        submit.performClick()
+        compose.onNodeWithText("安装失败样本").assertExists()
+        compose.onNode(hasText("注册快捷命令") and isToggleable()).assertIsOn()
+        compose.runOnIdle { assertEquals(1, installs); assertFalse(closed) }
+        submit.performClick()
+        compose.runOnIdle { assertEquals(2, installs); assertEquals(setOf("commands"), saved); assertTrue(closed) }
+    }
+
+    @Test fun pluginMarketReviewsHistoryAndConfirmsAutomaticUpdates() {
+        val app = compose.activity.application as GaliaisApplication
+        val host = PluginReviewHost("sample/one", "g1")
+        val fingerprint = "b".repeat(64)
+        val sourceFingerprint = "a".repeat(64)
+        val source = "catalog.sample"
+        val plugin = "signed.sample"
+        val address = "https://example.invalid/" + "a".repeat(1600) + "/catalog.json"
+        var subscribed = false
+        var installed = 0
+        var reviewed = ""
+        val policies = mutableListOf<Boolean>()
+        val identity = JSONObject().put("id", source).put("name", "示例目录").put("url", address).put("count", 1)
+            .put("fingerprint", fingerprint).put("sourceFingerprint", sourceFingerprint)
+        fun catalog(): JSONObject {
+            val sources = JSONArray()
+            val entries = JSONArray()
+            if (subscribed) {
+                sources.put(identity)
+                entries.put(JSONObject().put("id", plugin).put("name", "签名样本").put("sourceId", source)
+                    .put("fingerprint", fingerprint).put("version", "3.0.0").put("installedVersion", "2.0.0")
+                    .put("versions", JSONArray(listOf("1.0.0", "3.0.0", "1.0.0", "2.0.0")))
+                    .put("updateAvailable", true).put("autoUpdate", policies.lastOrNull() == true).put("canAutoUpdate", true))
+            }
+            return JSONObject().put("sources", sources).put("plugins", entries)
+        }
+        show {
+            PluginMarketSheet(app, host = { host }, market = { method, args ->
+                when (method) {
+                    "list" -> catalog()
+                    "inspect" -> {
+                        check(args.getString("url") == address)
+                        identity
+                    }
+                    "subscribe" -> {
+                        check(args.getString("fingerprint") == fingerprint && args.getString("sourceFingerprint") == sourceFingerprint)
+                        check(args.getString("url") == address)
+                        subscribed = true
+                        catalog()
+                    }
+                    "policy" -> {
+                        check(args.getString("pluginId") == plugin && args.getString("sourceId") == source)
+                        policies += args.getBoolean("enabled")
+                        catalog()
+                    }
+                    else -> error("未预期的操作 $method")
+                }
+            }, preview = { args ->
+                reviewed = args.getString("version")
+                val result = JSONObject().put("expectedGenerationId", host.generation).put("reviewToken", "c".repeat(64))
+                    .put("manifest", JSONObject().put("id", plugin).put("name", "签名样本").put("version", reviewed))
+                    .put("previous", JSONObject().put("version", "2.0.0")).put("fileCount", 1)
+                    .put("signed", true).put("trusted", true).put("sourceId", source).put("fingerprint", fingerprint)
+                    .put("downgrade", reviewed == "1.0.0")
+                HostPluginReview.fromPreview(args, result)
+            }, install = { _, _ -> installed++ }, dismiss = {})
+        }
+        compose.onNodeWithTag("plugin-market-sources").performClick()
+        val field = compose.onNodeWithTag("plugin-market-url")
+        val inspect = compose.onNodeWithTag("plugin-market-inspect")
+        field.performTextReplacement(address + "b".repeat(512))
+        inspect.assertIsNotEnabled()
+        field.performTextReplacement(address)
+        inspect.assertIsEnabled().performClick()
+        compose.onNodeWithText(address).performScrollTo().assertExists()
+        compose.onNodeWithText(fingerprint).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { assertFalse(subscribed) }
+        compose.onNodeWithTag("plugin-market-subscribe").assertIsDisplayed().performClick()
+        compose.onNodeWithText("历史版本").performScrollTo().performClick()
+        compose.onNodeWithText("1.0.0").performScrollTo().performClick()
+        compose.onNodeWithText("确认降级").assertIsDisplayed()
+        compose.runOnIdle { assertEquals("1.0.0", reviewed); assertEquals(0, installed) }
+        compose.onNodeWithTag("plugin-market-back").performClick()
+        val auto = compose.onNode(hasText("自动更新") and isToggleable())
+        auto.performScrollTo().assertIsOff().performClick()
+        compose.onNodeWithText("开启自动更新").assertExists()
+        compose.runOnIdle { assertTrue(policies.isEmpty()) }
+        compose.onNodeWithText("确认").performClick()
+        auto.performScrollTo().assertIsOn().performClick()
+        auto.assertIsOff()
+        compose.runOnIdle { assertEquals(listOf(true, false), policies); assertEquals(0, installed) }
     }
 
     @Test fun everyCatalogSampleRendersAtCompactWidthInLightAndLargeDarkModes() {
@@ -500,5 +679,62 @@ class DesignSystemAcceptanceTest {
                         compose.onAllNodesWithText(label).fetchSemanticsNodes().isEmpty())
             }
         }
+    }
+
+    @Test fun holdDoesNotFollowAChangedTargetOrDisabledAction() {
+        var target by mutableStateOf("first")
+        var enabled by mutableStateOf(true)
+        val completed = mutableListOf<String>()
+        show {
+            SolHoldActionButton("清空", onHoldComplete = { completed.add(target) }, targetKey = target,
+                enabled = enabled, spec = SolHoldSpec(holdDurationMs = 600), modifier = Modifier.testTag("hold-key"))
+        }
+        val button = compose.onNodeWithTag("hold-key")
+        button.performTouchInput { down(center) }
+        compose.runOnIdle { target = "second" }
+        compose.waitForIdle()
+        android.os.SystemClock.sleep(700)
+        button.performTouchInput { up() }
+        button.performTouchInput { down(center) }
+        compose.runOnIdle { enabled = false }
+        compose.waitForIdle()
+        android.os.SystemClock.sleep(700)
+        button.performTouchInput { up() }
+        compose.runOnIdle { assertTrue(completed.isEmpty()) }
+    }
+
+    @Test fun holdKeyboardTapAndCancellationNeverCommit() {
+        var taps = 0
+        var confirmed = 0
+        show {
+            SolHoldActionButton("按住确认", onHoldComplete = { confirmed++ }, onTap = { taps++ },
+                modifier = Modifier.testTag("hold-keyboard"))
+        }
+        val button = compose.onNodeWithTag("hold-keyboard")
+        button.performSemanticsAction(SemanticsActions.RequestFocus)
+        button.performKeyInput { pressKey(Key.Spacebar) }
+        button.performKeyInput { keyDown(Key.Enter); pressKey(Key.Escape); keyUp(Key.Enter) }
+        compose.runOnIdle {
+            assertEquals(1, taps)
+            assertEquals(0, confirmed)
+        }
+    }
+
+    @Test fun commandPaletteMovesByKeyboardAndEscDoesNotSubmit() {
+        val selected = mutableListOf<String>()
+        var open by mutableStateOf(true)
+        show {
+            SolCommandPalette(open, listOf("读取", "检查").map { name ->
+                SolCommandItem(name, name, onExecute = { selected.add(name) })
+            }, { open = false })
+        }
+        compose.onNodeWithText("读取").performSemanticsAction(SemanticsActions.RequestFocus)
+        compose.onNodeWithText("读取").performKeyInput { pressKey(Key.DirectionDown) }
+        compose.onNodeWithText("检查").assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+        compose.waitUntil(3000) { !open }
+        compose.runOnIdle { assertTrue(selected.isEmpty()); open = true }
+        compose.onNodeWithText("检查").performSemanticsAction(SemanticsActions.RequestFocus)
+        compose.onNodeWithText("检查").performKeyInput { pressKey(Key.Enter) }
+        compose.runOnIdle { assertEquals(listOf("检查"), selected) }
     }
 }

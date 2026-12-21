@@ -13,7 +13,7 @@ import (
 )
 
 func TestRealBackgroundBrowser(t *testing.T) {
-	if os.Getenv("SOLBRAID_TEST_REAL_BROWSER") != "1" {
+	if os.Getenv("GALIAIS_TEST_REAL_BROWSER") != "1" {
 		t.Skip("需要本机 Chromium 浏览器")
 	}
 	profile := t.TempDir()
@@ -37,7 +37,7 @@ func TestRealBackgroundBrowser(t *testing.T) {
 		return r
 	}
 	run(map[string]any{"action": "launch"})
-	port, err := privateBrowserPort(filepath.Join(profile, ".solbraid-pc-agent", "headless-browser"))
+	port, err := privateBrowserPort(filepath.Join(profile, ".galiais-pc-agent", "headless-browser"))
 	if err != nil {
 		t.Fatal(err)
 	}

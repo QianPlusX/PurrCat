@@ -27,6 +27,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.ui.files.DirectoryListContent
+import com.galiais.agent.ui.files.rememberDirectoryListing
 import com.galiais.agent.engine.PcDiscoveredHost
 import com.galiais.agent.engine.PcHostInfo
 import com.galiais.agent.engine.PcProcessItem
@@ -99,30 +101,20 @@ fun PcRemoteFilesSheet(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var currentPath by remember { mutableStateOf("~") }
-    var entries by remember { mutableStateOf<List<PcRemoteFileEntry>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var requestPath by remember(host.id) { mutableStateOf("~") }
+    var reload by remember { mutableStateOf(0) }
+    val listing = rememberDirectoryListing(requestPath, reload, host.id) { path ->
+        app.computerUse.listRemoteFiles(host.id, path)
+    }
+    val currentPath = listing.path
+    var inputPath by remember(host.id, currentPath) { mutableStateOf(currentPath) }
+    val loading = listing.loading
     var uploadLocalPath by remember { mutableStateOf(defaultPhoneDir.trimEnd('/') + "/") }
     var pendingDelete by remember { mutableStateOf<PcRemoteFileEntry?>(null) }
 
     fun loadDir(path: String) {
-        loading = true
-        errorMsg = null
-        scope.launch {
-            try {
-                val (resolved, list) = app.computerUse.listRemoteFiles(host.id, path)
-                currentPath = resolved
-                entries = list
-            } catch (e: Exception) {
-                errorMsg = e.message ?: "读取目录失败"
-            } finally {
-                loading = false
-            }
-        }
+        if (path == requestPath) reload++ else requestPath = path
     }
-
-    LaunchedEffect(host.id) { loadDir("~") }
 
     fun parentOf(p: String): String {
         val norm = p.trimEnd('/', '\\')
@@ -136,19 +128,19 @@ fun PcRemoteFilesSheet(
         onDismiss = onDismiss,
         footer = {
             SecondaryPillButton("上一级", enabled = !loading, onClick = { loadDir(parentOf(currentPath)) })
-            SecondaryPillButton("刷新", enabled = !loading, onClick = { loadDir(currentPath) })
+            SecondaryPillButton("刷新", enabled = !loading, onClick = { reload++ })
             PrimaryPillButton("关闭", onClick = onDismiss, modifier = Modifier.weight(1f))
         },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             GaliaisTextField(
-                value = currentPath,
-                onValueChange = { currentPath = it },
+                value = inputPath,
+                onValueChange = { inputPath = it },
                 label = { Text("电脑目录路径") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
-            CompactActionButton("进入", primary = true, enabled = !loading, onClick = { loadDir(currentPath) })
+            CompactActionButton("进入", primary = true, enabled = !loading && inputPath.isNotBlank(), onClick = { loadDir(inputPath.trim()) })
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -159,7 +151,7 @@ fun PcRemoteFilesSheet(
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
-            CompactActionButton("上传", enabled = !loading && uploadLocalPath.isNotBlank() && !uploadLocalPath.endsWith("/"), onClick = {
+            CompactActionButton("上传", enabled = !loading && listing.error == null && inputPath == currentPath && uploadLocalPath.isNotBlank() && !uploadLocalPath.endsWith("/"), onClick = {
                 val fname = uploadLocalPath.substringAfterLast('/')
                 val sep = if (currentPath.contains('\\')) "\\" else "/"
                 val remoteTarget = currentPath.trimEnd('/', '\\') + sep + fname
@@ -167,22 +159,15 @@ fun PcRemoteFilesSheet(
                     runCatching {
                         val bytes = app.computerUse.pushRemoteFile(host.id, uploadLocalPath.trim(), remoteTarget)
                         app.conversations.notify("已上传 $fname 到电脑 · ${formatFileBytes(bytes)}")
-                        loadDir(currentPath)
+                        reload++
                     }.onFailure { app.conversations.notify("上传失败：${it.message}") }
                 }
             })
         }
 
-        if (errorMsg != null) {
-            Text(errorMsg!!, style = SolTheme.typography.bodySmall, color = G.danger)
-        }
-
+        HeaderProgressSlot(loading)
         CrispCard(padding = PaddingValues(0.dp)) {
-            if (loading) {
-                Text("正在读取远程目录…", style = SolTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.padding(12.dp))
-            } else if (entries.isEmpty()) {
-                Text("空目录", style = SolTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.padding(12.dp))
-            } else {
+            DirectoryListContent(listing) { _, entries, _ ->
                 Column(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
                     entries.take(80).forEachIndexed { idx, e ->
                         Column(
@@ -211,7 +196,7 @@ fun PcRemoteFilesSheet(
                                 }
                             }
                         }
-                        if (idx < entries.take(80).lastIndex) Hairline()
+                        if (idx < minOf(entries.size, 80) - 1) Hairline()
                     }
                 }
             }
@@ -230,7 +215,7 @@ fun PcRemoteFilesSheet(
                     runCatching {
                         app.computerUse.deleteRemoteFile(host.id, target.path)
                         app.conversations.notify("已删除 ${target.name}")
-                        loadDir(currentPath)
+                        reload++
                     }.onFailure { app.conversations.notify("删除失败：${it.message}") }
                 }
             },

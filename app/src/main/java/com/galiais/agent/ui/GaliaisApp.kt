@@ -13,11 +13,13 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -64,6 +66,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.lastOpenedConversation
+import com.galiais.agent.engine.setLastOpenedConversation
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.SshHostConfig
@@ -118,6 +122,13 @@ fun GaliaisApp(app: GaliaisApplication) {
     }
     fun safePopBack() {
         if (navigation.previousBackStackEntry != null) navigation.popBackStack()
+    }
+    fun openRelated(route: String) {
+        if (navigation.previousBackStackEntry?.destination?.route?.substringBefore('?') == route) {
+            safePopBack()
+        } else {
+            safeNavigate(route)
+        }
     }
     val activeCodePalette = D.code
     val activeRenderMath = settings.renderMathFormulas
@@ -212,7 +223,7 @@ fun GaliaisApp(app: GaliaisApplication) {
     }
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
     val navTabSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("nav.tab").take(2) }
-    val extraNavLabels = remember(navTabSlots) { navTabSlots.map { it.label.take(4) } }
+    val extraNavLabels = remember(navTabSlots) { navTabSlots.map { it.label.trim().ifBlank { it.id } } }
     LaunchedEffect(navTabSlots.size) {
         if (tab >= 4 + navTabSlots.size) tab = 0
     }
@@ -225,8 +236,8 @@ fun GaliaisApp(app: GaliaisApplication) {
         terminalRequest = TerminalLaunchRequest(cwd, sshHost, sessionId, onClosed = onClosed)
         safeNavigate("terminal")
     }
-    val openEnvTerminal: (String) -> Unit = { envId ->
-        val env = app.linuxEnvs.getEnv(envId)
+    val openEnvTerminal: (String) -> Unit = open@{ envId ->
+        val env = app.settings.state.value.linuxEnv(envId) ?: return@open app.conversations.notify("环境已删除或不存在")
         val envCwd = "/home/${env.tuning.defaultUser}/workspace"
         terminalRequest = TerminalLaunchRequest(cwd = envCwd, linuxEnvId = envId)
         safeNavigate("terminal")
@@ -270,11 +281,13 @@ fun GaliaisApp(app: GaliaisApplication) {
         app.selectDirectoryAsProject(cwd)
         tab = 0
     }
+    val chatBrowserBridge = remember { ChatBrowserBridge() }
     CompositionLocalProvider(
         LocalExternalTrees provides externalTrees,
         LocalRenderPrefs provides settings,
         LocalPluginNavigator provides openPluginFullPage,
         LocalBottomChromeInset provides bottomChromeInset,
+        LocalChatBrowserBridge provides chatBrowserBridge,
     ) {
     InWindowPopoverHost(Modifier.fillMaxSize().background(G.canvas)) {
         SolNavHost(
@@ -283,146 +296,20 @@ fun GaliaisApp(app: GaliaisApplication) {
             modifier = Modifier.fillMaxSize().background(G.canvas),
         ) {
             composable("home") {
-                // 主标签共用整屏背景。状态栏和底栏的留白只作用于标签内容。
+                // 主标签共用整屏背景与单一 KeepAliveTabHost，切换底栏风格不重建任何标签状态。
                 val tabCanvas = Modifier.fillMaxSize().galiaisCanvasBackground()
                 val isFloatingNav = D.navBarStyle !in setOf("tonal_bar", "editorial_bar")
                 val density = LocalDensity.current
-                var floatingBarHeightDp by remember { mutableStateOf(82.dp) }
-                if (isFloatingNav) {
-                    // 悬浮式底栏：去除外围不透明裁切，让主内容区铺满整屏并穿透滚动至半透明悬浮底栏下方
-                    Box(modifier = tabCanvas) {
-                        CompositionLocalProvider(LocalFloatingNavBottomInset provides floatingBarHeightDp) {
-                            val modifier = Modifier.fillMaxSize().statusBarsPadding()
-                            KeepAliveTabHost(
-                                activeTab = tab,
-                                tabCount = 4 + navTabSlots.size,
-                                onBackToHome = { tab = 0 },
-                                modifier = Modifier.fillMaxSize(),
-                            ) { currentTab ->
-                                tabStateHolder.SaveableStateProvider(currentTab) {
-                                    when (currentTab) {
-                                        0 -> PluginPageTakeoverHost(app = app, replaceSlotName = "home.replace", cwd = settings.defaultCwd, modifier = modifier) {
-                                            ConversationListScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                open = openConversation,
-                                                pendingCreate = pendingCreate,
-                                                onConsumePendingCreate = { pendingCreate = null },
-                                                pendingAddProject = pendingAddProject,
-                                                onConsumePendingAddProject = { pendingAddProject = false },
-                                                onOpenAgents = { safeNavigate("settings/agents") },
-                                                onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
-                                            )
-                                        }
-                                        1 -> PluginPageTakeoverHost(app = app, replaceSlotName = "ssh.replace", cwd = settings.defaultCwd, modifier = modifier) {
-                                            SshScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                onOpenEnvironmentHub = { safeNavigate("settings/env") },
-                                                onOpenTerminal = { dir, host -> openTerminal(dir, host, null, null) },
-                                                onOpenTerminalSession = { sid -> openTerminal(settings.defaultCwd, null, sid, null) },
-                                                onNavigateAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
-                                                onOpenComputerUse = { safeNavigate("settings/computeruse") },
-                                            )
-                                        }
-                                        2 -> PluginPageTakeoverHost(app = app, replaceSlotName = "files.replace", cwd = settings.defaultCwd, modifier = modifier) {
-                                            FilesScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                requestedPath = pendingBrowseDir,
-                                                requestedFile = pendingFileReveal,
-                                                onConsumeRequestedFile = { pendingFileReveal = null },
-                                                onConsumeRequestedPath = { pendingBrowseDir = null },
-                                                onOpenSsh = { tab = 1 },
-                                                onOpenTerminal = { dir, onClosed -> openTerminal(dir, null, null, onClosed) },
-                                                onUseDirectory = useDirectory,
-                                                onReferenceFile = { cwd, file ->
-                                                    app.settings.addProject(cwd)
-                                                    app.settings.setDefaultCwd(cwd)
-                                                    pendingCreate = PendingCreate(cwd, file)
-                                                    tab = 0
-                                                },
-                                            )
-                                        }
-                                        3 -> PluginPageTakeoverHost(app = app, replaceSlotName = "settings.replace", cwd = settings.defaultCwd, modifier = modifier) {
-                                            SettingsScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                onNavigate = { route ->
-                                                    if (route == "tab/ssh") tab = 1
-                                                    else safeNavigate(route)
-                                                },
-                                            )
-                                        }
-                                        else -> {
-                                            val dynSlot = navTabSlots.getOrNull(currentTab - 4)
-                                            if (dynSlot != null) {
-                                                PluginFullTabScreen(
-                                                    app = app,
-                                                    slot = dynSlot,
-                                                    cwd = settings.defaultCwd,
-                                                    modifier = modifier,
-                                                )
-                                            } else {
-                                                SettingsScreen(
-                                                    app = app,
-                                                    modifier = modifier,
-                                                    onNavigate = { route ->
-                                                        if (route == "tab/ssh") tab = 1
-                                                        else safeNavigate(route)
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                var bottomBarHeightDp by remember { mutableStateOf(82.dp) }
+                Box(modifier = tabCanvas) {
+                    CompositionLocalProvider(
+                        LocalFloatingNavBottomInset provides if (isFloatingNav) bottomBarHeightDp else 0.dp,
+                    ) {
+                        val modifier = if (isFloatingNav) {
+                            Modifier.fillMaxSize().statusBarsPadding()
+                        } else {
+                            Modifier.fillMaxSize().statusBarsPadding().padding(bottom = bottomBarHeightDp)
                         }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = floatingBarHeightDp + 6.dp),
-                        ) {
-                            GaliaisSnackbarHost(snackbar)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .onSizeChanged { size ->
-                                    val measured = with(density) { size.height.toDp() }
-                                    if (measured > 0.dp && measured != floatingBarHeightDp) floatingBarHeightDp = measured
-                                },
-                        ) {
-                            GaliaisBottomBar(
-                                selectedIndex = tab,
-                                onSelect = { tab = it },
-                                onQuickCreate = {
-                                    pendingAddProject = true
-                                    tab = 0
-                                },
-                                extraTabLabels = extraNavLabels,
-                            )
-                        }
-                    }
-                } else {
-                    Scaffold(
-                        containerColor = Color.Transparent,
-                        modifier = tabCanvas,
-                        snackbarHost = { GaliaisSnackbarHost(snackbar) },
-                        bottomBar = {
-                            GaliaisBottomBar(
-                                selectedIndex = tab,
-                                onSelect = { tab = it },
-                                onQuickCreate = {
-                                    pendingAddProject = true
-                                    tab = 0
-                                },
-                                extraTabLabels = extraNavLabels,
-                            )
-                        },
-                    ) { padding ->
-                        val modifier = Modifier.padding(padding)
                         KeepAliveTabHost(
                             activeTab = tab,
                             tabCount = 4 + navTabSlots.size,
@@ -436,10 +323,12 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             app = app,
                                             modifier = modifier,
                                             open = openConversation,
+                                            onOpenBots = { safeNavigate("settings/bots") },
                                             pendingCreate = pendingCreate,
                                             onConsumePendingCreate = { pendingCreate = null },
                                             pendingAddProject = pendingAddProject,
                                             onConsumePendingAddProject = { pendingAddProject = false },
+                                            onOpenDesktops = { safeNavigate("settings/remote") },
                                             onOpenAgents = { safeNavigate("settings/agents") },
                                             onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
                                             onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
@@ -453,6 +342,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             onOpenTerminal = { dir, host -> openTerminal(dir, host, null, null) },
                                             onOpenTerminalSession = { sid -> openTerminal(settings.defaultCwd, null, sid, null) },
                                             onNavigateAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
+                                            onOpenConversation = openConversation,
                                             onOpenComputerUse = { safeNavigate("settings/computeruse") },
                                         )
                                     }
@@ -479,10 +369,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                                         SettingsScreen(
                                             app = app,
                                             modifier = modifier,
-                                            onNavigate = { route ->
-                                                if (route == "tab/ssh") tab = 1
-                                                else safeNavigate(route)
-                                            },
+                                            onNavigate = ::safeNavigate,
+                                            onOpenSsh = { tab = 1 },
                                         )
                                     }
                                     else -> {
@@ -498,16 +386,40 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             SettingsScreen(
                                                 app = app,
                                                 modifier = modifier,
-                                                onNavigate = { route ->
-                                                    if (route == "tab/ssh") tab = 1
-                                                    else safeNavigate(route)
-                                                },
+                                                onNavigate = ::safeNavigate,
+                                                onOpenSsh = { tab = 1 },
                                             )
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = bottomBarHeightDp + 6.dp),
+                    ) {
+                        GaliaisSnackbarHost(snackbar)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .onSizeChanged { size ->
+                                val measured = with(density) { size.height.toDp() }
+                                if (measured > 0.dp && measured != bottomBarHeightDp) bottomBarHeightDp = measured
+                            },
+                    ) {
+                        GaliaisBottomBar(
+                            selectedIndex = tab,
+                            onSelect = { tab = it },
+                            onQuickCreate = {
+                                pendingAddProject = true
+                                tab = 0
+                            },
+                            extraTabLabels = extraNavLabels,
+                        )
                     }
                 }
             }
@@ -518,13 +430,14 @@ fun GaliaisApp(app: GaliaisApplication) {
                         app, snackbar,
                         onBack = ::safePopBack,
                         onOpenProviders = { safeNavigate("settings/providers") },
-                        onOpenExtensions = { safeNavigate("settings/extensions") },
+                        onOpenExtensions = { openRelated("settings/extensions") },
+                        onOpenComputerUse = { openRelated("settings/computeruse") },
                     )
                     "claude" -> ClaudeSettingsScreen(
                         app, snackbar,
                         onBack = ::safePopBack,
                         onOpenProviders = { safeNavigate("settings/providers") },
-                        onOpenExtensions = { safeNavigate("settings/extensions") },
+                        onOpenExtensions = { openRelated("settings/extensions") },
                     )
                     else -> UniversalAgentDetailScreen(
                         app = app,
@@ -532,7 +445,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                         snackbar = snackbar,
                         onBack = ::safePopBack,
                         onOpenProviders = { safeNavigate("settings/providers") },
-                        onOpenExtensions = { safeNavigate("settings/extensions") },
+                        onOpenExtensions = { openRelated("settings/extensions") },
                     )
                 }
             }
@@ -542,7 +455,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     modifier = Modifier.fillMaxSize(),
                     snackbar = snackbar,
                     onOpenAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
-                    onOpenDesktopConnect = { safeNavigate("settings/remote") },
+                    onOpenDesktopConnect = { openRelated("settings/remote") },
                     onBack = ::safePopBack,
                 )
             }
@@ -552,6 +465,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     snackbar = snackbar,
                     onBack = ::safePopBack,
                     onOpenConversation = openConversation,
+                    // A pending clone belongs to this entry, even when Linux management opened it.
                     onOpenLinuxEnvs = { safeNavigate("settings/linux-envs") },
                 )
             }
@@ -562,7 +476,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     onBack = ::safePopBack,
                     onOpenDetail = { id -> safeNavigate("settings/linux-envs/$id") },
                     onOpenEnvTerminal = openEnvTerminal,
-                    onOpenAgentClones = { safeNavigate("settings/clones") },
+                    onOpenAgentClones = { openRelated("settings/clones") },
                 )
             }
             composable("settings/linux-envs/{envId}", arguments = listOf(navArgument("envId") { type = NavType.StringType })) { entry ->
@@ -581,11 +495,12 @@ fun GaliaisApp(app: GaliaisApplication) {
                     snackbar = snackbar,
                     onBack = ::safePopBack,
                     onNavigateAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
-                    onOpenComputerUse = { safeNavigate("settings/computeruse") },
+                    onOpenConversation = openConversation,
+                    onOpenComputerUse = { openRelated("settings/computeruse") },
                 )
             }
-            composable("settings/general") { GeneralSettingsScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/island") { DynamicIslandSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/general") { GeneralSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/island") { DynamicIslandSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/env") { EnvironmentHubScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/theme") { ThemeSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/providers") { ProvidersSettingsScreen(app, snackbar, onBack = ::safePopBack) }
@@ -598,6 +513,15 @@ fun GaliaisApp(app: GaliaisApplication) {
                 )
             }
             composable("settings/extensions") { ExtensionsScreen(app, snackbar, onBack = ::safePopBack) }
+            composable("settings/bots") {
+                BotCenterScreen(app, snackbar, onBack = ::safePopBack, room = { safeNavigate("settings/bots/$it") })
+            }
+            composable("settings/bots/{room}?task={task}", arguments = listOf(
+                navArgument("task") { type = NavType.StringType; nullable = true; defaultValue = null },
+            )) { entry ->
+                BotRoomScreen(app, snackbar, entry.arguments?.getString("room").orEmpty(), ::safePopBack, openConversation,
+                    target = entry.arguments?.getString("task"), openRoom = { safeNavigate("settings/bots/$it") })
+            }
             composable("settings/superagent") {
                 SuperAgentSettingsScreen(
                     app = app,
@@ -611,7 +535,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                     app, snackbar,
                     onBack = ::safePopBack,
                     onOpenProviders = { safeNavigate("settings/providers") },
-                    onOpenExtensions = { safeNavigate("settings/extensions") },
+                    onOpenExtensions = { openRelated("settings/extensions") },
+                    onOpenComputerUse = { openRelated("settings/computeruse") },
                 )
             }
             composable("settings/claude") {
@@ -619,19 +544,19 @@ fun GaliaisApp(app: GaliaisApplication) {
                     app, snackbar,
                     onBack = ::safePopBack,
                     onOpenProviders = { safeNavigate("settings/providers") },
-                    onOpenExtensions = { safeNavigate("settings/extensions") },
+                    onOpenExtensions = { openRelated("settings/extensions") },
                 )
             }
-            composable("settings/workspace") { WorkspaceSettingsScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/mobileuse") { MobileUseSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/workspace") { WorkspaceSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/mobileuse") { MobileUseSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/computeruse") { ComputerUseScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/toolchains") { ToolchainStudioScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/runtime") {
+            settingsDestination("settings/runtime") {
                 RuntimeSettingsScreen(
                     app = app,
                     snackbar = snackbar,
                     onBack = ::safePopBack,
-                    onOpenLinuxEnvs = { safeNavigate("settings/linux-envs") },
+                    onOpenLinuxEnvs = { openRelated("settings/linux-envs") },
                 )
             }
             composable("settings/selfbuild") { SelfBuildSettingsScreen(app, snackbar, onBack = ::safePopBack) }
@@ -650,14 +575,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     snackbar = snackbar,
                     onBack = ::safePopBack,
                     onOpenTerminal = { cwd, ssh -> openTerminal(cwd, ssh, null, null) },
-                    onNavigate = { route ->
-                        if (route == "tab/ssh") {
-                            tab = 1
-                            navigation.popBackStack("home", inclusive = false)
-                        } else {
-                            safeNavigate(route)
-                        }
-                    },
+                    onNavigate = ::safeNavigate,
                 )
             }
             composable("settings/about") {
@@ -725,7 +643,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     app = app,
                     replaceSlotName = "chat.replace",
                     cwd = app.conversations.state(key)?.summary?.cwd ?: settings.defaultCwd,
-                    modifier = Modifier.fillMaxSize().galiaisCanvasBackground(),
+                    modifier = Modifier.fillMaxSize(),
                     onBack = ::safePopBack,
                 ) {
                     ChatScreen(
@@ -754,6 +672,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                             tab = 2
                             navigation.popBackStack("home", inclusive = false)
                         },
+                        onOpenEnvTerminal = openEnvTerminal,
                         onOpenNativeTui = { tuiCwd, onClosed ->
                             terminalRequest = TerminalLaunchRequest(
                                 cwd = tuiCwd,
@@ -773,6 +692,16 @@ fun GaliaisApp(app: GaliaisApplication) {
             currentRoute = currentLogicalRoute,
             cwd = settings.defaultCwd,
         )
+        val globalBrowserVisible by app.inAppBrowserVisible.collectAsState()
+        if (globalBrowserVisible) {
+            val chatCallbacks = if (currentLogicalRoute == "chat") chatBrowserBridge.active else null
+            LivePreviewSheet(
+                app = app,
+                onInsertToComposer = chatCallbacks?.onInsertToComposer,
+                onSendToChat = chatCallbacks?.onSendToChat,
+                onDismiss = { app.inAppBrowserIfInitialized()?.setVisible(false) },
+            )
+        }
         val pendingSelfBuild by app.mobileUse.pendingSelfBuildInstall.collectAsState()
         pendingSelfBuild?.takeIf {
             it.phase == com.galiais.agent.engine.mobile.DeferredInstallPhase.WAITING_FOR_IDLE ||
@@ -803,10 +732,10 @@ fun GaliaisApp(app: GaliaisApplication) {
                     )
                     Text(
                         when {
-                            settling && pending.requireConfirmation -> "回复已结束，即将弹出安装确认…"
-                            settling -> "回复已结束，即将自动安装并重启…"
-                            pending.requireConfirmation -> "新版本 APK 已就绪，回复结束后确认安装"
-                            else -> "新版本 APK 已就绪，回复结束后自动安装"
+                            settling && pending.requireConfirmation -> "任务已结束，即将弹出安装确认…"
+                            settling -> "任务已结束，即将自动安装并重启…"
+                            pending.requireConfirmation -> "新版本 APK 已就绪，任务结束后确认安装"
+                            else -> "新版本 APK 已就绪，任务结束后自动安装"
                         },
                         style = SolTheme.typography.labelMedium,
                         color = G.ink,
@@ -814,7 +743,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    if (!settling) {
+                    if (settling) {
                         CompactActionButton(text = "立即安装", tonal = true, onClick = { app.mobileUse.triggerPendingSelfBuildInstallNow(pending.id) })
                     }
                     CompactActionButton(text = "取消", onClick = { app.mobileUse.cancelPendingSelfBuildInstall("已取消待执行的自动安装", pending.id) })
@@ -824,19 +753,31 @@ fun GaliaisApp(app: GaliaisApplication) {
         val mobileApproval by app.mobileUse.pendingApproval.collectAsState()
         mobileApproval?.let { request ->
             val isSelfBuildInstall = request.action == com.galiais.agent.engine.mobile.SELF_BUILD_INSTALL_APPROVAL_ACTION
+            val isPanel = request.action == com.galiais.agent.engine.mobile.PANEL_INSTALL_APPROVAL_ACTION
             val isSelfBuildRollback = request.action == "回滚应用"
+            val isHighRiskMobile = request.details.startsWith("发送短信") ||
+                request.details.startsWith("直接拨打") ||
+                request.details.startsWith("删除") ||
+                request.details.startsWith("高危") ||
+                request.action.contains("系统命令") ||
+                request.action.contains("短信 send") ||
+                request.action.contains("电话 call") ||
+                request.action.contains("delete")
             GaliaisAlertDialog(
                 title = when {
+                    isPanel -> "安装 PurrCat 会话"
                     isSelfBuildInstall -> "安装自编译 APK"
                     isSelfBuildRollback -> "回滚应用版本"
+                    isHighRiskMobile -> "确认敏感操作"
                     else -> "确认手机操作"
                 },
                 confirmText = when {
-                    isSelfBuildInstall -> "立即安装并重启"
+                    isPanel -> "确认安装"
+                    isSelfBuildInstall -> "安装并重启"
                     isSelfBuildRollback -> "确认回滚"
                     else -> "允许本次"
                 },
-                dismissText = if (isSelfBuildInstall) "暂不安装" else "拒绝",
+                dismissText = if (isSelfBuildInstall || isPanel) "暂不安装" else "拒绝",
                 onConfirm = { app.mobileUse.resolveApproval(request.id, true) },
                 onDismissRequest = { app.mobileUse.resolveApproval(request.id, false) },
             ) {
@@ -844,7 +785,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                 Text(request.details, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 Text(
                     when {
-                        isSelfBuildInstall -> "确认后校验签名并安装重启；暂不安装将保留 APK。"
+                        isPanel -> "更新完成后可重新打开会话界面。"
+                        isSelfBuildInstall -> "主程序空闲后才能安装。暂不安装将保留 APK。"
                         isSelfBuildRollback -> "确认后将恢复上一稳定版本并重启应用。"
                         request.returnToApp -> "确认后请在 30 秒内返回目标应用，仅本次有效。"
                         else -> "仅本次操作有效。"
@@ -856,20 +798,62 @@ fun GaliaisApp(app: GaliaisApplication) {
         }
         val pcApproval by app.computerUse.pendingApproval.collectAsState()
         pcApproval?.let { req ->
-            GaliaisAlertDialog(
-                title = "确认高危电脑操作",
-                confirmText = "允许本次",
-                dismissText = "拒绝",
-                onConfirm = { app.computerUse.resolveApproval(req.id, true) },
-                onDismissRequest = { app.computerUse.resolveApproval(req.id, false) },
-            ) {
-                Text("${req.hostName} · ${req.action}${if (req.subAction.isNotBlank()) ".${req.subAction}" else ""}", color = G.ink, fontWeight = FontWeight.SemiBold)
-                Text(req.reason, style = SolTheme.typography.bodySmall, color = G.danger)
-                if (req.summary.isNotBlank()) {
-                    Text(req.summary, fontFamily = Mono, style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            var dwellReady by remember(req.id) { mutableStateOf(req.requiresDwellMs <= 0) }
+            LaunchedEffect(req.id, req.requiresDwellMs) {
+                if (req.requiresDwellMs > 0) {
+                    dwellReady = false
+                    kotlinx.coroutines.delay(req.requiresDwellMs.toLong())
+                    dwellReady = true
                 }
-                Text("仅本次操作有效，60 秒无响应自动拒绝。", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
             }
+            val isCritical = req.riskLevel.equals("critical", ignoreCase = true)
+            GaliaisAlertDialog(
+                onDismissRequest = { app.computerUse.resolveApproval(req.id, false) },
+                title = if (isCritical) "确认极高危电脑操作" else "确认高危电脑操作",
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TagPill(
+                                text = if (isCritical) "极高危" else "高危",
+                                fg = if (isCritical) G.danger else G.warning,
+                                bg = if (isCritical) G.dangerTint else G.warningTint,
+                            )
+                            if (req.ruleTitle.isNotBlank()) {
+                                TagPill(req.ruleTitle, fg = G.inkMuted, bg = G.surfaceSubtle)
+                            }
+                        }
+                        Text(
+                            "${req.hostName} · ${req.action}${if (req.subAction.isNotBlank()) ".${req.subAction}" else ""}",
+                            color = G.ink,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(req.reason, style = SolTheme.typography.bodySmall, color = G.danger)
+                        if (req.summary.isNotBlank()) {
+                            Text(req.summary, fontFamily = Mono, style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        }
+                        Text(
+                            "仅本次生效，60 秒超时拒绝；规则可在「电脑操控 → 安全审计」调整。",
+                            style = SolTheme.typography.labelSmall,
+                            color = G.inkSubtle,
+                        )
+                    }
+                },
+                dismissButton = {
+                    CompactActionButton("拒绝", onClick = { app.computerUse.resolveApproval(req.id, false) })
+                },
+                confirmButton = {
+                    CompactActionButton(
+                        text = if (dwellReady) "允许本次" else "请确认…",
+                        primary = true,
+                        danger = isCritical,
+                        enabled = dwellReady,
+                        onClick = { app.computerUse.resolveApproval(req.id, true) },
+                    )
+                },
+            )
         }
         // 全局 SSH 交互式主机指纹确认（TOFU/MITM）与 2FA/OTP/密码质询弹窗
         SshPromptDialogHost(app.envSsh.nativeSsh)
@@ -896,7 +880,7 @@ fun GaliaisBottomBar(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val allTabs = remember(extraTabLabels) {
         if (extraTabLabels.isEmpty()) tabs
         else tabs + extraTabLabels.map { Tab(it, GaliaisIcons.Sparkles) }
@@ -983,7 +967,7 @@ fun GaliaisBottomBar(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp)
+                            .height(IntrinsicSize.Min)
                             .drawBehind {
                                 val divW = 1.dp.toPx()
                                 val (start, slotW) = computeSlidingIndicatorBoundsPx(size.width, allTabs.size, divW, animatedIndexState.value)
@@ -1013,7 +997,7 @@ fun GaliaisBottomBar(
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .fillMaxHeight()
+                                    .heightIn(min = 52.dp)
                                     .semantics { selected = active }
                                     .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
                                         if (!active) haptics.segmentTick()
@@ -1085,7 +1069,8 @@ fun GaliaisBottomBar(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(if (allTabs.size >= 5) 56.dp else 52.dp)
+                            .height(IntrinsicSize.Min)
+                            .heightIn(min = if (allTabs.size >= 5) 56.dp else 52.dp)
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                             .drawBehind {
                                 val (start, slotW) = computeSlidingIndicatorBoundsPx(size.width, allTabs.size, 0f, animatedIndexState.value)
@@ -1189,7 +1174,7 @@ private fun FloatingDockTrack(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val colorDur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
     val dockShape = d.floatingNavShape
     val innerShape = d.floatingNavInnerShape
@@ -1206,7 +1191,6 @@ private fun FloatingDockTrack(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(4.dp)
-                .height(48.dp)
                 .drawBehind {
                     val (start, slotW) = computeSlidingIndicatorBoundsPx(size.width, tabItems.size, 0f, animatedIndexState.value)
                     val slotX = tabSlotLeft(start, slotW, size.width, layoutDirection)
@@ -1228,14 +1212,14 @@ private fun FloatingDockTrack(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight()
+                        .heightIn(min = 48.dp)
                         .clip(innerShape)
                         .semantics { selected = active }
                         .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
                             if (!active) haptics.segmentTick()
                             onSelect(index)
                         }
-                        .padding(horizontal = 3.dp),
+                        .padding(horizontal = 3.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                 ) {

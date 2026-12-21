@@ -89,7 +89,7 @@ private val parser: Parser get() = markdownParsers.get()!!
 /** Local Markdown links are routed by the chat screen to the file browser. */
 val LocalFileLinkHandler = staticCompositionLocalOf<((path: String, lineSpec: String?) -> Unit)?> { null }
 
-/** Solbraid session links (`sb://s/<eng>/<id>` or `solbraid://session/<engine>/<id>`) are routed in-app to the target conversation. */
+/** Galiais session links (`sb://s/<eng>/<id>` or `galiais://session/<engine>/<id>`) are routed in-app to the target conversation. */
 val LocalSessionLinkHandler = staticCompositionLocalOf<((ConversationKey) -> Unit)?> { null }
 /** Optional lookup from a session key (including short prefix keys) to its display title for compact inline chips. */
 val LocalSessionTitleResolver = staticCompositionLocalOf<((ConversationKey) -> String?)?> { null }
@@ -115,6 +115,11 @@ internal data class ParsedMarkdownDoc(val document: Node, val protectedMath: Pro
 
 private val parsedMarkdownDocCache = LinkedHashMap<ParsedMarkdownCacheKey, ParsedMarkdownDoc>(128, 0.75f, true)
 private var parsedMarkdownCacheChars = 0
+
+internal fun clearMarkdownDocCache() = synchronized(parsedMarkdownDocCache) {
+    parsedMarkdownDocCache.clear()
+    parsedMarkdownCacheChars = 0
+}
 
 internal fun peekParsedMarkdownCache(markdown: String, renderMath: Boolean = true): ParsedMarkdownDoc? {
     if (markdown.length > 64_000) return null
@@ -169,6 +174,9 @@ internal fun parseMarkdownCached(markdown: String, renderMath: Boolean, streamin
     return parsed
 }
 
+// Hosts with a message menu can handle long presses and offer text selection separately.
+internal val LocalMarkdownSelectionEnabled = staticCompositionLocalOf { true }
+
 @Composable
 private fun OptionalSelectionContainer(
     modifier: Modifier = Modifier,
@@ -190,12 +198,20 @@ fun Markdown(
     onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
     streamStyleOverride: String? = null,
 ) {
-    var selectedImage by remember(sourceItemId) { mutableStateOf<MessageImage?>(null) }
-    val openImage: (MessageImage) -> Unit = remember(sourceItemId) { { selectedImage = it } }
+    val galleryImages = remember(text) { extractMarkdownImages(text) }
+    var previewGallery by remember(sourceItemId) { mutableStateOf<Pair<List<MessageImage>, Int>?>(null) }
+    val openImage: (MessageImage) -> Unit = remember(sourceItemId, galleryImages) {
+        { clicked ->
+            val idx = galleryImages.indexOfFirst { it.source == clicked.source }
+            previewGallery = if (idx >= 0) galleryImages to idx else listOf(clicked) to 0
+        }
+    }
     CompositionLocalProvider(LocalMarkdownImagePreview provides openImage) {
         MarkdownContent(text, modifier, compact, sourceItemId, streaming, overrideTextColor, onOpenArtifact, streamStyleOverride)
     }
-    selectedImage?.let { MessageImagePreview(it) { selectedImage = null } }
+    previewGallery?.let { (imgs, idx) ->
+        MessageImagePreview(images = imgs, initialIndex = idx) { previewGallery = null }
+    }
 }
 
 @Composable
@@ -355,27 +371,6 @@ private fun MarkdownBody(
                             style = if (compact) SolTheme.typography.bodyMedium else SolTheme.typography.bodyLarge,
                             color = overrideTextColor ?: if (compact) G.inkMuted else G.ink,
                         )
-                    } else if (blocks.size > 40) {
-                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 600.dp), verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp)) {
-                            items(blocks.size, key = { it }, contentType = { blocks[it]::class.java.simpleName }) { blockIdx ->
-                                val child = blocks[blockIdx]
-                                val isActiveTail = streaming && isLastSegment && blockIdx == blocks.lastIndex
-                                OptionalSelectionContainer {
-                                    RenderedBlockView(
-                                        block = child,
-                                        compact = compact,
-                                        sourceItemId = sourceItemId,
-                                        streaming = streaming,
-                                        overrideTextColor = overrideTextColor,
-                                        onOpenArtifact = onOpenArtifact,
-                                        isActiveStreamTail = isActiveTail,
-                                        streamStyle = streamStyle,
-                                        tailEffectKey = "$tailEffectKey:s$segIdx:b$blockIdx",
-                                        mathContext = parsed?.protectedMath,
-                                    )
-                                }
-                            }
-                        }
                     } else {
                         OptionalSelectionContainer {
                             Column(verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp)) {
@@ -768,7 +763,7 @@ private fun Block(
                         "math", "katex" -> ArtifactKind.MATH
                         "latex", "tex" -> ArtifactKind.LATEX
                         "jsx", "tsx" -> if (code.length >= 50) ArtifactKind.REACT else null
-                        "sdui", "solbraid-sdui", "solbraid-ui", "ui-json" -> ArtifactKind.SDUI
+                        "sdui", "galiais-sdui", "galiais-ui", "ui-json" -> ArtifactKind.SDUI
                         else -> null
                     }
                 }
@@ -1644,6 +1639,14 @@ fun CodeBlock(
             }
         }
     }
+}
+
+@Composable
+internal fun questionInline(text: String): AnnotatedString {
+    if (text.none { it in "`*_[~" }) return remember(text) { AnnotatedString(text) }
+    val math = RPrefs.renderMathFormulas
+    val (node, context) = remember(text, math) { parseInlineMarkdownFragment(text, math) }
+    return inline(node, mathContext = context)
 }
 
 @Composable

@@ -14,7 +14,7 @@ import {evaluateBalanceFormula, parseRelayBalancePayload} from "../runtime/provi
 import {geminiToResponsesRequest} from "../runtime/provider-translators.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-provider-adv-"));
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-provider-adv-"));
 
 // 1. Pure unit assertions for quirks & balance math
 {
@@ -198,7 +198,7 @@ try {
     headers: {"x-session-pin": "${sessionId}"},
     extraBodyJson: JSON.stringify({"!service_tier": "flex", trace_sid: "${sessionId}"}),
     passReplyHeaders: ["x-oneapi-request-id"],
-    customUserAgent: "SolbraidTest/1.0",
+    customUserAgent: "GaliaisTest/1.0",
     maxImages: 1,
     balanceConfig: {mode: "auto"},
   };
@@ -258,7 +258,7 @@ try {
   assert.equal(chatResp.headers.get("x-oneapi-request-id"), "req-chat-77");
   const lastChatReq = seenRequests.at(-1);
   assert.equal(lastChatReq.headers["x-session-pin"], "sess-xyz");
-  assert.equal(lastChatReq.headers["user-agent"], "SolbraidTest/1.0");
+  assert.equal(lastChatReq.headers["user-agent"], "GaliaisTest/1.0");
   assert.equal(lastChatReq.body.service_tier, "flex");
   assert.equal(lastChatReq.body.trace_sid, "sess-xyz");
   assert.equal("temperature" in lastChatReq.body, false, "unsupported temperature should auto-strip and retry");

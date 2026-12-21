@@ -5,41 +5,64 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.util.TypedValue
 import android.view.Display
-import android.view.Gravity
 import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.galiais.agent.MainActivity
 import com.galiais.agent.statusIcon
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Mobile-Use 实时视觉指示与一键紧急停止守护器：
- * - 优先复用 `SolbraidAccessibilityService` 的 `TYPE_ACCESSIBILITY_OVERLAY`（免悬浮窗权限）；
- * - Root 单独模式下，若用户授予了 `SYSTEM_ALERT_WINDOW`，按 Android 11+ `createWindowContext` 规范挂载 `TYPE_APPLICATION_OVERLAY` 急停胶囊；
- * - 无论何种模式，始终同步挂出带「紧急停止」按钮的通知；待审批场景自动切换高优先级审批通道（Heads-up）。
- */
+/** The accessibility service also releases its own window on unbind. */
+internal class MobileStopOverlay {
+    var button: MobileStopButton? = null
+        private set
+
+    private val close = Runnable { hide() }
+    private val palette = MobileStopPalette()
+
+    fun show(context: Context, type: Int, label: String, mode: MobileStopMode, stop: () -> Unit) {
+        runCatching {
+            val view = button ?: MobileStopButton(context, type, palette, stop).also { button = it }
+            view.removeCallbacks(close)
+            view.onTouchFinished = null
+            view.show(label, mode)
+        }.onFailure { hide() }
+    }
+
+    // A short command can finish between finger down and up. Do not drop the user's drag or stop.
+    fun finish() {
+        val view = button ?: return
+        if (!view.handlingTouch) return hide()
+        view.onTouchFinished = { view.post(close) }
+        view.postDelayed(close, 5_000L)
+    }
+
+    fun hide() {
+        button?.removeCallbacks(close)
+        button?.dismiss()
+        button = null
+    }
+}
+
 internal class MobileUseGuardUi(
     private val app: Application,
     private val onEmergencyStop: () -> Unit,
 ) {
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var appOverlayView: LinearLayout? = null
-    private var appOverlayLabel: TextView? = null
-    private var appOverlayWm: WindowManager? = null
+    // Match Dispatchers.Main's asynchronous queue so a gesture cannot overtake a pending show.
+    private val mainHandler = Handler.createAsync(Looper.getMainLooper())
+    private val appOverlay = MobileStopOverlay()
+    private var activeOverlay: MobileStopOverlay? = null
     private var channelReady = false
-    private val hideRunnable = Runnable { hideAll() }
+    private val uiGeneration = AtomicLong(0L)
 
     private fun ensureChannel() {
         if (channelReady) return
@@ -47,50 +70,72 @@ internal class MobileUseGuardUi(
         runCatching {
             val nm = app.getSystemService(NotificationManager::class.java) ?: return
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "AI 手机操控保护", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "AI 正在操作手机界面时提供实时提示与紧急停止入口"
+                NotificationChannel(CHANNEL_ID, "手机操控状态", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "操控手机时提供实时状态与紧急停止入口"
                 },
             )
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_APPROVAL_ID, "AI 手机高危操作审批", NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = "敏感或高危手机操控需要您确认时立即弹窗提醒"
+                NotificationChannel(CHANNEL_APPROVAL_ID, "手机操作确认", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "敏感或高危操作需要确认时发送提醒"
                 },
             )
         }
     }
 
-    fun showActive(actionLabel: String, showPill: Boolean, autoHideDelayMs: Long = 0L, isApproval: Boolean = false) {
-        mainHandler.removeCallbacks(hideRunnable)
-        val pillText = "AI $actionLabel · 点此停止"
-        val a11y = SolbraidAccessibilityService.instance
-        if (showPill) {
-            if (a11y != null) {
-                removeAppOverlayNow()
-                a11y.updateFloatingStopPill(true, pillText, onEmergencyStop)
-            } else if (Settings.canDrawOverlays(app)) {
-                showAppOverlay(pillText)
+    fun showActive(actionLabel: String, showPill: Boolean, mode: MobileStopMode = MobileStopMode.CURRENT) {
+        val gen = uiGeneration.incrementAndGet()
+        mainHandler.post {
+            if (uiGeneration.get() != gen) return@post
+            val service = GaliaisAccessibilityService.instance
+            val overlay = when {
+                !showPill -> null
+                service != null -> service.stopOverlay
+                Settings.canDrawOverlays(app) -> appOverlay
+                else -> null
             }
-        } else {
-            a11y?.updateFloatingStopPill(false, "", onEmergencyStop)
-            removeAppOverlayNow()
+            if (overlay !== activeOverlay) activeOverlay?.hide()
+            activeOverlay = overlay
+            if (overlay != null) {
+                val type = if (service != null) WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                    else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                overlay.show(service ?: overlayWindowContext(), type, actionLabel, mode, onEmergencyStop)
+            }
         }
-        postGuardNotification(actionLabel, stopped = false, isApproval = isApproval)
-        if (autoHideDelayMs > 0L) {
-            mainHandler.postDelayed(hideRunnable, autoHideDelayMs)
+        postGuardNotification(actionLabel, stopped = false, isApproval = mode == MobileStopMode.APPROVAL)
+    }
+
+    suspend fun avoidGesture(vararg paths: IntArray) = withContext(Dispatchers.Main) {
+        activeOverlay?.button?.avoid(paths.asList())
+    }
+
+    fun hideButton() {
+        val gen = uiGeneration.incrementAndGet()
+        mainHandler.post {
+            if (uiGeneration.get() != gen) return@post
+            activeOverlay?.hide()
+            activeOverlay = null
         }
     }
 
     fun showStoppedNotice() {
-        mainHandler.removeCallbacks(hideRunnable)
-        SolbraidAccessibilityService.instance?.updateFloatingStopPill(false, "", onEmergencyStop)
-        removeAppOverlayNow()
-        postGuardNotification("已紧急停止 AI 手机操控", stopped = true, isApproval = false)
+        hideButton()
+        postGuardNotification("可在手机操控设置中恢复", stopped = true, isApproval = false)
     }
 
-    fun hideAll() {
-        mainHandler.removeCallbacks(hideRunnable)
-        SolbraidAccessibilityService.instance?.updateFloatingStopPill(false, "", onEmergencyStop)
-        removeAppOverlayNow()
+    fun hideAll(finishTouch: Boolean = false) {
+        val gen = uiGeneration.incrementAndGet()
+        if (finishTouch) {
+            mainHandler.post {
+                if (uiGeneration.get() != gen) return@post
+                activeOverlay?.finish()
+            }
+        } else {
+            mainHandler.post {
+                if (uiGeneration.get() != gen) return@post
+                activeOverlay?.hide()
+                activeOverlay = null
+            }
+        }
         runCatching { app.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID) }
     }
 
@@ -109,13 +154,14 @@ internal class MobileUseGuardUi(
                 .setSmallIcon(app.statusIcon())
                 .setContentTitle(
                     when {
-                        stopped -> "AI 手机操控已熔断"
-                        isApproval -> "$APP_NAME 请求高危手机操作确认"
+                        stopped -> "$APP_NAME 已停止手机操控"
+                        isApproval -> "$APP_NAME 请求操作确认"
                         else -> "$APP_NAME 正在操控手机"
                     },
                 )
                 .setContentText(label)
                 .setContentIntent(openIntent)
+                .setOnlyAlertOnce(!isApproval)
                 .setOngoing(!stopped)
                 .setAutoCancel(stopped)
                 .setPriority(priority)
@@ -143,75 +189,6 @@ internal class MobileUseGuardUi(
             }
         }
         return app
-    }
-
-    private fun showAppOverlay(label: String) {
-        mainHandler.post {
-            val existing = appOverlayView
-            if (existing != null && appOverlayLabel != null) {
-                appOverlayLabel?.text = label
-                existing.setOnClickListener { onEmergencyStop() }
-                return@post
-            }
-            val winCtx = overlayWindowContext()
-            val wm = winCtx.getSystemService(WindowManager::class.java) ?: app.getSystemService(WindowManager::class.java) ?: return@post
-            val dp = { v: Float -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, winCtx.resources.displayMetrics).toInt() }
-            val container = LinearLayout(winCtx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12f), dp(7f), dp(14f), dp(7f))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#E61C1917"))
-                    cornerRadius = dp(24f).toFloat()
-                    setStroke(dp(1f), Color.parseColor("#FFEF4444"))
-                }
-                elevation = dp(8f).toFloat()
-                setOnClickListener { onEmergencyStop() }
-            }
-            val dot = TextView(winCtx).apply {
-                text = "● "
-                setTextColor(Color.parseColor("#FFEF4444"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            }
-            val tv = TextView(winCtx).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            }
-            container.addView(dot)
-            container.addView(tv)
-            val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                x = dp(12f)
-                y = dp(48f)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
-            }
-            runCatching {
-                wm.addView(container, lp)
-                appOverlayWm = wm
-                appOverlayView = container
-                appOverlayLabel = tv
-            }
-        }
-    }
-
-    private fun removeAppOverlayNow() {
-        mainHandler.post {
-            val view = appOverlayView ?: return@post
-            val wm = appOverlayWm ?: app.getSystemService(WindowManager::class.java)
-            appOverlayView = null
-            appOverlayLabel = null
-            appOverlayWm = null
-            runCatching { wm?.removeViewImmediate(view) }
-        }
     }
 
     companion object {

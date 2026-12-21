@@ -55,7 +55,7 @@ private val SYNTHETIC_ASSISTANT_INTERRUPT_OR_PLACEHOLDER_RE = Regex(
 )
 
 private val SYNTHETIC_WRAPPER_OPEN_TAG_RE = Regex(
-    """^<(local-command-caveat|local-command-stdout|local-command-stderr|task-notification|system-reminder|system-note|turn_aborted|environment_context|permissions instructions|collaboration_mode|skills_instructions|subagent_notification|user_shell_command|recommended_plugins_instructions|agent_message_board_notification|internal_model_context|hook_prompt|user_instructions|multi_agent_[a-z0-9_]+)(?:\s[^>]*)?>""",
+    """^<(local-command-caveat|local-command-stdout|local-command-stderr|task-notification|system-reminder|system-note|turn_aborted|environment_context|in-app-browser-context|permissions instructions|collaboration_mode|skills_instructions|subagent_notification|user_shell_command|recommended_plugins_instructions|agent_message_board_notification|internal_model_context|hook_prompt|user_instructions|multi_agent_[a-z0-9_]+)(?:\s[^>]*)?>""",
     RegexOption.IGNORE_CASE,
 )
 
@@ -118,24 +118,63 @@ private fun isCommittedTurnBoundaryItem(item: TimelineItem): Boolean =
  * [uncommittedItemIds] 用于显式标出尚未真正提交/执行的流式条目（如 Claude 流式 `tool_use` 占位卡或
  * Codex 尚未收到 `item/completed` 的流式条目）：这些条目既不会充当已提交边界，也会随回滚一并移除。
  */
+internal data class TimelineTurnRange(
+    val userIdx: Int,
+    val startIdx: Int,
+    val endExclusive: Int,
+    val nextUserId: String?,
+)
+
+/**
+ * 定位指定用户消息所属轮次在时间线中的闭开区间 `[startIdx, endExclusive)` 及紧随其后的下一条用户消息 ID。
+ * 未指定或未找到 [targetUserMessageId] 时回退到最后一条用户消息所在轮次。
+ */
+internal fun resolveTurnSliceRange(
+    items: List<TimelineItem>,
+    targetUserMessageId: String? = null,
+): TimelineTurnRange {
+    val userIdx = if (!targetUserMessageId.isNullOrBlank()) {
+        items.indexOfLast { it is TimelineItem.UserMessage && it.id == targetUserMessageId }
+            .takeIf { it >= 0 }
+            ?: items.indexOfLast { it is TimelineItem.UserMessage }
+    } else {
+        items.indexOfLast { it is TimelineItem.UserMessage }
+    }
+    val startIdx = if (userIdx >= 0) userIdx + 1 else 0
+    var endExclusive = items.size
+    var nextUserId: String? = null
+    for (i in startIdx until items.size) {
+        val candidate = items[i]
+        if (candidate is TimelineItem.UserMessage) {
+            endExclusive = i
+            nextUserId = candidate.id
+            break
+        }
+    }
+    return TimelineTurnRange(userIdx = userIdx, startIdx = startIdx, endExclusive = endExclusive, nextUserId = nextUserId)
+}
+
 internal fun discardUncommittedTurnStepItems(
     items: List<TimelineItem>,
     discardThought: Boolean = true,
     discardMessage: Boolean = true,
     uncommittedItemIds: Set<String> = emptySet(),
+    targetUserMessageId: String? = null,
 ): List<TimelineItem> {
-    val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
-    if (lastUserIdx < 0 || lastUserIdx >= items.lastIndex) return items
-    val lastCommittedIdx = items.withIndex().indexOfLast { (idx, item) ->
-        idx > lastUserIdx &&
-            isCommittedTurnBoundaryItem(item) &&
-            item.id !in uncommittedItemIds
-    }.coerceAtLeast(lastUserIdx)
+    val range = resolveTurnSliceRange(items, targetUserMessageId)
+    if (range.userIdx < 0 || range.startIdx >= range.endExclusive) return items
+    var lastCommittedIdx = range.userIdx
+    for (idx in range.startIdx until range.endExclusive) {
+        val item = items[idx]
+        if (isCommittedTurnBoundaryItem(item) && item.id !in uncommittedItemIds) {
+            lastCommittedIdx = idx
+        }
+    }
     var changed = false
     val out = ArrayList<TimelineItem>(items.size)
     for (idx in items.indices) {
         val item = items[idx]
-        if (idx <= lastUserIdx) {
+        if (idx < range.startIdx || idx >= range.endExclusive) {
             out += item
             continue
         }
@@ -167,22 +206,24 @@ internal fun discardUncommittedTurnStepItems(
  * 2) 同一步骤（中间无已落地工具/计划卡）内，若截断前缀思考被更完整的重试思考包含（前缀长度 >= 24），保留完整版本并移除残缺前缀；
  * 3) 助手回复仅按消息 ID 合并重放，不裁剪不同消息中的重复文本。
  *
- * [allTurns]=false 时仅处理最后一个真实用户回合（适合流式热路径）；[allTurns]=true 时逐轮清洗整页历史。
+ * [allTurns]=false 时仅处理指定用户回合（默认最后一条用户回合，适合流式热路径）；[allTurns]=true 时逐轮清洗整页历史。
  */
 internal fun deduplicateTurnReasoningAndReplies(
     items: List<TimelineItem>,
     allTurns: Boolean = false,
+    targetUserMessageId: String? = null,
 ): List<TimelineItem> {
     if (items.size <= 1) return items
     if (!allTurns) {
-        val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
-        if (lastUserIdx < 0 || lastUserIdx >= items.lastIndex) return items
-        val tail = items.subList(lastUserIdx + 1, items.size)
-        val dedupedTail = deduplicateTurnSlice(tail)
-        if (dedupedTail === tail) return items
-        val out = ArrayList<TimelineItem>(lastUserIdx + 1 + dedupedTail.size)
-        for (i in 0..lastUserIdx) out += items[i]
-        out.addAll(dedupedTail)
+        val range = resolveTurnSliceRange(items, targetUserMessageId)
+        if (range.userIdx < 0 || range.startIdx >= range.endExclusive) return items
+        val slice = items.subList(range.startIdx, range.endExclusive)
+        val dedupedSlice = deduplicateTurnSlice(slice)
+        if (dedupedSlice === slice) return items
+        val out = ArrayList<TimelineItem>(items.size - slice.size + dedupedSlice.size)
+        for (i in 0 until range.startIdx) out += items[i]
+        out.addAll(dedupedSlice)
+        for (i in range.endExclusive until items.size) out += items[i]
         return out
     }
     var changed = false
@@ -297,7 +338,7 @@ private val NETWORK_WAIT_REQUIRED_RE = Regex(
 )
 
 private val TRANSIENT_NETWORK_FOCUS_RE = Regex(
-    """网络波动|正在重试|自动重试|自动重连|正在重连|秒后重连|连接已重建，正在继续生成|等待网络|等待锁屏解除|切换至\s*HTTP/1\.1|重建连接|后台网络受限|HTTP/2\s*流|流式连接|连接超时|连接被|域名解析|网络不可达|上游服务|上游网关|服务端限流""",
+    """网络波动|网络已恢复|等待连接恢复|正在重新连接|模型配置未加载|秒后重试|代理或\s*TLS|准备重试|正在重试|自动重试|自动重连|正在重连|秒后重连|连接已重建，正在继续生成|等待网络|等待锁屏解除|切换至\s*HTTP/1\.1|重建连接|后台网络受限|HTTP/2\s*流|流式连接|连接超时|连接被|域名解析|网络不可达|上游服务|上游网关|服务端限流""",
     RegexOption.IGNORE_CASE,
 )
 
@@ -318,7 +359,7 @@ private val API_ERROR_STATUS_PREFIX_RE = Regex(
 )
 private val EDE_DIAGNOSTIC_PREFIX_RE = Regex("""^\[ede_diagnostic\](?:\s|$)""", RegexOption.IGNORE_CASE)
 private val ENGINE_ERROR_NOTICE_PREFIX_RE = Regex(
-    """^(?:(?:Claude\s*Code|Codex|Antigravity|Pi)\s*(?:本轮失败|执行失败|出错|失败)\s*[:：]\s*|.*已自动重试\s*\d+\s*次仍失败\s*[:：]\s*|进程非零退出(?:（\d+）\s*[:：]|\s*·\s*\d+\s*·)\s*|消息未发送\s*[:：]\s*)""",
+    """^(?:(?:Claude\s*Code|Codex|Antigravity|Pi)\s*(?:本轮失败|执行失败|出错|失败)\s*[:：]\s*|.*已自动重试\s*\d+\s*次(?:（[^）]+）)?仍失败\s*[:：]\s*|进程非零退出(?:（\d+）\s*[:：]|\s*·\s*\d+\s*·)\s*|消息未发送\s*[:：]\s*)""",
     RegexOption.IGNORE_CASE,
 )
 private val SHORT_ERROR_SIGNAL_RE = Regex(
@@ -719,20 +760,20 @@ internal fun normalizeSoftErrorTimelineItems(
     return if (changed) pass1 else items
 }
 
-/** 轮次失败时移除当前回合中残留的软错误、合成中断占位或与报错重复的普通助手气泡，杜绝除错误提示外再多出一条文本。 */
+/** 轮次失败时移除目标回合中残留的软错误、合成中断占位或与报错重复的普通助手气泡，杜绝除错误提示外再多出一条文本。 */
 internal fun stripCurrentTurnSoftErrorAgentMessages(
     items: List<TimelineItem>,
     errorDetail: String,
+    targetUserMessageId: String? = null,
 ): List<TimelineItem> {
     if (items.isEmpty()) return items
-    val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
-    val startIdx = lastUserIdx + 1
-    if (startIdx >= items.size) return items
+    val range = resolveTurnSliceRange(items, targetUserMessageId)
+    if (range.startIdx >= range.endExclusive) return items
     var changed = false
     val out = ArrayList<TimelineItem>(items.size)
     for (idx in items.indices) {
         val item = items[idx]
-        if (idx < startIdx || item !is TimelineItem.AgentMessage) {
+        if (idx < range.startIdx || idx >= range.endExclusive || item !is TimelineItem.AgentMessage) {
             out += item
             continue
         }
@@ -754,17 +795,19 @@ internal fun stripCurrentTurnSoftErrorAgentMessages(
     return if (changed) out else items
 }
 
-/** 轮次被用户中断时移除当前回合中残留的合成中断/空响应/软错误助手气泡，保留正常已生成的中途正文。 */
-internal fun stripCurrentTurnInterruptAgentMessages(items: List<TimelineItem>): List<TimelineItem> {
+/** 轮次被用户中断时移除目标回合中残留的合成中断/空响应/软错误助手气泡，保留正常已生成的中途正文。 */
+internal fun stripCurrentTurnInterruptAgentMessages(
+    items: List<TimelineItem>,
+    targetUserMessageId: String? = null,
+): List<TimelineItem> {
     if (items.isEmpty()) return items
-    val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
-    val startIdx = lastUserIdx + 1
-    if (startIdx >= items.size) return items
+    val range = resolveTurnSliceRange(items, targetUserMessageId)
+    if (range.startIdx >= range.endExclusive) return items
     var changed = false
     val out = ArrayList<TimelineItem>(items.size)
     for (idx in items.indices) {
         val item = items[idx]
-        if (idx < startIdx || item !is TimelineItem.AgentMessage) {
+        if (idx < range.startIdx || idx >= range.endExclusive || item !is TimelineItem.AgentMessage) {
             out += item
             continue
         }

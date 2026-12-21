@@ -3,9 +3,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {computeDesktopHostShortFingerprint} from "./native-remote-bridges.mjs";
+import {computeDesktopHostShortFingerprint, splitCodexAddress} from "./native-remote-bridges.mjs";
 
 const DEFAULT_HOME = process.env.HOME || os.homedir() || "/home/agent";
+// The Android request expires after 20 seconds. Leave room for the fallback origins.
 const DEFAULT_TIMEOUT_MS = 12_000;
 
 function readJsonSafe(filePath) {
@@ -74,7 +75,8 @@ export function readCodexAccountCredential(home = DEFAULT_HOME) {
   const tokens = auth?.tokens || {};
   const accessToken = String(tokens.access_token || "").trim();
   const accountId = String(tokens.account_id || "").trim();
-  const jwt = decodeJwtPayload(tokens.id_token || accessToken);
+  const access = decodeJwtPayload(accessToken);
+  const jwt = decodeJwtPayload(tokens.id_token) || access;
   const email = String(
     jwt?.email ||
     jwt?.["https://api.openai.com/profile"]?.email ||
@@ -83,7 +85,7 @@ export function readCodexAccountCredential(home = DEFAULT_HOME) {
   const authClaim = jwt?.["https://api.openai.com/auth"] || {};
   const plan = String(authClaim.chatgpt_plan_type || "").trim();
   const resolvedAccountId = accountId || String(authClaim.chatgpt_account_id || "").trim();
-  const exp = Number(jwt?.exp || 0) * 1000;
+  const exp = Number(access?.exp || jwt?.exp || 0) * 1000;
   const expired = exp > 0 && Date.now() >= exp - 30_000;
   return {
     loggedIn: Boolean(accessToken),
@@ -102,6 +104,8 @@ export function readAntigravityAccountCredential(home = DEFAULT_HOME) {
     path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
     path.join(home, ".gemini", "jetski-standalone-oauth-token"),
     path.join(home, ".gemini", "antigravity", "oauth_creds.json"),
+    path.join(home, ".config", "antigravity", "auth.json"),
+    path.join(home, ".gemini", "antigravity-cli", "auth.json"),
     path.join(home, ".gemini", "oauth_creds.json"),
   ];
   for (const filePath of candidates) {
@@ -111,7 +115,7 @@ export function readAntigravityAccountCredential(home = DEFAULT_HOME) {
     if (typeof parsed.token === "string" && parsed.token.trim().startsWith("{")) {
       try { tokObj = JSON.parse(parsed.token); } catch {}
     }
-    const accessToken = String(tokObj?.access_token || parsed?.access_token || "").trim();
+    const accessToken = String(tokObj?.access_token || tokObj?.accessToken || parsed?.access_token || "").trim();
     if (!accessToken) continue;
     const idJwt = decodeJwtPayload(tokObj?.id_token || parsed?.id_token || "");
     const email = String(
@@ -174,7 +178,7 @@ export function buildClaudeCcrHeaders(token, {orgUuid = "", includeBeta = true} 
 }
 
 function extractClaudeSessionMeta(raw) {
-  const id = String(raw?.id || "").trim();
+  const id = String(raw?.id || raw?.session_id || "").trim();
   if (!id) return null;
   const tags = Array.isArray(raw?.tags) ? raw.tags.map(t => String(t || "").trim()).filter(Boolean) : [];
   const nameTag = tags.find(t => t.startsWith("name:"))?.slice(5).trim() || "";
@@ -186,7 +190,7 @@ function extractClaudeSessionMeta(raw) {
     : (Array.isArray(raw?.session_context?.sources) ? raw.session_context.sources : []);
   const gitSrc = sources.find(s => s?.type === "git_repository") || null;
   const repo = String(gitSrc?.url || gitSrc?.repo || raw?.repo || "").trim();
-  const status = raw?.status === "archived"
+  const status = ["archived", "deleted"].includes(String(raw?.status).toLowerCase())
     ? "archived"
     : String(raw?.worker_status || raw?.status || raw?.connection_status || "idle").trim();
   const updatedAt = raw?.updated_at || raw?.created_at || "";
@@ -200,7 +204,7 @@ function extractClaudeSessionMeta(raw) {
     machineName: nameTag || machineTag || "",
     status,
     isRemoteControl,
-    connectable: status !== "archived",
+    connectable: !["archived", "deleted", "offline", "disconnected"].includes(status.toLowerCase()),
     repo,
     webUrl: `https://claude.ai/code/${encodeURIComponent(id)}`,
     updatedAtMs,
@@ -241,7 +245,8 @@ export async function discoverClaudeDesktopSessions({
       });
       const res = await fetchJsonWithTimeout(urls[i], {method: "GET", headers}, {timeoutMs, fetchImpl});
       if (res.ok && res.json) {
-        const list = Array.isArray(res.json.data) ? res.json.data : (Array.isArray(res.json.sessions) ? res.json.sessions : []);
+        const list = [res.json.data, res.json.sessions, res.json.items, res.json].find(Array.isArray);
+        if (!list) { lastErr = "无法识别 Claude 会话列表"; continue; }
         const items = list
           .map(extractClaudeSessionMeta)
           .filter(Boolean)
@@ -249,9 +254,8 @@ export async function discoverClaudeDesktopSessions({
           .sort((a, b) => Number(b.isRemoteControl) - Number(a.isRemoteControl) || (b.updatedAtMs - a.updatedAtMs));
         return {...account, ok: true, items, error: ""};
       }
-      if (res.status === 401 || res.status === 403) {
-        return {...account, ok: false, items: [], error: `Claude 授权已失效，请在 Claude 设置中重新登录 · HTTP ${res.status}`};
-      }
+      if (res.status === 401) return {...account, ok: false, expired: true, error: "请重新登录 Claude"};
+      if (res.status === 403) return {...account, ok: false, error: "请确认 Claude 账号和组织的远程访问权限"};
       lastErr = `HTTP ${res.status}${res.json?.error?.message ? `：${res.json.error.message}` : ""}`;
     } catch (err) {
       lastErr = err?.name === "AbortError" ? "请求超时" : (err?.message || String(err));
@@ -275,71 +279,87 @@ export async function discoverCodexDesktopEnvironments({
     email: cred.email,
     plan: cred.plan,
     expired: cred.expired,
-    setupCommand: "codex app-server --listen ws://0.0.0.0:4500",
-    setupHint: "在电脑上运行 codex remote-control start 关联同一账号。也可通过 SSH 隧道连接本地服务，或在受信任的局域网运行 codex app-server --listen ws://0.0.0.0:4500 --ws-auth capability-token",
+    setupCommand: "codex app-server --listen ws://0.0.0.0:4500 --ws-auth capability-token --ws-token-sha256 <SHA256>",
+    setupHint: "在电脑启动 app-server 后填写 ws:// 地址即可在本应用内直接对话（点「配置直连」可自动生成令牌与命令），或改用 SSH。ChatGPT 官方配对二维码仅限官方 ChatGPT 手机应用。",
   };
   if (!cred.loggedIn) {
     return {...account, ok: true, items: [], error: ""};
   }
-  const cleanBase = accountServiceBase(baseUrl || "https://chatgpt.com", ["https://chatgpt.com"]);
+  const cleanBase = accountServiceBase(baseUrl, ["https://chatgpt.com"]);
   const headers = {
     "Authorization": `Bearer ${cred.accessToken}`,
     "Accept": "application/json",
-    "User-Agent": "codex-cli/0.177.3",
     ...(cred.accountId ? {"ChatGPT-Account-Id": cred.accountId} : {}),
   };
-  const urls = [
-    `${cleanBase}/backend-api/wham/remote/control/environments`,
-    `${cleanBase}/backend-api/wham/environments`,
-  ];
-  let lastErr = "";
-  for (const url of urls) {
-    try {
-      const res = await fetchJsonWithTimeout(url, {method: "GET", headers}, {timeoutMs, fetchImpl});
-      if (res.ok && res.json) {
-        const rawList = Array.isArray(res.json)
-          ? res.json
-          : (Array.isArray(res.json.environments) ? res.json.environments
-            : (Array.isArray(res.json.items) ? res.json.items
-              : (Array.isArray(res.json.data) ? res.json.data : [])));
-        const items = rawList.map((e, idx) => {
-          const id = String(e?.environment_id || e?.server_id || e?.id || `codex-env-${idx}`).trim();
-          const wsUrl = String(e?.websocket_url || e?.ws_url || "").trim();
-          const title = String(e?.server_name || e?.label || e?.name || e?.hostname || id).trim();
-          const status = String(e?.status || e?.connection_status || (e?.online ? "online" : "enrolled")).trim();
-          const updatedAtMs = Date.parse(String(e?.updated_at || e?.last_seen_at || "")) || 0;
-          return {
-            id,
-            engine: "codex",
-            kind: /^wss?:\/\//i.test(wsUrl) ? "codex_ws" : "codex_remote_control",
-            title,
-            machineName: String(e?.hostname || e?.server_name || "").trim(),
-            status,
-            isRemoteControl: true,
-            connectable: /^wss?:\/\//i.test(wsUrl),
-            wsUrl,
+  const items = new Map();
+  const partial = error => ({...account, ok: false, items: Array.from(items.values()), error});
+  const deadline = Date.now() + Math.min(timeoutMs * 2, 15_000);
+  const seen = new Set();
+  let cursor = "";
+  // Only inventory remote-control hosts. Cloud task environments are not computers.
+  for (const prefix of ["wham", "codex"]) {
+    do {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return partial("刷新超时，已保留本次获取的电脑");
+      const url = new URL(`/backend-api/${prefix}/remote/control/environments`, cleanBase);
+      url.searchParams.set("limit", "100");
+      if (cursor) url.searchParams.set("cursor", cursor);
+      try {
+        const res = await fetchJsonWithTimeout(url.href, {method: "GET", headers},
+          {timeoutMs: Math.min(timeoutMs, remaining), fetchImpl});
+        if (res.status === 401) return {...account, ok: false, expired: true, error: "请重新登录 ChatGPT"};
+        if (res.status === 403) return {...account, ok: false, error: "请在 ChatGPT 确认设备验证和工作区远控权限"};
+        if (res.status === 404 && !cursor) break;
+        if (!res.ok) return partial(`读取 ChatGPT 电脑列表失败 · HTTP ${res.status}`);
+        const body = res.json;
+        const rows = [body?.items, body?.environments, body?.data, body].find(Array.isArray);
+        if (!rows) return partial("无法识别 ChatGPT 返回的电脑列表");
+        for (const e of rows) {
+          const id = String(e?.env_id || e?.environment_id || e?.server_id || e?.id || "").trim();
+          if (!id || items.has(id)) continue;
+          const machineName = String(e.host_name || e.hostname || e.server_name || "").trim();
+          const title = String(e.display_name || e.server_name || e.label || e.name || "").trim() || machineName || id;
+          const state = String(e.status || e.connection_status || "").trim().toLowerCase();
+          const offline = e.online === false || /^(offline|archived|disconnected|deleted|disabled)$/.test(state);
+          const status = offline ? "offline" : e.busy ? "busy" : state || (e.online ? "online" : "enrolled");
+          let wsUrl = String(e.websocket_url || e.ws_url || "").trim();
+          if (wsUrl) {
+            try { splitCodexAddress(wsUrl); } catch { wsUrl = ""; }
+          }
+          items.set(id, {
+            id, engine: "codex", kind: wsUrl ? "codex_ws" : "codex_remote_control", title, machineName, status,
+            isRemoteControl: true, connectable: !offline && Boolean(wsUrl), wsUrl,
             webUrl: "https://chatgpt.com/codex",
-            updatedAtMs,
-          };
-        });
-        return {...account, ok: true, items, error: ""};
+            updatedAtMs: Date.parse(String(e.updated_at || e.last_seen_at || "")) || 0,
+          });
+        }
+        cursor = String(body?.cursor || body?.next_cursor || "").trim();
+        if (!cursor) return {...account, ok: true, items: Array.from(items.values()), error: ""};
+        if (seen.has(cursor) || seen.size >= 9) return partial("电脑列表未完整返回，请在 ChatGPT 查看");
+        seen.add(cursor);
+      } catch (err) {
+        return partial(err?.name === "AbortError" ? "刷新电脑列表超时" : "无法读取 ChatGPT 电脑列表，请检查网络");
       }
-      if (res.status === 401 || res.status === 403) {
-        return {...account, ok: false, items: [], error: `ChatGPT 授权已失效，请在 Codex 设置中重新登录 · HTTP ${res.status}`};
-      }
-      lastErr = `HTTP ${res.status}`;
-    } catch (err) {
-      lastErr = err?.name === "AbortError" ? "请求超时" : (err?.message || String(err));
-    }
+    } while (cursor);
   }
-  return {...account, ok: false, items: [], error: lastErr || "获取 Codex 远控环境失败"};
+  return partial("此账号暂未提供电脑列表，请在 ChatGPT 查看");
+}
+
+function normalizeAntigravityInstanceStatus(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || s === "unknown" || s === "instance_status_unspecified") return "unknown";
+  if (s === "online" || s === "connected" || s === "instance_status_connected") return "online";
+  if (s === "idle" || s === "instance_status_idle") return "idle";
+  if (s === "busy" || s === "running" || s === "instance_status_busy" || s === "instance_status_running") return "busy";
+  if (s === "offline" || s === "disconnected" || s === "instance_status_disconnected") return "offline";
+  return s;
 }
 
 /** 复用已登录 Google 账号自动发现同账号下注册的 Antigravity 桌面远控实例（Boq ApiService/ListInstances）。 */
 export async function discoverAntigravityDesktopInstances({
   home = DEFAULT_HOME,
   baseUrls = [
-    ...(process.env.ANTIGRAVITY_REMOTE_CONTROL_PROXY_URL ? [process.env.ANTIGRAVITY_REMOTE_CONTROL_PROXY_URL] : []),
+    "https://antigravity.google.com",
     "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
   ],
@@ -353,8 +373,8 @@ export async function discoverAntigravityDesktopInstances({
     email: cred.email,
     plan: "",
     expired: cred.expired,
-    setupCommand: "agy remote-control start --name MyPC",
-    setupHint: "在电脑运行 agy remote-control start 注册同 Google 账号远控实例，然后点「打开远控页」进入 antigravity.google.com 即可连接；或用 SSH 主机快连桌面 agy",
+    setupCommand: "agy remote-control start",
+    setupHint: "在电脑端登录同一 Google 账号，启动远控后打开官方网页。应用内直连请使用 SSH。",
   };
   if (!cred.loggedIn) {
     return {...account, ok: true, items: [], error: ""};
@@ -364,14 +384,22 @@ export async function discoverAntigravityDesktopInstances({
     "Content-Type": "application/json",
     "Accept": "application/json",
   };
+  const allowedOrigins = [
+    "https://antigravity.google.com",
+    "https://daily-cloudcode-pa.googleapis.com",
+    "https://cloudcode-pa.googleapis.com",
+  ];
   let lastErr = "";
   let sawNotFoundOnly = false;
   for (const rawBase of (Array.isArray(baseUrls) ? baseUrls : [baseUrls])) {
     if (!rawBase) continue;
     try {
-      const cleanBase = accountServiceBase(rawBase, ["https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com"]);
+      const cleanBase = accountServiceBase(rawBase, allowedOrigins);
+      const endpointUrl = cleanBase === "https://antigravity.google.com"
+        ? `${cleanBase}/$rpc/devtools_jetski_boq_api_proto.ApiService/ListInstances`
+        : `${cleanBase}/v1internal:listInstances`;
       const res = await fetchJsonWithTimeout(
-        `${cleanBase}/v1internal:listInstances`,
+        endpointUrl,
         {method: "POST", headers, body: "{}"},
         {timeoutMs, fetchImpl},
       );
@@ -380,29 +408,29 @@ export async function discoverAntigravityDesktopInstances({
           ? res.json.instances
           : (Array.isArray(res.json.instanceDetails) ? res.json.instanceDetails : []);
         const items = rawList.map((inst, idx) => {
-          const uuid = String(inst?.uuid || inst?.instanceId || inst?.id || `agy-inst-${idx}`).trim();
+          const rawUuid = String(inst?.uuid || inst?.instanceId || inst?.id || "").trim();
+          const uuid = rawUuid || `agy-inst-${idx}`;
           const meta = inst?.metadata || {};
-          const title = String(meta.instanceName || meta.hostname || meta.displayName || inst?.name || uuid).trim();
-          const status = String(inst?.status || "ONLINE").trim();
+          const title = String(meta.name || meta.instanceName || meta.hostname || meta.displayName || inst?.name || uuid).trim();
+          const status = normalizeAntigravityInstanceStatus(inst?.status);
           const updatedAtMs = Date.parse(String(inst?.statusLastUpdatedAt || inst?.updatedAt || "")) || 0;
           return {
             id: uuid,
             engine: "antigravity",
             kind: "antigravity_remote_control",
             title,
-            machineName: String(meta.hostname || meta.instanceName || "").trim(),
+            machineName: String(meta.hostname || meta.instanceName || meta.name || "").trim(),
             status,
             isRemoteControl: true,
             connectable: false,
-            webUrl: "https://antigravity.google.com",
+            webUrl: rawUuid ? `https://antigravity.google.com/r/${encodeURIComponent(rawUuid)}` : "https://antigravity.google.com",
             updatedAtMs,
           };
         });
         return {...account, ok: true, items, error: ""};
       }
-      if (res.status === 401 || res.status === 403) {
-        return {...account, ok: false, items: [], error: `Google 授权已失效，请在 Antigravity 设置中重新登录 · HTTP ${res.status}`};
-      }
+      if (res.status === 401) return {...account, ok: false, expired: true, error: "请重新登录 Antigravity"};
+      if (res.status === 403) return {...account, ok: false, error: "请在官方控制台确认 Google 账号的远控权限"};
       if (res.status === 404) {
         sawNotFoundOnly = true;
         continue;
@@ -423,23 +451,24 @@ export async function discoverAntigravityDesktopInstances({
 
 /** 并行发现三大桌面端同账号在线会话/实例。 */
 export async function discoverDesktopTargets(opts = {}) {
+  const perAttempt = opts.timeoutMs ?? 5_500;
   const [claude, codex, antigravity] = await Promise.all([
     discoverClaudeDesktopSessions({
       home: opts.home,
       baseUrl: opts.claudeBaseUrl,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: perAttempt,
       fetchImpl: opts.fetchImpl,
     }),
     discoverCodexDesktopEnvironments({
       home: opts.home,
       baseUrl: opts.codexBaseUrl,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: perAttempt,
       fetchImpl: opts.fetchImpl,
     }),
     discoverAntigravityDesktopInstances({
       home: opts.home,
       baseUrls: opts.antigravityBaseUrls,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: perAttempt,
       fetchImpl: opts.fetchImpl,
     }),
   ]);
@@ -454,7 +483,7 @@ export async function discoverDesktopTargets(opts = {}) {
  * 统一解析桌面端二维码、链接或配对文本（手机扫码 -> 电脑桌面端）：
  * 1) Claude Code Remote QR: https://claude.ai/code/cse_* | session_* | ?session=...
  * 2) Codex WebSocket QR: ws://host:port | wss://host:port（支持 ?token= / #token= 自动提取 Bearer Token）
- * 3) Codex ChatGPT / 配对码: https://chatgpt.com/codex... 或手动配对码
+ * 3) Codex ChatGPT / 配对码: https://chatgpt.com/codex... 或配对 JSON
  * 4) Antigravity Remote / DesktopHost: https://antigravity.google.com/... 或 ECDSA P-256 PEM 公钥 / antigravity://pair
  * 5) SSH URI: ssh://user@host:port/remoteCwd?engine=codex|claude|antigravity
  * 6) PurrCat JSON 远端端点或 PC Agent 识别
@@ -469,7 +498,23 @@ export function officialWebService(raw) {
   if (!/^(?:\/[A-Za-z0-9._~-]*)*$/.test(pathname) || pathname.split("/").some(p => p === "." || p === "..")) return null;
   if (url.hostname === "claude.ai" && /^\/code(?:\/|$)/.test(pathname)) return "claude";
   if (["chatgpt.com", "www.chatgpt.com"].includes(url.hostname) && /^\/codex(?:\/|$)/.test(pathname)) return "codex";
-  return url.hostname === "antigravity.google.com" && ["", "/", "/pair", "/pair/"].includes(pathname) ? "antigravity" : null;
+  if (url.hostname === "antigravity.google.com") {
+    return ["", "/", "/pair", "/pair/", "/remote", "/remote/"].includes(pathname)
+      || pathname.startsWith("/remote/")
+      || pathname.startsWith("/r/")
+      ? "antigravity"
+      : null;
+  }
+  return null;
+}
+
+function codexPairingAction(code) {
+  if (typeof code !== "string" || !/^[A-Za-z0-9._~+/=-]{1,2048}$/.test(code)) throw new Error("Codex 配对码无效");
+  return {
+    ok: true, action: "open_web", engine: "codex", label: "配对 ChatGPT 设备",
+    webUrl: "https://chatgpt.com/codex/pair?pairing_code=" + encodeURIComponent(code),
+    detail: "此二维码仅限官方 ChatGPT 手机应用配对，网页登录无法回传到本应用。如需在本应用内直接对话，请使用 WebSocket 或 SSH 直连电脑。",
+  };
 }
 
 export function parseRemoteQrPayload(rawInput) {
@@ -481,7 +526,14 @@ export function parseRemoteQrPayload(rawInput) {
     let obj;
     try { obj = JSON.parse(raw); } catch { obj = null; }
     if (obj && typeof obj === "object") {
-      if (obj.transport && ["usb", "lan", "ssh", "relay"].includes(String(obj.transport)) && obj.token && !obj.kind) {
+      if (Object.hasOwn(obj, "pairingCode")) {
+        const expires = Number(obj.expiresAt);
+        if (obj.expiresAt != null && (!Number.isFinite(expires) || (expires < 1e12 ? expires * 1000 : expires) <= Date.now())) {
+          throw new Error("Codex 配对码已过期，请在电脑上重新生成");
+        }
+        return codexPairingAction(obj.pairingCode);
+      }
+      if (obj.transport && ["usb", "lan", "ssh", "relay", "public"].includes(String(obj.transport)) && obj.token && !obj.kind) {
         return {
           ok: true,
           action: "pc_agent_hint",
@@ -496,6 +548,9 @@ export function parseRemoteQrPayload(rawInput) {
         const engine = kind.startsWith("codex_") ? "codex"
           : kind.startsWith("claude_") ? "claude"
           : "antigravity";
+        const ws = kind === "codex_ws" ? splitCodexAddress(obj.url) : null;
+        const token = String(obj.bearerToken || obj.token || "").trim();
+        if (ws?.bearerToken && token && token !== ws.bearerToken) throw new Error("地址与输入的令牌不一致");
         const pubKey = String(obj.desktopHostPubKey || obj.pubKey || obj.publicKey || "").trim();
         return {
           ok: true,
@@ -505,20 +560,27 @@ export function parseRemoteQrPayload(rawInput) {
           endpoint: {
             engine,
             kind,
-            name: String(obj.name || obj.title || obj.sshHost || obj.url || kind).trim().slice(0, 80),
-            url: String(obj.url || "").trim(),
+            name: String(obj.name || obj.title || obj.sshHost || (ws && new URL(ws.url).host) || kind).trim().slice(0, 80),
+            url: ws?.url || String(obj.url || "").trim(),
             socketPath: String(obj.socketPath || "").trim(),
             sshHost: String(obj.sshHost || obj.host || "").trim(),
             sshUser: String(obj.sshUser || obj.user || "").trim(),
-            sshPort: Number(obj.sshPort || obj.port || 22) || 22,
+            sshPort: (() => {
+              if (!kind.endsWith("_ssh")) return 22;
+              const rawPort = obj.sshPort !== undefined && obj.sshPort !== null ? obj.sshPort
+                : (obj.port !== undefined && obj.port !== null ? obj.port : 22);
+              const parsed = typeof rawPort === "number" ? rawPort : Number(String(rawPort).trim());
+              if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) throw new Error("SSH 端口无效");
+              return parsed;
+            })(),
             remoteCwd: String(obj.remoteCwd || obj.cwd || "").trim(),
             remoteBinary: String(obj.remoteBinary || "").trim(),
             sessionId: String(obj.sessionId || "").trim(),
-            bearerToken: String(obj.bearerToken || obj.token || "").trim(),
+            bearerToken: token || ws?.bearerToken || "",
             accountAuth: obj.accountAuth === true || (!obj.bearerToken && !obj.token && kind === "claude_ccr"),
             desktopHostPubKey: pubKey,
             ...(pubKey ? {desktopHostFingerprint: computeDesktopHostShortFingerprint(pubKey)} : {}),
-            localOnlyGuard: obj.localOnlyGuard !== false,
+            localOnlyGuard: true,
           },
         };
       }
@@ -575,17 +637,7 @@ export function parseRemoteQrPayload(rawInput) {
   // 4. Codex WebSocket直连 URL (ws:// 或 wss://，自动剥离并保存 ?token= / #token=)
   if (/^wss?:\/\//i.test(raw)) {
     const parsed = new URL(raw);
-    const qToken = parsed.searchParams.get("token") || parsed.searchParams.get("auth") || "";
-    let fragToken = "";
-    if (parsed.hash && parsed.hash.includes("token=")) {
-      const m = parsed.hash.match(/token=([^&]+)/);
-      if (m) fragToken = decodeURIComponent(m[1]);
-    }
-    const bearerToken = (qToken || fragToken).trim();
-    parsed.searchParams.delete("token");
-    parsed.searchParams.delete("auth");
-    if (fragToken) parsed.hash = "";
-    const cleanUrl = parsed.toString().replace(/\/$/, "");
+    const {url: cleanUrl, bearerToken} = splitCodexAddress(raw);
     const hostLabel = parsed.host || cleanUrl;
     return {
       ok: true,
@@ -607,7 +659,8 @@ export function parseRemoteQrPayload(rawInput) {
   if (/^ssh:\/\//i.test(raw)) {
     const parsed = new URL(raw);
     const engParam = String(parsed.searchParams.get("engine") || "codex").trim().toLowerCase();
-    const engine = ["codex", "claude", "antigravity"].includes(engParam) ? engParam : "codex";
+    if (!["codex", "claude", "antigravity"].includes(engParam) || parsed.password || !parsed.hostname || parsed.port === "0") throw new Error("SSH 地址或引擎无效");
+    const engine = engParam;
     const kind = `${engine}_ssh`;
     const sshHost = parsed.hostname;
     const sshUser = decodeURIComponent(parsed.username || "");
@@ -669,15 +722,21 @@ export function parseRemoteQrPayload(rawInput) {
     };
   }
 
-  // 7. Codex ChatGPT 远控链接或手动配对码
+  // 7. Codex ChatGPT 远控链接或配对二维码
   if (service === "codex") {
+    const url = new URL(raw);
+    if (/^\/codex\/pair\/?$/.test(url.pathname)) {
+      const entries = [...url.searchParams];
+      if (entries.length !== 1 || entries[0][0] !== "pairing_code" || raw.includes("#")) throw new Error("Codex 配对链接无效");
+      return codexPairingAction(entries[0][1]);
+    }
     return {
       ok: true,
       action: "open_web",
       engine: "codex",
       label: "ChatGPT Codex 远控",
       webUrl: raw,
-      detail: "已识别 ChatGPT Codex 远控链接，可直接在浏览器打开；若需在 PurrCat 对话内直连桌面，请在电脑端启动 codex app-server --listen ws://0.0.0.0:4500 或使用 SSH 连接。",
+      detail: "请在 ChatGPT 中选择已配对的电脑。",
     };
   }
 

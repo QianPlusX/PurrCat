@@ -3,6 +3,7 @@ import {constants, createReadStream} from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import {createInterface} from "node:readline";
+import {assertPathAccess} from "./security-policy.mjs";
 
 const DEFAULT_CHECKPOINT_MAX_PER_SESSION = 30;
 const DEFAULT_CHECKPOINT_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
@@ -277,6 +278,8 @@ export async function resolveSafeHomePath(rawPath, {
   cwd = "",
   allowedRoot = "",
   allowMissing = false,
+  enforcePolicyLeaves = false,
+  accessMode = "read",
 } = {}) {
   if (typeof rawPath !== "string" || !rawPath.trim()) throw new Error("文件路径不能为空");
   if (rawPath.includes("\0")) throw new Error("文件路径包含非法 NUL 字符");
@@ -296,7 +299,14 @@ export async function resolveSafeHomePath(rawPath, {
       if (real !== realRoot && !real.startsWith(realRootPrefix)) {
         throw new Error(`符号链接指向工作目录之外，已拒绝访问 · ${rawPath}`);
       }
-      return path.join(real, path.relative(ancestor, resolved));
+      const finalPath = path.join(real, path.relative(ancestor, resolved));
+      if (enforcePolicyLeaves) {
+        assertPathAccess(resolved, accessMode, {homeDir: rootDir, allowedRoot: rootDir});
+        if (finalPath !== resolved) {
+          assertPathAccess(finalPath, accessMode, {homeDir: realRoot, allowedRoot: realRoot});
+        }
+      }
+      return finalPath;
     } catch (error) {
       if (!allowMissing || error.code !== "ENOENT") throw error;
       const entry = await fs.lstat(ancestor).catch(cause => {
@@ -618,7 +628,7 @@ function formatNumberedLines(lines, startLine) {
 }
 
 /**
- * 统一安全读取（供 ACP `fs/read_text_file` 与 Agent `solbraid_file_read` 共用）：
+ * 统一安全读取（供 ACP `fs/read_text_file` 与 Agent `galiais_file_read` 共用）：
  * - 8KB 头部魔数与二进制拦截；
  * - 自动识别 UTF-8 / UTF-8 BOM / GB18030(GBK) / UTF-16 LE·BE 及 CRLF/LF；
  * - UTF-8 大文件全程流式按行读取（>20MB 未传 limit 自动软限 500 行），零 OOM；
@@ -1020,7 +1030,7 @@ export async function revertFileCheckpoint({
 
 async function writeBufferAtomic(resolvedTarget, buf, mode) {
   await fs.mkdir(path.dirname(resolvedTarget), {recursive: true});
-  const tmpName = `.${path.basename(resolvedTarget)}.solbraid.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const tmpName = `.${path.basename(resolvedTarget)}.galiais.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const tmpPath = path.join(path.dirname(resolvedTarget), tmpName);
   const fh = await fs.open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
   try {
@@ -1226,7 +1236,7 @@ async function streamPatchLargeLineRange(resolvedTarget, {
   encoding,
 }) {
   const nlSeq = lineEnding === "CRLF" ? "\r\n" : "\n";
-  const tmpName = `.${path.basename(resolvedTarget)}.solbraid.patch.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const tmpName = `.${path.basename(resolvedTarget)}.galiais.patch.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const tmpPath = path.join(path.dirname(resolvedTarget), tmpName);
   const input = await fs.open(resolvedTarget, "r");
   let out;
@@ -1333,7 +1343,7 @@ async function streamPatchLargeLineRange(resolvedTarget, {
 }
 
 /**
- * 精准局部编辑文件（供 Agent `solbraid_file_edit` 与运行时工具共用）：
+ * 精准局部编辑文件（供 Agent `galiais_file_edit` 与运行时工具共用）：
  * - 支持多段原子替换 `edits: [{oldText, newText, replaceAll?}]`（或单段 `oldText`/`newText`）与行号区间替换 `startLine..endLine`；
  * - 支持 `expectedSha256` 乐观锁并发防踩踏；
  * - 完整保留原编码/BOM（含 GB18030/UTF-16）、原换行符（CRLF/LF）、文件尾换行、POSIX 权限与软链；

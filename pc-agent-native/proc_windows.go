@@ -88,6 +88,14 @@ func isProcessAlive(pid int) bool {
 	return r != 0 && code == winStillActive
 }
 
+func childProcessExited(pid int) bool {
+	return !isProcessAlive(pid)
+}
+
+func stopOwnLegacyAgentProcesses() []int {
+	return nil
+}
+
 func terminateProcessByPID(pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("无效 PID: %d", pid)
@@ -148,10 +156,18 @@ func openDirectoryInShell(dir string) {
 }
 
 func openURLInBrowser(rawURL string) {
+	_ = openURLInBrowserErr(rawURL)
+}
+
+func openURLInBrowserErr(rawURL string) error {
 	if rawURL == "" {
-		return
+		return fmt.Errorf("empty URL")
 	}
 	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", rawURL)
 	configureHiddenCmd(cmd)
-	_ = cmd.Start()
+	return cmd.Start()
+}
+
+func showDesktopErrorAlert(title, body string) {
+	_ = sendDesktopNotification(title, body)
 }

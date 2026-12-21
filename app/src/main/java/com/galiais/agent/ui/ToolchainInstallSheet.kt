@@ -252,7 +252,7 @@ internal fun ToolchainInstallSheet(
             }
 
             if (tc.id == "android-sdk" && tcSnap.arch == "arm64") {
-                Text("Google 的 NDK、CMake 和 Platform-Tools Linux 包仅支持 x86_64，未提供可在本机执行的 ARM64 版本。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                Text("Google 官方 NDK / CMake / Platform-Tools 仅提供 x86_64 包，无 ARM64 本机版", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
             SettingsToggleRow(
                 title = if (tc.id == "android-sdk") "标记为常用 API，保留项目 compileSdk" else "安装后设为默认版本",

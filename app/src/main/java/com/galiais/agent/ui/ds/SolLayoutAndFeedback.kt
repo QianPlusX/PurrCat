@@ -69,7 +69,7 @@ import com.galiais.agent.ui.Hairline
 import com.galiais.agent.ui.LocalReducedMotion
 import com.galiais.agent.ui.rememberAmbientAnimationActive
 import com.galiais.agent.ui.rememberAmbientElapsedMsState
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 
 /** 卡片、折叠、提示、进度与滚动。 */
 
@@ -200,7 +200,7 @@ fun SolDisclosure(
 ) {
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val dur = SolMotionTokens.resolveDuration(SolMotionTokens.EXPAND_MS, reducedMotion)
     val expandedAngle = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -90f else 90f
     val chevronAngle = animateFloatAsState(

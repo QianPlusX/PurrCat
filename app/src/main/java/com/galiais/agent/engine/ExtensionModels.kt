@@ -464,6 +464,7 @@ data class HostPluginUiSlot(
     val pluginId: String,
     val id: String,
     val slot: String, // 21 slots: nav.tab, global.overlay, *.replace, home/chat/files/ssh/terminal/settings/studio.*
+    val priority: Int = 0,
     val label: String = "",
     val description: String = "",
     val badge: String = "",
@@ -492,6 +493,7 @@ data class HostPluginUiSlot(
             pluginId = obj.optString("pluginId", fallbackPluginId),
             id = obj.optString("id"),
             slot = obj.optString("slot"),
+            priority = obj.optInt("priority", 0),
             label = obj.optString("label"),
             description = obj.optString("description"),
             badge = obj.optString("badge"),
@@ -516,6 +518,7 @@ data class HostPluginTranslator(
     val name: String,
     val description: String = "",
     val baseProtocol: String = "openai_chat",
+    val streaming: Boolean = false,
 ) {
     companion object {
         fun fromJson(obj: JSONObject, fallbackPluginId: String = "") = HostPluginTranslator(
@@ -524,6 +527,7 @@ data class HostPluginTranslator(
             name = obj.optString("name", obj.optString("id")),
             description = obj.optString("description"),
             baseProtocol = obj.optString("baseProtocol", "openai_chat"),
+            streaming = obj.optBoolean("streaming", false),
         )
     }
 }
@@ -536,16 +540,60 @@ data class HostPluginSduiPayload(
     val subtitle: String = "",
     val nodes: List<JSONObject> = emptyList(),
     val hidden: Boolean = false,
+    val refreshIntervalMs: Int = 0,
+    val contentSignature: String = "",
 ) {
+    /** 结构化内容相等判断：规避 org.json.JSONObject 引用相等导致的无变化重组。 */
+    fun hasSameContentAs(other: HostPluginSduiPayload?): Boolean {
+        if (other == null) return false
+        if (this === other) return true
+        if (contentSignature.isNotEmpty() && other.contentSignature.isNotEmpty()) {
+            return contentSignature == other.contentSignature
+        }
+        return pluginId == other.pluginId &&
+            surfaceId == other.surfaceId &&
+            title == other.title &&
+            subtitle == other.subtitle &&
+            hidden == other.hidden &&
+            refreshIntervalMs == other.refreshIntervalMs &&
+            nodes.size == other.nodes.size &&
+            nodes.indices.all { nodes[it].toString() == other.nodes[it].toString() }
+    }
+
     companion object {
-        fun fromJson(obj: JSONObject) = HostPluginSduiPayload(
-            pluginId = obj.optString("pluginId"),
-            surfaceId = obj.optString("surfaceId", obj.optString("slotId")),
-            title = obj.optString("title"),
-            subtitle = obj.optString("subtitle"),
-            nodes = obj.arr("nodes").objects(),
-            hidden = obj.optBoolean("hidden", false),
-        )
+        internal fun clampRefreshIntervalMs(raw: Int): Int =
+            if (raw > 0) raw.coerceIn(1_000, 60_000) else 0
+
+        fun fromJson(obj: JSONObject): HostPluginSduiPayload {
+            val pluginId = obj.optString("pluginId")
+            val surfaceId = obj.optString("surfaceId", obj.optString("slotId"))
+            val title = obj.optString("title")
+            val subtitle = obj.optString("subtitle")
+            val nodes = obj.arr("nodes").objects()
+            val hidden = obj.optBoolean("hidden", false)
+            val refreshIntervalMs = clampRefreshIntervalMs(obj.optInt("refreshIntervalMs", 0))
+            val sig = buildString {
+                append(pluginId).append('\u001F')
+                append(surfaceId).append('\u001F')
+                append(title).append('\u001F')
+                append(subtitle).append('\u001F')
+                append(hidden).append('\u001F')
+                append(refreshIntervalMs)
+                for (n in nodes) {
+                    append('\u001E').append(n.toString())
+                }
+            }
+            return HostPluginSduiPayload(
+                pluginId = pluginId,
+                surfaceId = surfaceId,
+                title = title,
+                subtitle = subtitle,
+                nodes = nodes,
+                hidden = hidden,
+                refreshIntervalMs = refreshIntervalMs,
+                contentSignature = sig,
+            )
+        }
     }
 }
 
@@ -577,9 +625,14 @@ data class HostPluginInfo(
     val translators: List<HostPluginTranslator> = emptyList(),
     val services: List<String> = emptyList(),
     val recentLogs: List<HostPluginLog> = emptyList(),
+    val entrypoint: String? = null,
+    val configuredCapabilities: List<String> = grantedCapabilities,
+    val unsupportedCapabilities: List<String> = emptyList(),
+    val allowedDomains: List<String> = emptyList(),
 ) {
     val isCore: Boolean get() = kind == "core"
     val isWorkerIsolated: Boolean get() = executionTier == "worker-isolated"
+    val isProcessIsolated: Boolean get() = executionTier == "process-isolated"
     val isRemovable: Boolean get() = (kind == "local" || kind == "community") && !overriddenBuiltin
 
     companion object {
@@ -606,6 +659,12 @@ data class HostPluginInfo(
                 requiredCapabilities = caps?.arr("required")?.strings().orEmpty(),
                 optionalCapabilities = caps?.arr("optional")?.strings().orEmpty(),
                 grantedCapabilities = obj.arr("grantedCapabilities").strings(),
+                configuredCapabilities = (obj.optJSONArray("configuredCapabilities") ?: obj.arr("grantedCapabilities")).strings(),
+                unsupportedCapabilities = obj.arr("unsupportedCapabilities").strings(),
+                allowedDomains = obj.arr("allowedDomains").strings(),
+                entrypoint = obj.str("entrypoint")?.takeIf {
+                    it.isNotBlank() && !it.startsWith("/") && it.split('/').none { part -> part == ".." }
+                },
                 settingsFields = fields,
                 settingsValues = settingsObj,
                 commands = obj.arr("commands").objects().map { c ->
@@ -656,6 +715,7 @@ data class HostAgentDriver(
     val executable: Boolean = false,
     val description: String = "",
     val pluginId: String = "",
+    val botBinding: String? = null,
 )
 
 @Immutable
@@ -674,16 +734,31 @@ data class HostPluginSnapshot(
     val uiSlots: List<HostPluginUiSlot> = emptyList(),
     val composerActions: List<HostPluginComposerAction> = emptyList(),
     val plugins: List<HostPluginInfo> = emptyList(),
+    val stateError: String? = null,
 ) {
     val corePlugins: List<HostPluginInfo> = plugins.filter { it.isCore }
     val extensionPlugins: List<HostPluginInfo> = plugins.filterNot { it.isCore }
     val activeCount: Int = plugins.count { it.status == "active" }
+
+    val botDrivers: List<HostAgentDriver> = if (safeMode) emptyList() else drivers.filter { driver ->
+        driver.executable && !driver.builtin && driver.botBinding?.substringBefore(':') == driver.pluginId &&
+            driver.botBinding.substringAfter(':', "").matches(Regex("[0-9a-f]{64}")) &&
+            AgentCatalog.find(driver.id) == null && !AgentCatalog.isClonedProfile(driver.id) &&
+            plugins.any {
+                val extraCaps = (it.grantedCapabilities - hostPluginBaseGrants).toSet()
+                it.id == driver.pluginId && it.enabled && it.status == "active" &&
+                    it.executionTier == "process-isolated" &&
+                    "agent.driver" in extraCaps && "bot.driver" in extraCaps &&
+                    extraCaps.all { c -> c in setOf("agent.driver", "bot.driver", "llm.invoke") }
+            }
+    }
 
     companion object {
         fun fromJson(obj: JSONObject): HostPluginSnapshot = HostPluginSnapshot(
             generationId = obj.optString("generationId"),
             generationSeq = obj.optInt("generationSeq", 0),
             safeMode = obj.optBoolean("safeMode", false),
+            stateError = obj.str("stateError"),
             hasLastKnownGood = obj.optBoolean("hasLastKnownGood", false),
             agentControlAvailable = obj.optBoolean("agentControlAvailable", false),
             executionTier = obj.optJSONObject("hostDescriptor")?.optString("executionTier", "trusted-in-process") ?: "trusted-in-process",
@@ -698,6 +773,7 @@ data class HostPluginSnapshot(
                     executable = d.optBoolean("executable", false),
                     description = d.optString("description"),
                     pluginId = d.optString("pluginId"),
+                    botBinding = d.str("botBinding"),
                 )
             }.filter { it.id.isNotBlank() },
             translators = obj.arr("translators").objects().map { t ->
@@ -726,3 +802,320 @@ data class HostPluginCommandResult(
     val artifactKind: String = "html",
     val content: String = "",
 )
+
+// ── 记忆系统、离线做梦与技能结晶运行态 DTO（对接 memory-store / memory-dream / skill-crystallize） ──
+
+enum class MemoryDecayBand(val wire: String) {
+    STRONG("strong"),
+    FADING("fading"),
+    FADED("faded");
+
+    companion object {
+        fun fromWire(raw: String?): MemoryDecayBand = when (raw?.trim()?.lowercase()) {
+            "faded" -> FADED
+            "fading" -> FADING
+            "strong" -> STRONG
+            else -> STRONG
+        }
+
+        fun fromDaysUntil(daysUntil: Double?): MemoryDecayBand = when {
+            daysUntil == null -> STRONG
+            !daysUntil.isFinite() || daysUntil <= 0.0 -> FADED
+            daysUntil <= 7.0 -> FADING
+            else -> STRONG
+        }
+    }
+}
+
+private fun JSONObject.firstNonBlankStr(vararg keys: String): String? {
+    for (k in keys) {
+        val v = str(k)?.trim()
+        if (!v.isNullOrEmpty()) return v
+    }
+    return null
+}
+
+private fun JSONObject.optNullableDouble(vararg keys: String): Double? {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) {
+            val v = optDouble(k, Double.NaN)
+            if (v.isFinite()) return v
+        }
+    }
+    return null
+}
+
+private fun JSONObject.optNullableLong(vararg keys: String): Long? {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) return optLong(k)
+    }
+    return null
+}
+
+private fun JSONObject.optFirstInt(default: Int, vararg keys: String): Int {
+    for (k in keys) if (has(k) && !isNull(k)) return optInt(k, default)
+    return default
+}
+
+private fun JSONObject.optFirstLong(default: Long, vararg keys: String): Long {
+    for (k in keys) if (has(k) && !isNull(k)) return optLong(k, default)
+    return default
+}
+
+private fun JSONObject.optFirstBool(default: Boolean, vararg keys: String): Boolean {
+    for (k in keys) if (has(k) && !isNull(k)) return optBoolean(k, default)
+    return default
+}
+
+@Immutable
+data class PendingSkillCandidate(
+    val slug: String,
+    val name: String = slug,
+    val description: String = "",
+    val triggers: List<String> = emptyList(),
+    val source: String = "agent",
+    val kind: String = "new", // "new" | "update"
+    val target: String = slug,
+    val baseVersion: Int = 0,
+    val contentSha256: String = "",
+    val hasScripts: Boolean = false,
+    val scripts: List<String> = emptyList(),
+    val stagedAt: Long = 0L,
+    val content: String = "",
+    val integrityError: String? = null,
+) {
+    val isUpdate: Boolean get() = kind == "update"
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("slug", slug)
+        .put("name", name)
+        .put("description", description)
+        .put("triggers", JSONArray(triggers))
+        .put("source", source)
+        .put("kind", kind)
+        .put("target", target)
+        .put("base_version", baseVersion)
+        .put("content_sha256", contentSha256)
+        .put("has_scripts", hasScripts)
+        .put("scripts", JSONArray(scripts))
+        .put("staged_at", stagedAt)
+        .put("content", content)
+        .put("integrityError", integrityError ?: JSONObject.NULL)
+
+    companion object {
+        fun fromJson(obj: JSONObject): PendingSkillCandidate {
+            val slug = obj.firstNonBlankStr("slug") ?: throw IllegalArgumentException("PendingSkillCandidate requires slug")
+            val scripts = when (val rawScripts = obj.opt("scripts")) {
+                is JSONArray -> rawScripts.strings()
+                is JSONObject -> rawScripts.keys().asSequence().map { it.trim() }.filter { it.isNotEmpty() }.sorted().toList()
+                else -> emptyList()
+            }
+            return PendingSkillCandidate(
+                slug = slug,
+                name = obj.firstNonBlankStr("name") ?: slug,
+                description = obj.optString("description"),
+                triggers = obj.arr("triggers").strings(),
+                source = obj.firstNonBlankStr("source") ?: "agent",
+                kind = obj.firstNonBlankStr("kind") ?: "new",
+                target = obj.firstNonBlankStr("target") ?: slug,
+                baseVersion = obj.optFirstInt(0, "base_version", "baseVersion").coerceAtLeast(0),
+                contentSha256 = obj.firstNonBlankStr("content_sha256", "contentSha256") ?: "",
+                hasScripts = obj.optFirstBool(scripts.isNotEmpty(), "has_scripts", "hasScripts") || scripts.isNotEmpty(),
+                scripts = scripts,
+                stagedAt = obj.optFirstLong(0L, "staged_at", "stagedAt"),
+                content = obj.optString("content"),
+                integrityError = obj.str("integrityError"),
+            )
+        }
+
+        fun fromJsonList(arr: JSONArray?): List<PendingSkillCandidate> =
+            arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+    }
+}
+
+@Immutable
+data class SkillVersionSnapshot(
+    val version: Int,
+    val filename: String = "v$version-SKILL.md",
+    val path: String = "",
+    val sizeBytes: Long = 0L,
+    val mtimeMs: Long = 0L,
+    val sha256: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("version", version)
+        .put("filename", filename)
+        .put("path", path)
+        .put("sizeBytes", sizeBytes)
+        .put("mtimeMs", mtimeMs)
+        .put("sha256", sha256)
+
+    companion object {
+        fun fromJson(obj: JSONObject): SkillVersionSnapshot {
+            val ver = obj.optInt("version", 0)
+            require(ver > 0) { "SkillVersionSnapshot requires positive version" }
+            return SkillVersionSnapshot(
+                version = ver,
+                filename = obj.firstNonBlankStr("filename") ?: "v$ver-SKILL.md",
+                path = obj.optString("path"),
+                sizeBytes = obj.optFirstLong(0L, "sizeBytes", "size_bytes").coerceAtLeast(0L),
+                mtimeMs = obj.optFirstLong(0L, "mtimeMs", "mtime_ms"),
+                sha256 = obj.optString("sha256"),
+            )
+        }
+
+        fun fromJsonList(arr: JSONArray?): List<SkillVersionSnapshot> =
+            arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+
+        fun fromRpcResponse(raw: JSONObject): List<SkillVersionSnapshot> {
+            val arr = raw.optJSONArray("versions")
+                ?: raw.optJSONObject("versions")?.optJSONArray("versions")
+            return fromJsonList(arr)
+        }
+    }
+}
+
+@Immutable
+data class LessonItem(
+    val id: String,
+    val rule: String,
+    val negative: String = "",
+    val kind: String = "rule",
+    val scope: String = "global",
+    val applies: String = "on_topic",
+    val source: String = "agent_learn_add",
+    val importance: Double = 0.5,
+    val tags: List<String> = emptyList(),
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val daysToFade: Double? = null,
+    val decayBand: MemoryDecayBand = MemoryDecayBand.STRONG,
+) {
+    val isStandingRule: Boolean get() = applies == "always"
+    val isUserExplicit: Boolean get() = source == "user_explicit"
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("rule", rule)
+        .put("negative", negative)
+        .put("kind", kind)
+        .put("scope", scope)
+        .put("applies", applies)
+        .put("source", source)
+        .put("importance", importance)
+        .put("tags", JSONArray(tags))
+        .put("createdAt", createdAt)
+        .put("updatedAt", updatedAt)
+        .put("daysToFade", daysToFade ?: JSONObject.NULL)
+        .put("decayBand", decayBand.wire)
+
+    companion object {
+        fun fromJson(obj: JSONObject): LessonItem {
+            val id = obj.firstNonBlankStr("id") ?: throw IllegalArgumentException("LessonItem requires id")
+            val rule = obj.firstNonBlankStr("rule") ?: throw IllegalArgumentException("LessonItem requires rule")
+            val days = obj.optNullableDouble("daysToFade", "days_to_fade")
+            val rawBand = obj.firstNonBlankStr("decayBand", "decayState", "decay_band", "decay_state")
+            val band = if (rawBand != null) MemoryDecayBand.fromWire(rawBand) else MemoryDecayBand.fromDaysUntil(days)
+            val imp = (obj.optNullableDouble("importance") ?: 0.5).coerceIn(0.0, 1.0)
+            return LessonItem(
+                id = id,
+                rule = rule,
+                negative = obj.optString("negative"),
+                kind = obj.firstNonBlankStr("kind") ?: "rule",
+                scope = obj.firstNonBlankStr("scope") ?: "global",
+                applies = obj.firstNonBlankStr("applies") ?: "on_topic",
+                source = obj.firstNonBlankStr("source") ?: "agent_learn_add",
+                importance = imp,
+                tags = obj.arr("tags").strings(),
+                createdAt = obj.optFirstLong(0L, "createdAt", "created_at"),
+                updatedAt = obj.optFirstLong(0L, "updatedAt", "updated_at"),
+                daysToFade = days,
+                decayBand = band,
+            )
+        }
+
+        fun fromJsonList(arr: JSONArray?): List<LessonItem> =
+            arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+    }
+}
+
+@Immutable
+data class MemoryDreamProposal(
+    val id: String,
+    val kind: String, // "exact_copy" | "near_duplicate" | "work_state" | "numbered_family" | "legacy_tier" | "skillify" | "retire_unused"
+    val status: String = "pending", // "pending" | "approved" | "dismissed" | "stale"
+    val scope: String = "global",
+    val summary: String = "",
+    val sourceIds: List<String> = emptyList(),
+    val targetIds: List<String> = emptyList(),
+    val leaderId: String? = null,
+    val mergedText: String? = null,
+    val reason: String = "",
+    val staleReason: String? = null,
+    val createdAt: Long = 0L,
+    val resolvedAt: Long? = null,
+) {
+    val isPending: Boolean get() = status == "pending"
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("kind", kind)
+        .put("status", status)
+        .put("scope", scope)
+        .put("summary", summary)
+        .put("sourceIds", JSONArray(sourceIds))
+        .put("targetIds", JSONArray(targetIds))
+        .put("leaderId", leaderId ?: JSONObject.NULL)
+        .put("mergedText", mergedText ?: JSONObject.NULL)
+        .put("reason", reason)
+        .put("staleReason", staleReason ?: JSONObject.NULL)
+        .put("createdAt", createdAt)
+        .put("resolvedAt", resolvedAt ?: JSONObject.NULL)
+
+    companion object {
+        fun fromJson(obj: JSONObject): MemoryDreamProposal {
+            val id = obj.firstNonBlankStr("id") ?: throw IllegalArgumentException("MemoryDreamProposal requires id")
+            val kind = obj.firstNonBlankStr("kind") ?: throw IllegalArgumentException("MemoryDreamProposal requires kind")
+            return MemoryDreamProposal(
+                id = id,
+                kind = kind,
+                status = obj.firstNonBlankStr("status") ?: "pending",
+                scope = obj.firstNonBlankStr("scope") ?: "global",
+                summary = obj.optString("summary"),
+                sourceIds = (obj.optJSONArray("sourceIds") ?: obj.arr("source_ids")).strings(),
+                targetIds = (obj.optJSONArray("targetIds") ?: obj.arr("target_ids")).strings(),
+                leaderId = obj.str("leaderId") ?: obj.str("leader_id"),
+                mergedText = obj.str("mergedText") ?: obj.str("merged_text"),
+                reason = obj.optString("reason"),
+                staleReason = obj.str("staleReason") ?: obj.str("stale_reason"),
+                createdAt = obj.optFirstLong(0L, "createdAt", "created_at"),
+                resolvedAt = obj.optNullableLong("resolvedAt", "resolved_at"),
+            )
+        }
+
+        fun fromJsonList(arr: JSONArray?): List<MemoryDreamProposal> =
+            arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+    }
+}
+
+@Immutable
+data class MemoryDreamRunResult(
+    val ok: Boolean = true,
+    val skipped: Boolean = false,
+    val reason: String = "",
+    val proposalsAdded: Int = 0,
+    val proposals: List<MemoryDreamProposal> = emptyList(),
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): MemoryDreamRunResult {
+            val skipped = obj.optBoolean("skipped", false)
+            return MemoryDreamRunResult(
+                ok = obj.optBoolean("ok", !skipped),
+                skipped = skipped,
+                reason = obj.optString("reason", ""),
+                proposalsAdded = obj.optFirstInt(0, "proposalsAdded", "proposals_added").coerceAtLeast(0),
+                proposals = MemoryDreamProposal.fromJsonList(obj.optJSONArray("proposals")),
+            )
+        }
+    }
+}

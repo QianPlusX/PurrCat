@@ -19,7 +19,10 @@ import com.galiais.agent.ui.isFailedExecution
 import com.galiais.agent.ui.describeToolCall
 import com.galiais.agent.ui.extractTaskListMarker
 import com.galiais.agent.ui.groupIntoTurnBlocks
+import com.galiais.agent.ui.hasPendingTracePlan
+import com.galiais.agent.ui.isTracePlanActionable
 import com.galiais.agent.ui.parseFileLinkTarget
+import com.galiais.agent.ui.traceExpandedByDefault
 import org.commonmark.node.BulletList
 import org.commonmark.node.ListItem
 import org.commonmark.parser.Parser
@@ -258,6 +261,88 @@ class ChatInteractionSuiteTest {
     }
 
     @Test
+    fun `groupIntoTurnBlocks keeps mid-turn plans visual widgets answered questions and superseded replies in chronological trace order`() {
+        val midPlan = TimelineItem.Plan("p-mid", "# 移植蓝图\n1. 模块划分", title = "移植蓝图", requestFeedback = false, status = ItemStatus.COMPLETED)
+        val visualWidget = TimelineItem.ToolCall(
+            "tc-vis",
+            "show_widget",
+            """{"title":"架构图","html":"<div>chart</div>"}""",
+            "ok",
+            ItemStatus.COMPLETED,
+        )
+        val answeredQuestion = TimelineItem.AgentMessage(
+            id = "q-ans",
+            text = "请选择方案",
+            questions = listOf(com.galiais.agent.engine.Question("q_0", "", "请选择方案", listOf("A", "B"), allowOther = true, secret = false)),
+            questionAnswers = mapOf("q_0" to listOf("A")),
+        )
+        val supersededFinal = TimelineItem.AgentMessage("a-old", "阶段性结论", streaming = false, phase = "final_answer")
+        val laterEdit = TimelineItem.FileEdit("fe-after", listOf(com.galiais.agent.engine.FileDiff("hub-extensions.mjs", "update", "+code")), ItemStatus.COMPLETED)
+        val laterThought = TimelineItem.Reasoning("r-after", "继续验证回归", streaming = true)
+
+        val runningItems = listOf(
+            TimelineItem.UserMessage("u1", "多子 agent 落地"),
+            TimelineItem.Reasoning("r1", "整理蓝图"),
+            midPlan,
+            visualWidget,
+            answeredQuestion,
+            supersededFinal,
+            laterEdit,
+            laterThought,
+        )
+        // 运行中：中途计划产物、可视化组件、已回答异步提问、被后续步骤接管的旧 final_answer 全部留在 traceItems 原始时间位，绝不挂在底部
+        val runningBlock = groupIntoTurnBlocks(runningItems, emptyMap(), running = true).single()
+        assertTrue(runningBlock.planItems.isEmpty())
+        assertTrue(runningBlock.visualToolCalls.isEmpty())
+        assertTrue(runningBlock.questionMessages.isEmpty())
+        assertNull(runningBlock.finalMessage)
+        assertEquals(
+            listOf("r1", "p-mid", "tc-vis", "q-ans", "a-old", "fe-after", "r-after"),
+            runningBlock.traceItems.map { it.id },
+        )
+
+        // 运行中即使刚生成完计划产物（尚无后续步骤），非等待审批的普通产物也留在 traceItems 防止后续步骤到来时底部跳动
+        val justWrittenPlan = groupIntoTurnBlocks(runningItems.take(3), emptyMap(), running = true).single()
+        assertTrue(justWrittenPlan.planItems.isEmpty())
+        assertEquals(listOf("r1", "p-mid"), justWrittenPlan.traceItems.map { it.id })
+
+        // 运行中若是明确 requestFeedback=true 且末尾无后续步骤的待审批计划，仍应浮出供用户点击审批
+        val pendingApprovalPlan = midPlan.copy(id = "p-wait", requestFeedback = true, status = ItemStatus.RUNNING)
+        val awaitingBlock = groupIntoTurnBlocks(listOf(TimelineItem.UserMessage("u1", "先出方案"), pendingApprovalPlan), emptyMap(), running = true).single()
+        assertEquals(listOf("p-wait"), awaitingBlock.planItems.map { it.id })
+
+        // 轮次结束后：因中途计划/可视化/已答提问后都有编辑与思考，仍严格保持在 traceItems 原始顺序位
+        val completedItems = runningItems.dropLast(1) + listOf(
+            laterThought.copy(streaming = false),
+            TimelineItem.AgentMessage("a-final", "全部落地完成", streaming = false, phase = "final_answer"),
+        )
+        val doneBlock = groupIntoTurnBlocks(completedItems, emptyMap(), running = false).single()
+        assertTrue(doneBlock.planItems.isEmpty())
+        assertTrue(doneBlock.visualToolCalls.isEmpty())
+        assertTrue(doneBlock.questionMessages.isEmpty())
+        assertEquals("a-final", doneBlock.finalMessage?.id)
+        assertEquals(
+            listOf("r1", "p-mid", "tc-vis", "q-ans", "a-old", "fe-after", "r-after"),
+            doneBlock.traceItems.map { it.id },
+        )
+
+        // 轮次结束后位于末尾的计划产物与可视化组件（其后仅有 finalMessage，无更多执行步骤）仍浮出到折叠轨迹外
+        val trailingDone = groupIntoTurnBlocks(
+            listOf(
+                TimelineItem.UserMessage("u2", "输出报告"),
+                TimelineItem.Reasoning("r2", "汇总"),
+                midPlan,
+                TimelineItem.AgentMessage("a2", "已输出报告"),
+            ),
+            emptyMap(),
+            running = false,
+        ).single()
+        assertEquals(listOf("p-mid"), trailingDone.planItems.map { it.id })
+        assertEquals(listOf("r2"), trailingDone.traceItems.map { it.id })
+        assertEquals("a2", trailingDone.finalMessage?.id)
+    }
+
+    @Test
     fun `all built-in agents advertise revert capability for edit-and-resend`() {
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.CODEX).revert)
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.CLAUDE).revert)
@@ -283,27 +368,40 @@ class ChatInteractionSuiteTest {
 
     @Test
     fun `describeToolCall does not misclassify Antigravity file reads as MCP`() {
-        val readWithKind = describeToolCall("File Solbraid/runtime/agent-hub.mjs", "", kindHint = "read")
+        val readWithKind = describeToolCall("File Galiais/runtime/agent-hub.mjs", "", kindHint = "read")
         assertEquals(ToolCallKind.READ_FILE, readWithKind.kind)
         assertEquals("读取文件", readWithKind.badge)
         assertEquals("agent-hub.mjs", readWithKind.summary)
 
-        val legacyReadWithoutKind = describeToolCall("File Solbraid/app/src/main/java/com/galiais/agent/engine/AppSettings.kt", "")
+        val legacyReadWithoutKind = describeToolCall("File Galiais/app/src/main/java/com/galiais/agent/engine/AppSettings.kt", "")
         assertEquals(ToolCallKind.READ_FILE, legacyReadWithoutKind.kind)
         assertEquals("AppSettings.kt", legacyReadWithoutKind.summary)
 
-        val editWithKind = describeToolCall("File Solbraid/runtime/acp-driver.mjs", "", kindHint = "edit")
+        val editWithKind = describeToolCall("File Galiais/runtime/acp-driver.mjs", "", kindHint = "edit")
         assertEquals(ToolCallKind.EDIT_FILE, editWithKind.kind)
         assertEquals("编辑文件", editWithKind.badge)
 
-        val trueAgyMcp = describeToolCall("Run mcp_solbraid_plugin_ctl_solbraid_self_build", """{"action":"status"}""", kindHint = "other")
+        val trueAgyMcp = describeToolCall("Run mcp_galiais_plugin_ctl_galiais_self_build", """{"action":"status"}""", kindHint = "other")
         assertEquals(ToolCallKind.MCP, trueAgyMcp.kind)
         assertEquals("MCP", trueAgyMcp.badge)
-        assertTrue(trueAgyMcp.summary.contains("solbraid"))
+        assertTrue(trueAgyMcp.summary.contains("galiais"))
 
         val trueClaudeMcp = describeToolCall("mcp__github__search_code", """{"query":"test"}""")
         assertEquals(ToolCallKind.MCP, trueClaudeMcp.kind)
         assertEquals("MCP", trueClaudeMcp.badge)
+    }
+
+    @Test
+    fun `describeToolCall renders the host web-search proxy as a web search, not MCP`() {
+        val proxied = describeToolCall("mcp__websearch__web_search", """{"query":"kotlin 2.2 release"}""")
+        assertEquals(ToolCallKind.WEB_SEARCH, proxied.kind)
+        assertEquals("网页搜索", proxied.badge)
+        assertEquals("kotlin 2.2 release", proxied.summary)
+
+        val fetched = describeToolCall("mcp__websearch__web_fetch", """{"url":"https://kotlinlang.org/docs/releases.html"}""")
+        assertEquals(ToolCallKind.WEB_FETCH, fetched.kind)
+        assertEquals("网页读取", fetched.badge)
+        assertEquals("https://kotlinlang.org/docs/releases.html", fetched.summary)
     }
 
     @Test
@@ -313,8 +411,8 @@ class ChatInteractionSuiteTest {
         assertEquals("task_boundary", normalizeAcpMetaToolName("Run task_boundary"))
         assertTrue(isAcpMetaToolTitle("Run update_steps"))
         assertTrue(isAcpMetaToolTitle("Run update_focus"))
-        assertFalse(isAcpMetaToolTitle("File Solbraid/runtime/agent-hub.mjs"))
-        assertFalse(isAcpMetaToolTitle("Run mcp_solbraid_plugin_ctl_solbraid_self_build"))
+        assertFalse(isAcpMetaToolTitle("File Galiais/runtime/agent-hub.mjs"))
+        assertFalse(isAcpMetaToolTitle("Run mcp_galiais_plugin_ctl_galiais_self_build"))
     }
 
     @Test
@@ -358,5 +456,58 @@ class ChatInteractionSuiteTest {
         )
         assertEquals(15, ops.count { it.first == '+' })
         assertEquals(0, ops.count { it.first == '-' })
+    }
+
+    @Test
+    fun `mid-turn pending plan followed by trailing thought or tool stays visible and actionable`() {
+        val pendingPlan = TimelineItem.Plan(
+            id = "p-review",
+            text = "# 实施计划\n- [ ] 修改契约",
+            title = "实施计划",
+            requestFeedback = true,
+            status = ItemStatus.RUNNING,
+        )
+        val trailingThought = TimelineItem.Reasoning("r-tail", "核对实现细节", streaming = false)
+        val trailingTool = TimelineItem.ToolCall("tc-tail", "read_file", """{"path":"README.md"}""", "ok", ItemStatus.COMPLETED)
+        val finalReply = TimelineItem.AgentMessage("a-tail", "请审阅以上实施计划", streaming = false, phase = "final_answer")
+
+        val block = groupIntoTurnBlocks(
+            listOf(
+                TimelineItem.UserMessage("u-plan", "先规划再实施"),
+                pendingPlan,
+                trailingThought,
+                trailingTool,
+                finalReply,
+            ),
+            emptyMap(),
+            running = false,
+        ).single()
+
+        // 计划因后续仍有思考/工具而保持在 traceItems 原始时间位，但默认展开执行记录且保持可审批
+        assertTrue(block.planItems.isEmpty())
+        assertTrue(block.traceItems.any { it.id == "p-review" })
+        assertTrue(block.hasPendingTracePlan())
+        assertTrue(block.traceExpandedByDefault(expandByDefault = false))
+        assertTrue(block.isTracePlanActionable(pendingPlan, enablePlanActions = true))
+        assertFalse(block.isTracePlanActionable(pendingPlan, enablePlanActions = false))
+
+        // Plan Mode 下已完成但被后续工具尾随的最新计划仍可审批，较早的旧计划不重复暴露审批按钮
+        val oldPlan = TimelineItem.Plan("p-old", "# 旧草案", title = "旧草案", requestFeedback = false, status = ItemStatus.COMPLETED)
+        val latestPlan = TimelineItem.Plan("p-latest", "# 最终方案", title = "最终方案", requestFeedback = false, status = ItemStatus.COMPLETED)
+        val planModeBlock = groupIntoTurnBlocks(
+            listOf(
+                TimelineItem.UserMessage("u-pm", "制定方案"),
+                oldPlan,
+                latestPlan,
+                trailingTool,
+                finalReply,
+            ),
+            emptyMap(),
+            running = false,
+        ).single()
+        assertFalse(planModeBlock.hasPendingTracePlan())
+        assertFalse(planModeBlock.traceExpandedByDefault(expandByDefault = false))
+        assertFalse(planModeBlock.isTracePlanActionable(oldPlan, enablePlanActions = true))
+        assertTrue(planModeBlock.isTracePlanActionable(latestPlan, enablePlanActions = true))
     }
 }

@@ -89,6 +89,46 @@ lines.on("line", line => { const p = JSON.parse(line), request = pending.get(p.i
 const rpc = (method, params) => new Promise((resolve, reject) => { const id = ++next; const timer = setTimeout(() => reject(new Error(`${method} timeout: ${stderr}`)), 10000); pending.set(id, {resolve, reject, timer}); child.stdin.write(JSON.stringify({id, method, params}) + "\n"); });
 try {
   const init = await rpc("initialize", {});
+  // Persistent is a Codex session preset. The CLI has already resolved its wire value.
+  const threadId = "11111111-2222-4333-8444-555555555555";
+  await rpc("providers/sync", {providers: [{id: "effort", name: "Codex", protocol: "openai_responses",
+    baseUrl: `http://127.0.0.1:${server.address().port}/openai_responses/v1`, authMode: "none"}], routingGroups: []});
+  for (const [effort, expected] of [["persistent", "disabled"], ["custom_level", "custom_level"]]) {
+    await rpc("providers/setCodexRoute", {threadId, scope: threadId, providerId: "effort", model: "gpt-6.3-astra", effort});
+    const response = await fetch(`http://127.0.0.1:${init.port}/openai-responses/effort/sid/${threadId}/responses`, {
+      method: "POST", headers: {authorization: `Bearer ${init.token}`, "content-type": "application/json"},
+      body: JSON.stringify({model: "gpt-6.3-astra", input: "Hi", stream: false, reasoning: {effort: "disabled", summary: "auto"}}),
+    });
+    assert.equal(response.status, 200, await response.text());
+    assert.deepEqual(seen.at(-1).body.reasoning, {effort: expected, summary: "auto"});
+  }
+  // An attached Codex thread keeps its original URL after changing the provider in chat.
+  const oldScope = "be48a1fc-0bd2-4143-a3a9-58efbb42d4f8";
+  const switched = "f14e33ba-87f5-43b1-bc9b-afef231733fe";
+  await rpc("providers/sync", {providers: ["openai_responses", "openai_chat"].map(protocol => ({
+    id: protocol, name: protocol, protocol, authMode: "none",
+    baseUrl: `http://127.0.0.1:${server.address().port}/${protocol}/v1`,
+  })), routingGroups: []});
+  const oldRoute = {threadId: switched, scope: oldScope, providerId: "openai_responses", model: "old-model",
+    effort: "xhigh", serviceTier: "fast"};
+  await rpc("providers/setCodexRoute", oldRoute);
+  await rpc("providers/setCodexRoute", {...oldRoute, scope: switched, providerId: "openai_chat", model: "model-b",
+    effort: null, serviceTier: null});
+  assert.deepEqual(await rpc("providers/codexRoute", {threadId: switched}),
+    {scope: oldScope, providerId: "openai_chat", model: "model-b"});
+  for (const [headers, model] of [[{"thread-id": switched}, "old-model"], [{}, "model-b"]]) {
+    const before = seen.length;
+    const res = await fetch(`http://127.0.0.1:${init.port}/openai-responses/openai_responses/sid/${oldScope}/responses`, {
+      method: "POST", headers: {authorization: `Bearer ${init.token}`, "content-type": "application/json", ...headers},
+      body: JSON.stringify({model, input: "Hi", stream: false}),
+    });
+    assert.equal(res.status, 200, await res.text());
+    assert.equal(seen.length, before + 1);
+    assert.equal(seen.at(-1).protocol, "openai_chat");
+    assert.equal(seen.at(-1).body.model, "model-b");
+    assert.equal(seen.at(-1).body.service_tier, undefined);
+    assert.equal(seen.at(-1).body.reasoning_effort, undefined);
+  }
   for (const protocol of ["openai_responses", "openai_chat"]) for (const effort of ["max", "ultra"]) {
     for (const override of [false, true]) {
       const requestOptions = override ? {parameters: {reasoningEffort: effort}} : {};
@@ -131,10 +171,15 @@ try {
   console.log(`Provider parameters: ${count} gateway combinations, native response fidelity, validation and nested overrides passed.`);
 } finally {
   for (const item of pending.values()) clearTimeout(item.timer);
-  child.kill(); lines.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
-  // The gateway child may still be flushing its usage files when the server closes.
-  for (let attempt = 0; ; attempt++) {
-    try { fs.rmSync(directory, {recursive: true, force: true}); break; }
-    catch (error) { if (attempt >= 20) throw error; await new Promise(resolve => setTimeout(resolve, 50)); }
-  }
+  const exited = child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : new Promise(resolve => {
+        const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} resolve(); }, 2000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+  child.kill();
+  lines.close();
+  server.closeAllConnections();
+  await Promise.all([exited, new Promise(resolve => server.close(resolve))]);
+  fs.rmSync(directory, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
 }

@@ -3,21 +3,18 @@
 set -eu
 script_dir=$(cd "$(dirname "$0")" && pwd)
 base=$(dirname "$script_dir")
-case "$base" in
-    /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
-    *) base=/data/user/0/com.galiais.agent/files ;;
-esac
+. "$script_dir/host-identity.sh"
 root="$base/linux"
 source="$base/vm-runtime"
 test "$(id -u)" = 0
 mkdir -p "$root/opt/galiais-codex/android" "$root/opt/galiais-codex/usr/lib/chatgpt/resources"
-solbraid_bin="$root/opt/galiais-codex/usr/lib/chatgpt/resources/solbraid"
-printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"' > "$solbraid_bin.next"
-if [ -f "$solbraid_bin" ] && [ -x "$solbraid_bin" ] && cmp -s "$solbraid_bin.next" "$solbraid_bin" 2>/dev/null; then
-    rm -f "$solbraid_bin.next"
+galiais_bin="$root/opt/galiais-codex/usr/lib/chatgpt/resources/galiais"
+printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/galiais-cli.mjs "$@"' > "$galiais_bin.next"
+if [ -f "$galiais_bin" ] && [ -x "$galiais_bin" ] && cmp -s "$galiais_bin.next" "$galiais_bin" 2>/dev/null; then
+    rm -f "$galiais_bin.next"
 else
-    chmod 755 "$solbraid_bin.next"
-    mv "$solbraid_bin.next" "$solbraid_bin"
+    chmod 755 "$galiais_bin.next"
+    mv "$galiais_bin.next" "$galiais_bin"
 fi
 while IFS= read -r name; do
     case "$name" in ''|.*|*[!a-zA-Z0-9._-]*) echo "无效的运行组件文件名" >&2; exit 1 ;; esac
@@ -29,3 +26,5 @@ while IFS= read -r name; do
     case "$name" in *.sh) chmod 755 "$dst.next" ;; *) chmod 644 "$dst.next" ;; esac
     mv "$dst.next" "$dst"
 done < "$source/guest-runtime.list"
+. "$source/runtime-migration.sh"
+remove_previous_launchers "$root"

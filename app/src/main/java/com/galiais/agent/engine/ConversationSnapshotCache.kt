@@ -434,9 +434,9 @@ internal class ConversationSnapshotCache(
             val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
             val item: TimelineItem = when (o.optString("t")) {
                 "user" -> {
-                    val userText = o.optString("text")
+                    val userText = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(o.optString("text"))
                     val imgCount = o.optInt("imgCount", 0)
-                    if (imgCount == 0 && isSyntheticNonUserTimelineMessage(userText)) continue
+                    if (imgCount == 0 && (userText.isBlank() || isSyntheticNonUserTimelineMessage(userText))) continue
                     TimelineItem.UserMessage(
                         id = id,
                         text = userText,

@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.engine.galiaisPreferences
 import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import android.content.Context
@@ -85,7 +86,7 @@ val LocalDiffActions = compositionLocalOf<DiffActionCallbacks?> { null }
 
 /** 全站 Diff 阅读模式偏好（整块横滚 vs 自动换行），跨卡片即时同步并异步持久化。 */
 internal object DiffDisplayPrefs {
-    private const val PREF_FILE = "solbraid_diff_prefs"
+    private const val PREF_FILE = "galiais_diff_prefs"
     private const val KEY_SOFT_WRAP = "diff_soft_wrap"
     @Volatile private var hydrated = false
     var softWrap by mutableStateOf(false)
@@ -96,7 +97,7 @@ internal object DiffDisplayPrefs {
         hydrated = true
         runCatching {
             val saved = context.applicationContext
-                .getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                .galiaisPreferences(PREF_FILE)
                 .getBoolean(KEY_SOFT_WRAP, false)
             softWrap = saved
         }
@@ -108,7 +109,7 @@ internal object DiffDisplayPrefs {
         hydrated = true
         runCatching {
             context.applicationContext
-                .getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                .galiaisPreferences(PREF_FILE)
                 .edit()
                 .putBoolean(KEY_SOFT_WRAP, next)
                 .apply()

@@ -10,7 +10,14 @@ const val WORKSPACE_UI_MODE_PILLS = "pills"
 const val WORKSPACE_UI_MODE_SWITCHER = "switcher"
 
 private val SAFE_PROFILE_ID_RE = Regex("^[a-z0-9][a-z0-9_-]{1,31}$")
-private val BASE_AGENT_IDS = setOf("codex", "claude", "antigravity", "pi")
+private val NATIVE_PROFILE = Regex("(cx|cc|cl)_[a-z0-9_-]{1,29}")
+
+internal fun nativeProfileMuxChannel(id: String): String? {
+    if (!NATIVE_PROFILE.matches(id)) return null
+    return if (id.startsWith("cx_")) "codex:$id" else "claude:$id"
+}
+
+private val BASE_AGENT_IDS = setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp")
 
 /** 克隆分身创建时按维度勾选的拷贝策略（默认全独立深拷贝，绝不反向污染基准三 Agent）。 */
 @Immutable
@@ -51,7 +58,7 @@ data class AgentProfileCloneOptions(
 
 /**
  * 独立隔离的 Agent 克隆分身模型。
- * 物理数据统一托管在 Android `filesDir/ap/<id>/`，挂载至各 Linux 环境的 `/opt/solbraid-profiles/<id>`，
+ * 物理数据统一托管在 Android `filesDir/ap/<id>/`，挂载至各 Linux 环境的 `/opt/galiais-profiles/<id>`，
  * 任何配置、MCP、Skills、Rules、认证与会话变更均与默认三 Agent 及其他分身彻底隔离。
  */
 @Immutable
@@ -86,7 +93,7 @@ data class AgentProfile(
 ) {
     val isBase: Boolean get() = id in BASE_AGENT_IDS
 
-    fun guestProfileRoot(): String = "/opt/solbraid-profiles/$id"
+    fun guestProfileRoot(): String = "/opt/galiais-profiles/$id"
     fun guestCodexHome(): String = "${guestProfileRoot()}/codex"
     fun guestClaudeConfigDir(): String = "${guestProfileRoot()}/claude"
     fun guestGeminiDir(): String = "${guestProfileRoot()}/gemini"
@@ -100,7 +107,9 @@ data class AgentProfile(
         val cleanEnv = linkedMapOf<String, String>()
         for ((k, v) in extraEnv) {
             val kk = k.trim()
-            if (kk.isNotEmpty() && kk.length <= 128 && '\u0000' !in kk && '\u0000' !in v) {
+            if (kk.matches(Regex("[A-Za-z_][A-Za-z0-9_]{0,127}")) &&
+                kk !in setOf("HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME") &&
+                !kk.startsWith("GALIAIS_") && '\u0000' !in kk && '\u0000' !in v) {
                 cleanEnv[kk] = v.take(4096)
             }
         }
@@ -148,11 +157,24 @@ data class AgentProfile(
     }
 
     companion object {
+        internal fun matchesEngine(id: String, base: String): Boolean =
+            SAFE_PROFILE_ID_RE.matches(id) && id.length > 3 && when (base) {
+                "codex" -> id.startsWith("cx_")
+                "claude" -> id.startsWith("cc_") || id.startsWith("cl_")
+                "antigravity" -> id.startsWith("ag_")
+                "pi" -> id.startsWith("pi_")
+                "opencode2" -> id.startsWith("oc_")
+                "omp" -> id.startsWith("omp_")
+                else -> false
+            }
+
         fun newProfileId(baseEngineId: String): String {
             val prefix = when (baseEngineId.lowercase()) {
                 "codex" -> "cx"
                 "claude" -> "cc"
                 "pi" -> "pi"
+                "opencode2" -> "oc"
+                "omp" -> "omp"
                 else -> "ag"
             }
             val rand = UUID.randomUUID().toString().replace("-", "").take(8)
@@ -170,13 +192,15 @@ data class AgentProfile(
             "claude" -> "Claude Code"
             "antigravity" -> "Antigravity"
             "pi" -> "Pi"
+            "opencode2" -> "OpenCode"
+            "omp" -> "OMP"
             else -> baseId
         }
 
         fun fromJson(obj: JSONObject?): AgentProfile? {
             if (obj == null) return null
             val id = obj.optString("id").trim()
-            if (id.isEmpty() || id in BASE_AGENT_IDS) return null
+            if (!matchesEngine(id, obj.optString("baseEngineId"))) return null
             val envObj = obj.optJSONObject("extraEnv")
             val envMap = linkedMapOf<String, String>()
             envObj?.keys()?.forEach { k -> envMap[k] = envObj.optString(k) }
@@ -233,3 +257,15 @@ data class SessionCopyRequest(
     val targetProviderId: String? = null,
     val targetModel: String? = null,
 )
+
+internal fun CreateOptions.withProfileDefaults(profile: AgentProfile?): CreateOptions {
+    if (profile == null || inheritConfiguration) return this
+    val sameProvider = providerId == null || providerId.orEmpty() == profile.providerId.orEmpty()
+    val sameModel = sameProvider && (model.isNullOrBlank() || model == profile.model)
+    return copy(
+        providerId = providerId ?: profile.providerId.orEmpty(),
+        model = model ?: profile.model.takeIf { sameProvider },
+        effort = effort ?: profile.effort.takeIf { sameModel },
+        permissionMode = permissionMode ?: profile.permissionMode.takeIf { it.isNotBlank() },
+    )
+}

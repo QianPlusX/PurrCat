@@ -60,7 +60,7 @@ fun AgentControlCenterDialog(
             busy = true
             errorMessage = ""
             try {
-                val res = app.runtime.hubRequest("agentControl/read", jsonOf("agentId" to agentId))
+                val res = app.hostOps.readAgentControl(agentId)
                 val (parsed, parsedCapture, defArt) = withContext(Dispatchers.Default) {
                     Triple(
                         parseAgentControlDraft(res.optJSONObject("profile")),
@@ -87,8 +87,7 @@ fun AgentControlCenterDialog(
         if (!runtime.ready) return
         scope.launch {
             try {
-                val method = if (clear) "agentControl/clearCapture" else "agentControl/capture"
-                val res = app.runtime.hubRequest(method, jsonOf("agentId" to agentId))
+                val res = app.hostOps.readAgentControlCapture(agentId, clear = clear)
                 capture = withContext(Dispatchers.Default) { parseWireCaptureSnapshot(res.optJSONObject("capture")) }
                 statusMessage = if (clear) "已清除本地快照" else if (capture != null) "已刷新快照" else "暂无快照"
             } catch (e: CancellationException) {
@@ -107,10 +106,7 @@ fun AgentControlCenterDialog(
             statusMessage = ""
             try {
                 val payload = withContext(Dispatchers.Default) { serializeAgentControlDraft(draft) }
-                val res = app.runtime.hubRequest(
-                    "agentControl/write",
-                    jsonOf("agentId" to agentId, "profile" to payload),
-                )
+                val res = app.hostOps.writeAgentControl(agentId, payload)
                 val (parsed, parsedCapture) = withContext(Dispatchers.Default) {
                     parseAgentControlDraft(res.optJSONObject("profile")) to parseWireCaptureSnapshot(res.optJSONObject("capture"))
                 }
@@ -119,7 +115,7 @@ fun AgentControlCenterDialog(
                 savedBaseline = parsed
                 capture = parsedCapture
                 statusMessage = if (parsed.enabled) {
-                    "设置将在新会话或下次请求时生效。修改启动参数后，请点击「重载生效」。"
+                    "已保存。启动参数变更后请重启 Agent。"
                 } else {
                     "已保存。总开关已关闭，继续使用默认设置"
                 }
@@ -133,35 +129,9 @@ fun AgentControlCenterDialog(
         }
     }
 
-    fun reloadAgent() {
-        if (!runtime.ready || busy) return
-        scope.launch {
-            busy = true
-            errorMessage = ""
-            statusMessage = ""
-            try {
-                when {
-                    baseEngine == "antigravity" || baseEngine == "pi" -> {
-                        app.runtime.hubRequest("agentConfig/reload", jsonOf("agentId" to agentId))
-                        statusMessage = "已释放旧进程，下条消息将应用最新启动参数与环境变量"
-                    }
-                    agentId == "codex" || agentId == "claude" -> {
-                        app.conversations.cliUpdates.reloadEngine(agentId)
-                        statusMessage = "正在重载引擎并应用新设置"
-                    }
-                    else -> {
-                        statusMessage = "分身设置已保存，新建或重开会话后生效"
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                errorMessage = e.message ?: "重载 Agent 失败"
-            } finally {
-                busy = false
-            }
-        }
-    }
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads[agentId]
+    val queued = reload?.phase == com.galiais.agent.engine.ReloadPhase.Waiting
 
     LaunchedEffect(agentId, runtime.ready) {
         if (runtime.ready) loadFromHub()
@@ -309,9 +279,12 @@ fun AgentControlCenterDialog(
                     modifier = Modifier.weight(1f),
                 )
                 SolButton(
-                    text = "重载生效",
-                    enabled = runtime.ready && !busy && !dirty,
-                    onClick = { reloadAgent() },
+                    text = if (queued) "取消排队" else if (reload?.pending == true) "重启中" else "重启 Agent",
+                    enabled = queued || runtime.ready && !busy && !dirty && reload?.pending != true,
+                    onClick = {
+                        if (queued) app.conversations.cliUpdates.cancelReload(agentId)
+                        else app.conversations.cliUpdates.reloadEngine(agentId)
+                    },
                     variant = SolButtonVariant.Tonal,
                     size = SolSize.Sm,
                 )
@@ -339,7 +312,7 @@ fun AgentControlCenterDialog(
                     busy = true
                     errorMessage = ""
                     try {
-                        val res = app.runtime.hubRequest("agentControl/reset", jsonOf("agentId" to agentId, "inherit" to inheritOnReset))
+                        val res = app.hostOps.resetAgentControl(agentId, inherit = inheritOnReset)
                         val parsed = withContext(Dispatchers.Default) { parseAgentControlDraft(res.optJSONObject("profile")) }
                         AgentControlBadgeCache.put(agentId, parsed.enabled)
                         draft = parsed

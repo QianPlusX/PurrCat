@@ -5,7 +5,7 @@ import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {agyModelOptions, applyGatewayEffort} from "../runtime/agent-model-options.mjs";
 
-// A real Solbraid gateway with a local OpenAI Chat upstream. No external API is used.
+// A real Galiais gateway with a local OpenAI Chat upstream. No external API is used.
 export async function startEffortGateway(home) {
   const requests = [];
   const upstream = http.createServer(async (req, res) => {

@@ -4,6 +4,7 @@ import com.galiais.agent.BuildConfig.APP_NAME
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.os.Build
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.fs.FileScope
 import kotlinx.coroutines.CoroutineScope
@@ -26,12 +27,16 @@ data class MobileServerSnapshot(
     val authEnabled: Boolean = true, val clientCount: Int = 0,
     val webRunning: Boolean = false, val webPort: Int = 0, val webUrls: List<String> = emptyList(),
     val pairingCode: String = "", val devices: List<PairedWebDevice> = emptyList(),
-    val quickTransfers: List<QuickTransferItem> = emptyList(), val keepAliveBall: Boolean = false,
+    val quickTransfers: List<QuickTransferItem> = emptyList(),
+    val droppedItems: List<DropReceivedItem> = emptyList(),
+    val webReadOnly: Boolean = false,
+    val webBindLan: Boolean = true,
+    val keepAliveBall: Boolean = false,
 )
 
 class MobileServerCoordinator(private val app: GaliaisApplication) {
     val aclStore = McpAclStore(File(app.filesDir, "mobile-server/mcp-tokens.json"))
-    val mcpServer = SolbraidMcpServer(aclStore, AndroidMcpHostBridge(app))
+    val mcpServer = GaliaisMcpServer(aclStore, AndroidMcpHostBridge(app))
     val mediaServer = LocalMediaStreamServer()
     private val mounts = listOf(FileScope.LINUX_WORKSPACE, FileScope.ANDROID_STORAGE).map { scope ->
         WebMount(scope.id, scope.label, File(app.fileManager.physicalPathFor(scope, scope.defaultRoot)), scope.defaultRoot)
@@ -49,22 +54,47 @@ class MobileServerCoordinator(private val app: GaliaisApplication) {
         clipboardWrite = { text -> runBlocking(Dispatchers.Main.immediate) {
             clipboard?.setPrimaryClip(ClipData.newPlainText(APP_NAME, text))
         } },
+        deviceLabel = {
+            listOf(Build.MANUFACTURER, Build.MODEL)
+                .map { it.orEmpty().trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString(" ")
+                .ifBlank { APP_NAME }
+        },
+        mcpStatus = { (mcpServer.port > 0) to mcpServer.port },
+        onDropReceived = { rec ->
+            app.conversations.notify("投递箱收到${if (rec.kind == "text") "文本" else "文件"}：${rec.name}")
+        },
     )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val addresses = MutableStateFlow(listOf("127.0.0.1"))
-    private val binding = MutableStateFlow(false to false)
+    private val binding = MutableStateFlow(false to true)
     private val mcp = combine(mcpServer.boundPort, aclStore.configFlow, aclStore.tokens) { port, cfg, tokens ->
         MobileServerSnapshot(mcpRunning = port > 0, mcpPort = port, authEnabled = cfg.authEnabled,
             clientCount = tokens.size, keepAliveBall = cfg.keepAliveBall)
     }
-    private val web = combine(webServer.boundPort, webServer.pairingCodes, webServer.devices, webServer.quickTransfers) { port, code, devices, shares ->
+    private val webCore = combine(webServer.boundPort, webServer.pairingCodes, webServer.devices, webServer.quickTransfers) { port, code, devices, shares ->
         MobileServerSnapshot(webRunning = port > 0, webPort = port, pairingCode = code, devices = devices, quickTransfers = shares)
+    }
+    private val web = combine(webCore, webServer.droppedItems, webServer.readOnly) { base, drops, ro ->
+        base.copy(droppedItems = drops, webReadOnly = ro)
     }
     val snapshot = combine(mcp, web, addresses, binding) { m, w, ips, lan ->
         fun urls(port: Int, localNetwork: Boolean, path: String) = if (port == 0) emptyList() else
             (if (localNetwork) ips else listOf("127.0.0.1")).map { "http://$it:$port$path" }
-        m.copy(mcpUrls = urls(m.mcpPort, lan.first, "/mcp"), webUrls = urls(w.webPort, lan.second, "/"),
-            webRunning = w.webRunning, webPort = w.webPort, pairingCode = w.pairingCode, devices = w.devices, quickTransfers = w.quickTransfers)
+        m.copy(
+            mcpUrls = urls(m.mcpPort, lan.first, "/mcp"),
+            webUrls = urls(w.webPort, lan.second, "/"),
+            webRunning = w.webRunning,
+            webPort = w.webPort,
+            pairingCode = w.pairingCode,
+            devices = w.devices,
+            quickTransfers = w.quickTransfers,
+            droppedItems = w.droppedItems,
+            webReadOnly = w.webReadOnly,
+            webBindLan = lan.second,
+        )
     }.stateIn(scope, SharingStarted.Eagerly, MobileServerSnapshot(authEnabled = aclStore.config.authEnabled))
 
     init {

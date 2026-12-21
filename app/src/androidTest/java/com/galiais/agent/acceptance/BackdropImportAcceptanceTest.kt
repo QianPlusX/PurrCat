@@ -4,16 +4,26 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.media.ExifInterface
+import androidx.activity.BackEventCompat
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -21,6 +31,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.HostPluginUiSlot
 import com.galiais.agent.engine.ThemeConfig
+import com.galiais.agent.island.AgentBubbleWorkbench
 import com.galiais.agent.ui.*
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -52,23 +63,35 @@ class BackdropImportAcceptanceTest {
     @Test fun floatingTabsKeepOneBackdropBelowTheStatusBar() = checkTabs(dark = true, floating = true)
     @Test fun dockedTabsKeepOneBackdropBelowTheStatusBar() = checkTabs(dark = false, floating = false)
 
-    private fun checkTabs(dark: Boolean, floating: Boolean) {
+    private fun stripeTheme(floating: Boolean): ThemeConfig {
         check(context.packageName == "com.galiais.agent.acceptance")
         check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
-        val app = context.applicationContext as GaliaisApplication
         val source = File(directory, "stripe.png")
         // A second crop below the inset repeats the red stripe over the green area.
         val image = Bitmap.createBitmap(360, 792, Bitmap.Config.ARGB_8888)
         image.eraseColor(Color.GREEN)
         image.setPixels(IntArray(360 * 20) { Color.RED }, 0, 360, 0, 0, 360, 20)
+        image.setPixels(IntArray(90 * 700) { Color.YELLOW }, 0, 90, 100, 80, 90, 700)
         source.outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         image.recycle()
-        val theme = ThemeConfig.DEFAULT.copy(
+        return ThemeConfig.DEFAULT.copy(
             backdropArt = ThemeConfig.BACKDROP_CUSTOM,
             customBackdropPath = runBlocking { load(source).name },
             backdropOpacity = 0.75f,
             navBarStyle = if (floating) "floating_glass" else "tonal_bar",
         )
+    }
+
+    private fun awaitCanvas(): SemanticsNodeInteraction {
+        compose.waitUntil(8_000) {
+            compose.onAllNodesWithTag("canvas").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+        }
+        return compose.onNodeWithTag("canvas")
+    }
+
+    private fun checkTabs(dark: Boolean, floating: Boolean) {
+        val theme = stripeTheme(floating)
+        val app = context.applicationContext as GaliaisApplication
         val selected = mutableIntStateOf(-1)
         val inset = if (floating) 40.dp else 28.dp
         IsolatedTestDisplay().use { display ->
@@ -85,8 +108,8 @@ class BackdropImportAcceptanceTest {
                                         0 -> ConversationListScreen(app, body, open = {})
                                         1 -> SshScreen(app, body, onOpenEnvironmentHub = {})
                                         2 -> FilesScreen(app, body, onUseDirectory = {}, onReferenceFile = { _, _ -> })
-                                        3 -> SettingsScreen(app, body, onNavigate = {})
-                                        4 -> PluginFullTabScreen(app, HostPluginUiSlot("fixture", "tab", "nav.tab", "插件"), null, body)
+                                        3 -> SettingsScreen(app, body, onNavigate = {}, onOpenSsh = { selected.intValue = 1 })
+                                        4 -> PluginFullTabScreen(app, HostPluginUiSlot("fixture", "tab", "nav.tab", label = "插件"), null, body)
                                     }
                                 }
                             }
@@ -94,10 +117,7 @@ class BackdropImportAcceptanceTest {
                     }
                 }
             }
-            compose.waitUntil(8_000) {
-                compose.onAllNodesWithTag("canvas").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
-            }
-            val canvas = compose.onNodeWithTag("canvas")
+            val canvas = awaitCanvas()
             val density = canvas.fetchSemanticsNode().layoutInfo.density
             val top = with(density) { inset.roundToPx() }
             val band = with(density) { 10.dp.roundToPx() }
@@ -122,6 +142,127 @@ class BackdropImportAcceptanceTest {
                 if (changed > 0) mismatches += "tab $page changed $changed of ${actual.size} pixels"
             }
             assertTrue(mismatches.joinToString(), mismatches.isEmpty())
+        }
+    }
+
+    @Test fun standalonePagesUseTheFullWindowBackdrop() {
+        val theme = stripeTheme(floating = false)
+        val app = context.applicationContext as GaliaisApplication
+        val page = mutableIntStateOf(0)
+        IsolatedTestDisplay().use { display ->
+            compose.runOnUiThread {
+                display.activity.setContent {
+                    GaliaisTheme(theme, dark = false) {
+                        Box(Modifier.fillMaxSize().testTag("canvas")) {
+                            when (page.intValue) {
+                                0 -> Box(Modifier.fillMaxSize().galiaisCanvasBackground())
+                                1 -> ModeSelectionContent(app)
+                                2 -> AgentBubbleWorkbench(app, null) {}
+                                3 -> SubPageScaffold("设置", onBack = {}) {}
+                            }
+                        }
+                    }
+                }
+            }
+            val canvas = awaitCanvas()
+            fun margin(): Int {
+                val frame = canvas.captureToImage().asAndroidBitmap()
+                return try { frame.getPixel(3, frame.height / 2) } finally { frame.recycle() }
+            }
+            compose.waitUntil(8_000) { margin().let { Color.green(it) - Color.red(it) > 50 } }
+            val reference = margin()
+            val mismatches = listOf("mode", "bubble", "settings").filterIndexed { index, _ ->
+                compose.runOnIdle { page.intValue = index + 1 }
+                margin() != reference
+            }
+            assertTrue("Missing backdrop on $mismatches", mismatches.isEmpty())
+        }
+    }
+
+    @Test fun returningHomeRevealsOnlyTheExposedStripOverTheImportedBackdrop() = checkReveal(tabs = true)
+    @Test fun rtlLocalStackRevealsOnlyTheExposedStripOverTheImportedBackdrop() = checkReveal(tabs = false)
+
+    private fun checkReveal(tabs: Boolean) {
+        val theme = stripeTheme(floating = tabs).copy(fontScale = if (tabs) 1f else 1.3f)
+        val direction = if (tabs) LayoutDirection.Ltr else LayoutDirection.Rtl
+        val active = mutableIntStateOf(1)
+        val reduced = mutableStateOf(false)
+        IsolatedTestDisplay(densityDpi = if (tabs) 480 else 540).use { display ->
+            compose.runOnUiThread {
+                display.activity.setContent {
+                    GaliaisTheme(theme, dark = tabs, reducedMotion = reduced.value) {
+                        CompositionLocalProvider(LocalLayoutDirection provides direction) {
+                            Box(Modifier.fillMaxSize().testTag("canvas")) {
+                                val page: @Composable (Int) -> Unit = { index ->
+                                    if (!tabs) SubPageScaffold("设置", onBack = {}) {}
+                                    Box(Modifier.fillMaxSize().padding(top = 40.dp), contentAlignment = Alignment.Center) {
+                                        if (index == 0) {
+                                            Box(Modifier.fillMaxWidth().height(24.dp).background(androidx.compose.ui.graphics.Color.Blue))
+                                        }
+                                    }
+                                }
+                                val back = { active.intValue = 0 }
+                                if (tabs) {
+                                    KeepAliveTabHost(active.intValue, 2, Modifier.fillMaxSize().galiaisCanvasBackground(), back, page)
+                                } else {
+                                    LocalPageStack(active.intValue, 0.takeIf { active.intValue == 1 }, back) { index ->
+                                        // Theme settings and its gallery each own a local stack.
+                                        LocalPageStack(0, null, {}) { page(index) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val canvas = awaitCanvas()
+            val top = with(canvas.fetchSemanticsNode().layoutInfo.density) { 40.dp.roundToPx() }
+            fun pixels(): IntArray {
+                val frame = canvas.captureToImage().asAndroidBitmap()
+                return try {
+                    IntArray(frame.width).also { frame.getPixels(it, 0, frame.width, 0, (frame.height + top) / 2, frame.width, 1) }
+                } finally { frame.recycle() }
+            }
+            compose.waitUntil(8_000) { pixels().first().let { Color.green(it) - Color.red(it) > 50 } }
+            val rest = pixels()
+            val back = display.activity.onBackPressedDispatcher
+            for (edge in listOf(BackEventCompat.EDGE_RIGHT, BackEventCompat.EDGE_LEFT)) {
+                compose.runOnUiThread { back.dispatchOnBackStarted(BackEventCompat(0f, 400f, 0f, edge)) }
+                for (progress in listOf(0.2f, 0.8f, 1f, 0f, 0.5f)) {
+                    compose.runOnUiThread { back.dispatchOnBackProgressed(BackEventCompat(500f, 400f, progress, edge)) }
+                    compose.waitForIdle()
+                    val actual = pixels()
+                    val revealed = (rest.size * progress).toInt()
+                    val changed = actual.indices.count { x ->
+                        val distance = if (edge == BackEventCompat.EDGE_LEFT) x else actual.lastIndex - x
+                        actual[x] != if (distance < revealed) Color.BLUE else rest[x]
+                    }
+                    assertEquals("edge $edge progress $progress mismatched pixels", 0, changed)
+                    assertEquals(1, active.intValue)
+                }
+                if (edge == BackEventCompat.EDGE_RIGHT) {
+                    compose.runOnUiThread { back.dispatchOnBackCancelled() }
+                    compose.waitForIdle()
+                    assertArrayEquals(rest, pixels())
+                } else {
+                    compose.runOnUiThread { back.onBackPressed() }
+                    compose.waitForIdle()
+                    assertEquals(0, active.intValue)
+                    assertTrue(pixels().all { it == Color.BLUE })
+                }
+            }
+            compose.runOnIdle { reduced.value = true; active.intValue = 1 }
+            compose.waitForIdle()
+            compose.runOnUiThread {
+                back.dispatchOnBackStarted(BackEventCompat(0f, 400f, 0f, BackEventCompat.EDGE_LEFT))
+                back.dispatchOnBackProgressed(BackEventCompat(500f, 400f, 0.5f, BackEventCompat.EDGE_LEFT))
+            }
+            compose.waitForIdle()
+            assertArrayEquals(rest, pixels())
+            compose.runOnUiThread { back.onBackPressed() }
+            compose.waitForIdle()
+            assertEquals(0, active.intValue)
+            assertTrue(pixels().all { it == Color.BLUE })
         }
     }
 

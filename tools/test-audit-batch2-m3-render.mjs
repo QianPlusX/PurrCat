@@ -8,6 +8,8 @@ function viewer() {
   const classes = {toggle() {}, add() {}, remove() {}};
   const stage = {
     classList: classes,
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
     set innerHTML(html) { writes.push(html); },
     get innerHTML() { return writes.at(-1); },
   };
@@ -31,7 +33,7 @@ function diagram(count, arrow = "-->") {
 }
 
 test("flowchart construction checks individual and cumulative budgets", () => {
-  const {SolbraidMermaid: engine} = viewer().window;
+  const {GaliaisMermaid: engine} = viewer().window;
   assert.match(engine.render(diagram(20)), /<svg/);
   for (const arrow of ["-->", "-- label -->"]) {
     assert.throws(() => engine.render(diagram(21, arrow)), /边数超过上限 400/);
@@ -42,7 +44,7 @@ test("flowchart construction checks individual and cumulative budgets", () => {
 });
 
 test("math and document entry points return escaped source when a budget is exhausted", () => {
-  const engine = viewer().window.SolbraidLatex;
+  const engine = viewer().window.GaliaisLatex;
   for (const render of Object.values(engine)) {
     for (const formula of ["{".repeat(40) + "<x>" + "}".repeat(40), "a".repeat(9000) + "<x>", " ".repeat(33000) + "<x>"]) {
       const result = render(formula);
@@ -56,11 +58,11 @@ test("math and document entry points return escaped source when a budget is exha
 
 test("renderer removes previous canvas before reporting current failure", () => {
   const {window, writes, stage} = viewer();
-  window.SolbraidStudio.render({kind: "code", content: "previous canvas"});
+  window.GaliaisStudio.render({kind: "code", content: "previous canvas"});
   assert.match(stage.innerHTML, /previous canvas/);
-  window.SolbraidStudio.render({kind: "mermaid", content: diagram(21)});
+  window.GaliaisStudio.render({kind: "mermaid", content: diagram(21)});
   assert.equal(writes.at(-2), "");
   assert.match(stage.innerHTML, /mermaid 渲染失败.*边数超过上限 400/);
-  window.SolbraidStudio.render({kind: "code", content: "next canvas"});
+  window.GaliaisStudio.render({kind: "code", content: "next canvas"});
   assert.match(stage.innerHTML, /next canvas/);
 });

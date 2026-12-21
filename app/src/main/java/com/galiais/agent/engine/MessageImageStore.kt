@@ -31,15 +31,31 @@ internal class MessageImageStore(private val directory: File) {
         File(owned(key), "documents/" + hash((key.route + "/" + id).toByteArray()))
 
     @Synchronized
-    fun saveDocuments(key: ConversationKey, id: String, documents: List<PendingClaudeDocument>): List<MessageDocument> {
+    fun saveDocuments(
+        key: ConversationKey,
+        id: String,
+        documents: List<PendingClaudeDocument>,
+        stagedPaths: Map<Int, String> = emptyMap(),
+    ): List<MessageDocument> {
         val dir = documentDirectory(key, id)
         val entries = JSONArray()
-        val result = documents.map { doc ->
-            val bytes = if (doc.isPdf) Base64.getDecoder().decode(doc.data) else doc.data.toByteArray()
+        val result = documents.mapIndexed { idx, doc ->
+            val binary = doc.isPdf || doc.isBinary
+            val bytes = if (binary) Base64.getMimeDecoder().decode(doc.data) else doc.data.toByteArray(Charsets.UTF_8)
             val digest = hash(bytes)
             atomicWrite(File(dir, digest), bytes)
-            entries.put(JSONObject().put("name", doc.name).put("mimeType", doc.mimeType).put("sha256", digest).put("pdf", doc.isPdf))
-            MessageDocument(doc.name, doc.mimeType, digest)
+            val stagedPath = stagedPaths[idx]?.takeIf { it.isNotBlank() }
+            entries.put(
+                JSONObject()
+                    .put("name", doc.name)
+                    .put("mimeType", doc.mimeType)
+                    .put("sha256", digest)
+                    .put("pdf", doc.isPdf)
+                    .put("binary", binary)
+                    .put("sizeBytes", bytes.size)
+                    .apply { if (stagedPath != null) put("stagedPath", stagedPath) },
+            )
+            MessageDocument(doc.name, doc.mimeType, digest, bytes.size, stagedPath)
         }
         atomicWrite(File(dir, "index.json"), entries.toString().toByteArray())
         return result
@@ -52,11 +68,43 @@ internal class MessageImageStore(private val directory: File) {
     }
 
     @Synchronized
+    fun readDocumentPayload(key: ConversationKey, messageId: String, doc: MessageDocument): PendingClaudeDocument? {
+        val entries = documentEntries(key, messageId)
+        val entry = entries.firstOrNull { e ->
+            (doc.sha256 != null && e.optString("sha256") == doc.sha256) ||
+                (e.optString("name") == doc.name && e.optString("mimeType") == doc.mimeType)
+        } ?: entries.firstOrNull { it.optString("name") == doc.name } ?: return null
+        val digest = entry.optString("sha256")
+        if (!digest.matches(Regex("[a-f0-9]{64}"))) return null
+        val file = File(documentDirectory(key, messageId), digest)
+        if (!file.isFile || file.length() > MAX_DOCUMENT_BLOB_BYTES) return null
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+        if (hash(bytes) != digest) return null
+        val pdf = entry.optBoolean("pdf", false)
+        val binary = entry.optBoolean("binary", pdf)
+        return PendingClaudeDocument(
+            name = entry.optString("name", doc.name),
+            mimeType = entry.optString("mimeType", doc.mimeType),
+            data = if (binary) Base64.getEncoder().encodeToString(bytes) else bytes.toString(Charsets.UTF_8),
+            isPdf = pdf,
+            isBinary = binary,
+        )
+    }
+
+    @Synchronized
     fun restoreDocuments(key: ConversationKey, message: TimelineItem.UserMessage): List<PendingClaudeDocument> {
         val entries = documentEntries(key, message.id)
-        val expected = message.documents.ifEmpty { entries.mapNotNull { e ->
-            e.optString("name").takeIf { it.isNotEmpty() }?.let { MessageDocument(it, e.optString("mimeType")) }
-        } }
+        val expected = message.documents.ifEmpty {
+            entries.map {
+                MessageDocument(
+                    it.getString("name"),
+                    it.getString("mimeType"),
+                    it.str("sha256"),
+                    it.optInt("sizeBytes", 0),
+                    it.str("stagedPath"),
+                )
+            }
+        }
         if (expected.isEmpty() && message.text.startsWith("[文档：")) {
             error("请重新选择文档附件：" + message.text.substringAfter("[文档：").substringBefore(']'))
         }
@@ -66,13 +114,20 @@ internal class MessageImageStore(private val directory: File) {
             val digest = entry?.optString("sha256").orEmpty()
             val file = File(documentDirectory(key, message.id), digest)
             val bytes = if (entry?.optString("name") == doc.name && digest.matches(Regex("[a-f0-9]{64}")) &&
-                file.isFile && file.length() <= 7_000_000L) runCatching { file.readBytes() }.getOrNull() else null
+                file.isFile && file.length() <= MAX_DOCUMENT_BLOB_BYTES) runCatching { file.readBytes() }.getOrNull() else null
             if (bytes == null || hash(bytes) != digest || (doc.sha256 != null && digest != doc.sha256)) {
                 missing += doc.name
                 return@mapIndexedNotNull null
             }
-            val pdf = entry!!.getBoolean("pdf")
-            PendingClaudeDocument(doc.name, entry.getString("mimeType"), if (pdf) Base64.getEncoder().encodeToString(bytes) else bytes.toString(Charsets.UTF_8), pdf)
+            val pdf = entry!!.optBoolean("pdf", false)
+            val binary = entry.optBoolean("binary", pdf)
+            PendingClaudeDocument(
+                name = doc.name,
+                mimeType = entry.getString("mimeType"),
+                data = if (binary) Base64.getEncoder().encodeToString(bytes) else bytes.toString(Charsets.UTF_8),
+                isPdf = pdf,
+                isBinary = binary,
+            )
         }
         check(missing.isEmpty()) { "文档附件缺失或不可读：" + missing.joinToString("、") + "，请重新选择" }
         return restored
@@ -113,12 +168,26 @@ internal class MessageImageStore(private val directory: File) {
             atomicWrite(manifest(key, message.id), json.toString().toByteArray())
         }
         val entries = documentEntries(key, message.id)
-        val refs = entries.mapNotNull { e ->
-            e.optString("name").takeIf { it.isNotEmpty() }?.let { MessageDocument(it, e.optString("mimeType"), e.str("sha256")) }
+        val refs = entries.map {
+            MessageDocument(
+                name = it.getString("name"),
+                mimeType = it.getString("mimeType"),
+                sha256 = it.str("sha256"),
+                sizeBytes = it.optInt("sizeBytes", 0),
+                stagedPath = it.str("stagedPath"),
+            )
         }
         if (entries.isEmpty() && message.documents.isNotEmpty()) {
             val markers = JSONArray().apply { message.documents.forEach { doc ->
-                put(JSONObject().put("name", doc.name).put("mimeType", doc.mimeType))
+                put(
+                    JSONObject()
+                        .put("name", doc.name)
+                        .put("mimeType", doc.mimeType)
+                        .apply {
+                            if (doc.sizeBytes > 0) put("sizeBytes", doc.sizeBytes)
+                            if (!doc.stagedPath.isNullOrBlank()) put("stagedPath", doc.stagedPath)
+                        },
+                )
             } }
             atomicWrite(File(documentDirectory(key, message.id), "index.json"), markers.toString().toByteArray())
         }
@@ -189,11 +258,16 @@ internal class MessageImageStore(private val directory: File) {
                 }
                 else -> {
                     val localFile = File(image.source)
-                    if (localFile.isFile && localFile.length() in 1L..maxBytes.toLong()) {
+                    val allowedRoots = listOf(directory.canonicalFile, File(directory.parentFile, "cache").canonicalFile)
+                    val canonical = runCatching { localFile.canonicalFile }.getOrNull()
+                    val isAllowed = canonical != null &&
+                        !java.nio.file.Files.isSymbolicLink(localFile.toPath()) &&
+                        allowedRoots.any { root -> canonical.path.startsWith(root.path + File.separator) }
+                    if (isAllowed && canonical.isFile && canonical.length() in 1L..maxBytes.toLong()) {
                         runCatching {
-                            val raw = localFile.readBytes()
+                            val raw = canonical.readBytes()
                             val b64 = Base64.getEncoder().encodeToString(raw)
-                            ImageAttachment(newId(), image.name.ifBlank { localFile.name }, image.mimeType.ifBlank { "image/jpeg" }, b64, raw.size)
+                            ImageAttachment(newId(), image.name.ifBlank { canonical.name }, image.mimeType.ifBlank { "image/jpeg" }, b64, raw.size)
                         }.getOrNull()
                     } else null
                 }
@@ -218,7 +292,8 @@ internal class MessageImageStore(private val directory: File) {
         check(File(directory, "profiles/" + hash(engineId.toByteArray())).deleteRecursively())
         val live = mutableSetOf<String>()
         for (manifest in directory.walkTopDown().filter { it.parentFile?.name == "messages" && it.extension == "json" }) {
-            for (entry in JSONArray(manifest.readText()).objects()) {
+            val entries = runCatching { JSONArray(manifest.readText()).objects() }.getOrElse { emptyList() }
+            for (entry in entries) {
                 val source = entry.optString("source")
                 if (source.startsWith("attachment:")) live += source.removePrefix("attachment:")
             }
@@ -233,5 +308,9 @@ internal class MessageImageStore(private val directory: File) {
             temporary.outputStream().use { it.write(data); it.fd.sync() }
             check(temporary.renameTo(target)) { "无法保存会话图片" }
         } finally { temporary.delete() }
+    }
+
+    companion object {
+        private const val MAX_DOCUMENT_BLOB_BYTES = 10_000_000L
     }
 }

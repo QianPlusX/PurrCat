@@ -34,6 +34,8 @@ class YarnGlyphTest {
             assertTrue(glyph.label.isNotBlank() && glyph.section.isNotBlank())
             val file = drawable.resolve(resources.getValue(requireNotNull(GaliaisIcons.yarnResource(source))) + ".xml")
             val root = xml.parse(file).documentElement
+            assertEquals(source.name, 608f, source.viewportWidth)
+            assertEquals(source.name, 608f, source.viewportHeight)
             assertEquals(source.name, source.autoMirror, root.getAttribute("android:autoMirrored").toBoolean())
             assertEquals("24", root.getAttribute("android:viewportWidth"))
             assertEquals("24", root.getAttribute("android:viewportHeight"))
@@ -98,7 +100,7 @@ class YarnGlyphTest {
     }
 
     @Test fun badgesAreDistinctAndUnknownEnginesKeepTheirInitials() {
-        val ids = listOf("codex", "claude", "antigravity", "pi", "gemini", "opencode", "qwen", "goose", "aider")
+        val ids = listOf("codex", "claude", "antigravity", "pi", "omp", "gemini", "opencode", "qwen", "goose", "aider")
         val badges = ids.map { requireNotNull(yarnBadge(it)) }
         assertEquals(ids.size, badges.distinct().size)
         ids.zip(badges).forEach { (id, resource) ->

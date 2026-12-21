@@ -4,11 +4,14 @@ import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.ConversationSummary
 import com.galiais.agent.engine.CustomProvider
+import com.galiais.agent.engine.DelegationApprovalSnapshot
+import com.galiais.agent.engine.DelegationOverride
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.MAX_CONCURRENT_DELEGATIONS_PER_PARENT
 import com.galiais.agent.engine.MAX_DELEGATION_TASK_CHARS
+import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderProtocol
 import com.galiais.agent.engine.SettingsState
@@ -17,6 +20,7 @@ import com.galiais.agent.engine.cleanDelegationText
 import com.galiais.agent.engine.formatDelegationDuration
 import com.galiais.agent.engine.formatDelegationResultForParent
 import com.galiais.agent.engine.normalizeDelegationEffort
+import com.galiais.agent.engine.resolveDelegationLaunchConfig
 import com.galiais.agent.engine.resolveDelegationProviderId
 import com.galiais.agent.engine.shouldAutoApproveDelegation
 import com.galiais.agent.engine.summarizeDelegationChildProgress
@@ -292,5 +296,58 @@ class DelegationCoordinatorTest {
         val matches = findTurnSearchMatches(listOf(singleBlock), "协议并发审查")
         assertEquals(1, matches.size)
         assertEquals("del-1", matches.first().itemId)
+    }
+
+    @Test
+    fun readOnlyDelegationForcesLeastPrivilegeAcrossAllEnginesAndNeverInheritsBypass() {
+        val cwd = "/home/agent/workspace/project"
+        val trustedSettings = SettingsState(trustedProjects = setOf(cwd), approvalPolicy = "never")
+        val codexFullParent = stateOf(ConversationKey(EngineKind.CODEX, "p-cx"), approvalPolicy = "never")
+        val claudeFullParent = stateOf(ConversationKey(EngineKind.CLAUDE, "p-cl"), permissionMode = "bypassPermissions")
+        val openCodeEngine = EngineKind.of("opencode2")
+        val openCodeFullParent = stateOf(ConversationKey(openCodeEngine, "p-oc"), permissionMode = "build").copy(bypassPermissions = true)
+
+        val codexRo = resolveDelegationLaunchConfig(
+            from = EngineKind.CODEX, parentState = codexFullParent, settings = trustedSettings,
+            resolvedCwd = cwd, explicitTarget = EngineKind.CODEX, readOnly = true,
+        )
+        assertTrue(codexRo.readOnly)
+        assertEquals("read-only", codexRo.permissionMode)
+        assertEquals("read-only", codexRo.sandboxMode)
+        assertEquals("plan", codexRo.collaborationMode)
+        assertFalse(codexRo.bypassPermissions)
+
+        val claudeRo = resolveDelegationLaunchConfig(
+            from = EngineKind.CLAUDE, parentState = claudeFullParent, settings = trustedSettings,
+            resolvedCwd = cwd, explicitTarget = EngineKind.CLAUDE, readOnly = true,
+        )
+        assertTrue(claudeRo.readOnly)
+        assertEquals("plan", claudeRo.permissionMode)
+        assertFalse(claudeRo.bypassPermissions)
+
+        val openCodeRo = resolveDelegationLaunchConfig(
+            from = openCodeEngine, parentState = openCodeFullParent, settings = trustedSettings,
+            resolvedCwd = cwd, explicitTarget = openCodeEngine, readOnly = true,
+        )
+        assertTrue(openCodeRo.readOnly)
+        assertEquals("plan", openCodeRo.permissionMode)
+        assertFalse(openCodeRo.bypassPermissions)
+
+        // Approval snapshot edits must preserve readOnly and never escalate to bypass
+        val snapshot = DelegationApprovalSnapshot(
+            from = EngineKind.CLAUDE, parent = claudeFullParent, settings = trustedSettings,
+            cwd = cwd, original = claudeRo, resuming = false, readOnly = true,
+        )
+        val editedToCodex = snapshot.edited(DelegationOverride(agentId = "codex"))
+        assertTrue(editedToCodex.readOnly)
+        assertEquals("read-only", editedToCodex.permissionMode)
+        assertEquals("read-only", editedToCodex.sandboxMode)
+        assertFalse(editedToCodex.bypassPermissions)
+
+        val pendingReq = PendingRequest.Delegation(
+            engine = EngineKind.CLAUDE, requestId = "r1", conversation = parentKey,
+            target = EngineKind.CODEX, task = "audit", cwd = cwd, readOnly = true,
+        )
+        assertTrue(pendingReq.readOnly)
     }
 }

@@ -2,9 +2,12 @@ package com.galiais.agent
 
 import com.galiais.agent.engine.DraftAttachmentStore
 import com.galiais.agent.engine.DraftAttachments
+import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ImageAttachment
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.PendingClaudeDocument
+import com.galiais.agent.engine.QueuedSubmission
+import com.galiais.agent.engine.SlashCommand
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.ui.ChatTopBarStatus
 import com.galiais.agent.ui.ChatSearchMatch
@@ -12,12 +15,19 @@ import com.galiais.agent.ui.ComposerPrimaryAction
 import com.galiais.agent.ui.FileChangeSummary
 import com.galiais.agent.ui.SendBlockReason
 import com.galiais.agent.ui.TurnBlock
+import com.galiais.agent.ui.builtInSlashCommands
+import com.galiais.agent.ui.codexGoalArgument
 import com.galiais.agent.ui.computeApprovalDockBudget
 import com.galiais.agent.ui.computeChatTopBarStatus
 import com.galiais.agent.ui.computeComposerState
+import com.galiais.agent.ui.filterInlineSlashCommands
 import com.galiais.agent.ui.findTurnSearchMatches
 import com.galiais.agent.ui.formatMultiImageImportNotice
+import com.galiais.agent.ui.hasFloatingScrollControlRoom
+import com.galiais.agent.ui.inlineSuggestionHeightDp
+import com.galiais.agent.ui.shouldEmbedScrollControlInDeliveryBar
 import com.galiais.agent.ui.mergeDraftAttachmentImages
+import com.galiais.agent.ui.parseInlineSlashQuery
 import com.galiais.agent.ui.resolveRunningDeliveryHint
 import com.galiais.agent.ui.shouldShowExternalQueueSteerDock
 import com.galiais.agent.ui.shouldShowInlineBlockBanner
@@ -139,13 +149,14 @@ class ChatComposerAndDraftTest {
     @Test fun queueSupportsAnyRunningTextDraftAndRejectsBlockedStates() {
         assertTrue(computeComposerState(running = true, canSteerMode = true, hasText = true).canQueue)
         assertTrue(computeComposerState(running = true, canSteerMode = false, hasText = true).canQueue)
+        assertTrue(computeComposerState(running = true, canSteerMode = true, hasImages = true).canQueue)
+        assertTrue(computeComposerState(running = true, canSteerMode = false, hasText = true, hasImages = true).canQueue)
+        assertTrue(computeComposerState(running = true, canSteerMode = true, hasText = true, hasDocument = true).canQueue)
+        assertTrue(computeComposerState(running = true, canSteerMode = false, hasDocument = true).canQueue)
         val blocked = listOf(
             computeComposerState(hasText = true),
             computeComposerState(canSteerMode = true, hasText = true),
             computeComposerState(running = true, canSteerMode = true),
-            computeComposerState(running = true, canSteerMode = true, hasImages = true),
-            computeComposerState(running = true, canSteerMode = true, hasText = true, hasImages = true),
-            computeComposerState(running = true, canSteerMode = true, hasText = true, hasDocument = true),
             computeComposerState(running = true, canSteerMode = true, hasText = true, awaitingApproval = true),
             computeComposerState(running = true, canSteerMode = true, hasText = true, runtimeReady = false),
             computeComposerState(running = true, canSteerMode = true, hasText = true, submitting = true),
@@ -556,14 +567,85 @@ class ChatComposerAndDraftTest {
         assertTrue(runningQueueable.canQueue)
         assertFalse(shouldShowInlineBlockBanner(pluginDriverMissing = false, hasPayload = true, composerState = runningQueueable))
 
-        // 运行中附带图片无法排队：保留内联阻塞提示
+        // 运行中附带图片同样可排队：外置托盘承接排队提示与动作
         val runningWithImage = computeComposerState(running = true, canSteerMode = false, hasText = true, hasImages = true)
-        assertFalse(runningWithImage.canQueue)
-        assertTrue(shouldShowInlineBlockBanner(pluginDriverMissing = false, hasPayload = true, composerState = runningWithImage))
+        assertTrue(runningWithImage.canQueue)
+        assertFalse(shouldShowInlineBlockBanner(pluginDriverMissing = false, hasPayload = true, composerState = runningWithImage))
 
         // 其余阻塞状态（如需要信任项目）依然显示
         val needsTrust = computeComposerState(needsTrust = true, hasText = true)
         assertTrue(shouldShowInlineBlockBanner(pluginDriverMissing = false, hasPayload = true, composerState = needsTrust))
+    }
+
+    @Test fun inlineSlashPopupMatchesAsciiFullWidthAndRunningSafeCommands() {
+        assertEquals("", parseInlineSlashQuery("/"))
+        assertEquals("", parseInlineSlashQuery("／"))
+        assertEquals("go", parseInlineSlashQuery(" /GO"))
+        assertEquals("usage", parseInlineSlashQuery("／usage"))
+        assertNull(parseInlineSlashQuery("/review check"))
+        assertNull(parseInlineSlashQuery("/goal\nnext"))
+        assertNull(parseInlineSlashQuery("hello /usage"))
+
+        val codexCmds = builtInSlashCommands(EngineKind.CODEX) +
+            SlashCommand("myplugin", "自定义插件指令", localAction = "hostplugin:local.demo:myplugin")
+        val idleAll = filterInlineSlashCommands("/", codexCmds, running = false)
+        assertTrue("All built-in & plugin commands reachable when idle", idleAll.size > 8)
+        assertTrue(idleAll.any { it.name == "goal" })
+        assertTrue(idleAll.any { it.name == "myplugin" })
+
+        val fullWidthGoal = filterInlineSlashCommands("／g", codexCmds, running = false)
+        assertEquals("goal", fullWidthGoal.first().name)
+        assertEquals("fix bug", codexGoalArgument(EngineKind.CODEX, "／goal fix bug"))
+
+        // 运行中输入 `/` 或 `／` 依然弹出运行中安全命令（并排除 compact/rewind/clear）
+        val runningSlash = filterInlineSlashCommands("/", codexCmds, running = true)
+        val runningNames = runningSlash.map { it.name }.toSet()
+        assertTrue("usage" in runningNames)
+        assertTrue("queue" in runningNames)
+        assertTrue("agents" in runningNames)
+        assertTrue("goal" in runningNames)
+        assertTrue("myplugin" in runningNames)
+        assertFalse("compact" in runningNames)
+        assertFalse("rewind" in runningNames)
+        assertFalse("clear" in runningNames)
+    }
+
+    @Test fun inlineSuggestionsSitBetweenRunningControlsAndTheEditor() {
+        val root = listOf(File("."), File("..")).first { File(it, "app/src/main/java").isDirectory }
+        val chat = File(root, "app/src/main/java/com/galiais/agent/ui/ChatScreen.kt").readText()
+        val queue = chat.indexOf("ChatQueueAndSteerDock(")
+        val plugin = chat.indexOf("slotName = \"chat.composerBar\"")
+        val panel = chat.indexOf("chat-inline-slash-popup")
+        val field = chat.indexOf("shape = D.composerShape")
+        assertTrue("Running controls must appear above suggestions", queue >= 0 && panel > queue)
+        assertTrue("No toolbar should separate suggestions from the input", plugin in 0 until panel && panel < field)
+        // Remaining space excludes the editor and any running delivery controls.
+        assertEquals(194f, inlineSuggestionHeightDp(200f, floatingScrollControl = false), 0f)
+        assertEquals(144f, inlineSuggestionHeightDp(200f, floatingScrollControl = true), 0f)
+        assertEquals(74f, inlineSuggestionHeightDp(80f, floatingScrollControl = true), 0f)
+        assertEquals(240f, inlineSuggestionHeightDp(580f, floatingScrollControl = true), 0f)
+        assertEquals(0f, inlineSuggestionHeightDp(4f, floatingScrollControl = false), 0f)
+    }
+
+    @Test fun queuedSubmissionPreviewAndSteerCapabilityReflectAttachments() {
+        val img = ImageAttachment("i1", "shot.png", "image/png", "AA==", 1)
+        val doc = PendingClaudeDocument("spec.pdf", "application/pdf", "JVBERg==", true)
+
+        val withImg = QueuedSubmission("q1", "请看截图", editable = true, attachments = listOf(img))
+        assertEquals("[1张图片] 请看截图", withImg.displayPreview)
+        assertTrue(withImg.canSteerNow)
+
+        val imgOnly = QueuedSubmission("q2", "", editable = true, attachments = listOf(img, img))
+        assertEquals("[2张图片]", imgOnly.displayPreview)
+        assertTrue(imgOnly.canSteerNow)
+
+        val uncachedImg = QueuedSubmission("q3", "远端图片", editable = false, attachments = emptyList(), imageCount = 1)
+        assertEquals("[1张图片] 远端图片", uncachedImg.displayPreview)
+        assertFalse(uncachedImg.canSteerNow)
+
+        val withDoc = QueuedSubmission("q4", "总结一下", editable = true, document = doc)
+        assertEquals("[文档: spec.pdf] 总结一下", withDoc.displayPreview)
+        assertFalse(withDoc.canSteerNow)
     }
 
     @Test fun queueAndSteerDockLivesOutsideComposerAndAdaptsToActiveTheme() {
@@ -583,5 +665,31 @@ class ChatComposerAndDraftTest {
         assertTrue("Use the themed send icon for the delivery hint", deliveryBar.contains("GaliaisIcons.Send"))
         assertTrue("ChatQueueAndSteerDock must use theme-adaptive SolButton", deliveryBar.contains("SolButton("))
         assertFalse("ChatQueueAndSteerDock must not hardcode engine brand colors", dockImpl.contains("agentAccent(") || dockImpl.contains("agentTint("))
+    }
+
+    @Test fun scrollToLatestNeverGetsTrappedBetweenPlanOrBannersAndDeliveryBar() {
+        // 仅当运行中投递条本身处于底栏最顶层时才内嵌回到底部按钮；上方存在执行步骤/审批/预览/横幅时必须浮于整块底栏之上
+        assertTrue(shouldEmbedScrollControlInDeliveryBar(showDeliveryBar = true, hasContentAboveDeliveryBar = false))
+        assertFalse(shouldEmbedScrollControlInDeliveryBar(showDeliveryBar = true, hasContentAboveDeliveryBar = true))
+        assertFalse(shouldEmbedScrollControlInDeliveryBar(showDeliveryBar = false, hasContentAboveDeliveryBar = false))
+        assertFalse(shouldEmbedScrollControlInDeliveryBar(showDeliveryBar = false, hasContentAboveDeliveryBar = true))
+
+        assertTrue(hasFloatingScrollControlRoom(maxHeightDp = 420f, dockBottomPadDp = 220f))
+        assertFalse(hasFloatingScrollControlRoom(maxHeightDp = 250f, dockBottomPadDp = 220f))
+        assertFalse(hasFloatingScrollControlRoom(maxHeightDp = Float.NaN, dockBottomPadDp = 100f))
+
+        val repoRoot = listOf(File("."), File("..")).first { File(it, "app/src/main/java").isDirectory }
+        val chatSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/ui/ChatScreen.kt").readText()
+        val barSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/ui/ChatComposerBar.kt").readText()
+        val reqSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/ui/RequestCard.kt").readText()
+
+        assertTrue("ChatScreen must gate embedded scroll button via shouldEmbedScrollControlInDeliveryBar",
+            chatSrc.contains("shouldEmbedScrollControlInDeliveryBar(showDeliveryBar, hasContentAboveDeliveryBar)"))
+        assertTrue("ChatScreen must include livePreviewHeightPx in composerBottomPadDp",
+            chatSrc.contains("(dockHeightPx + timelineUi.livePreviewHeightPx).toDp()"))
+        assertTrue("ChatQueueAndSteerDock must align flush at 10.dp with LivePlanDockSlot and Composer",
+            barSrc.substringAfter("internal fun ChatQueueAndSteerDock(").contains("horizontal = 10.dp"))
+        assertTrue("DockedApprovalPanel must align flush at 10.dp with stacked dock cards",
+            reqSrc.substringAfter("fun DockedApprovalPanel(").contains("horizontal = 10.dp"))
     }
 }

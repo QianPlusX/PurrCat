@@ -25,21 +25,78 @@ SKILLS = {"android", "regression", "review", "runtime", "maintenance"}
 # Each script runs in a separate temporary home. A normal exit without a completion
 # marker (for instance an exported function that was never invoked) is insufficient.
 NODE = {
+    "tools/test-plugin-lifecycle.mjs": "PLUGIN_LIFECYCLE_TESTS_PASSED",
+    "tools/test-plugin-runtime.mjs": "PLUGIN_RUNTIME_TESTS_PASSED",
+    "tools/test-plugin-grants.mjs": "PLUGIN_GRANTS_TESTS_PASSED",
+    "tools/test-plugin-market.mjs": "PLUGIN_MARKET_TESTS_PASSED",
+    "tools/test-plugin-sandbox.mjs": "PLUGIN_SANDBOX_TESTS_PASSED",
+    "tools/test-plugin-platform.mjs": "PLUGIN_PLATFORM_TESTS_PASSED",
+    "tools/test-plugin-v2-architecture.mjs": "PLUGIN_V2_ARCHITECTURE_TESTS_PASSED",
+    "tools/test-audit-batch1-m4.mjs": "PASS plugins",
+    "tools/test-audit-batch2-m2-runtime.mjs": "M2 Runtime: driver isolation, terminal handoff, image routing, transcript and native copy checks passed",
+    "tools/test-audit-batch3-m1.mjs": "AUDIT_BATCH3_M1_PASSED",
+    "tools/test-audit-batch3-m5-ssh.mjs": "PASS dynamic tunnel native pin, rotation and revocation",
+    "tools/test-audit-batch4-m1.mjs": "Batch 4 M1 tests passed",
+    "tools/test-provider-advanced.mjs": "Provider advanced: quirks, balance, matrix, per-key subset, diagnose, dynamic vars and self-healing passed.",
+    "tools/test-resumable-download.mjs": "ALL 5 RESUMABLE DOWNLOAD TESTS PASSED!",
     "tools/self-test.mjs": "ALL_SELF_TESTS_PASSED",
+    "tools/test-self-build.mjs": "SELF_BUILD_TESTS_PASSED",
+    "tools/test-keepalive.mjs": "KEEPALIVE_TESTS_PASSED",
+    "tools/test-self-update-watchdog.mjs": "SELF_UPDATE_WATCHDOG_HARDENING_TESTS_PASSED",
     "tools/test-audit-batch2-m2-android.mjs": "Claude lifecycle, targeted fork rejection and preparing Hub cancellation passed",
     "tools/test-native-ctl.mjs": "NATIVE_CTL_TESTS_PASSED",
     "tools/test-cross-protocol-matrix.mjs": "ALL_CROSS_PROTOCOL_MATRIX_TESTS_PASSED",
     "tools/test-ci-components.mjs": "CI_COMPONENTS_TESTS_PASSED",
+    "tools/test-web-search-proxy.mjs": "web-search-proxy: ok",
+    "tools/test-web-fetch-proxy.mjs": "web-fetch-proxy: ok",
+    "tools/test-agent-hub-configure.mjs": "AGENT_HUB_CONFIGURE_TESTS_PASSED",
+    "tools/test-tool-details.mjs": "TOOL_DETAILS_TESTS_PASSED",
+    "tools/test-live-context-usage.mjs": "LIVE_CONTEXT_USAGE_TESTS_PASSED",
+    "tools/test-subagent-all-agents.mjs": "PASS: test-subagent-all-agents.mjs (Antigravity + Claude + OpenCode + OMP + packaging checks)",
+    "tools/test-provider-model-catalog.mjs": "PROVIDER_MODEL_CATALOG_TESTS_PASSED",
+    "tools/test-unified-gateway-models.mjs": "UNIFIED_GATEWAY_MODELS_TESTS_PASSED",
+    "tools/test-resource-projection.mjs": "resource-projection: ok",
+    "tools/test-computer-use-guard.mjs": "COMPUTER_USE_GUARD_TESTS_PASSED",
+    "tools/test-agent-capabilities.mjs": "AGENT_CAPABILITIES_TESTS_PASSED",
+    "tools/test-mcp-spawn-gate.mjs": "MCP_SPAWN_GATE_TESTS_PASSED",
+    "tools/test-mcp-pool-gateway.mjs": "MCP_POOL_GATEWAY_TESTS_PASSED",
+    "tools/test-adaptive-backpressure.mjs": "ADAPTIVE_BACKPRESSURE_TESTS_PASSED",
+    "tools/test-irq-controller.mjs": "IRQ_CONTROLLER_TESTS_PASSED",
+    "tools/test-session-ledger.mjs": "SESSION_LEDGER_TESTS_PASSED",
+    "tools/test-memory-scoring.mjs": "MEMORY_SCORING_TESTS_PASSED",
+    "tools/test-memory-lessons-and-gate.mjs": "MEMORY_LESSONS_GATE_TESTS_PASSED",
+    "tools/test-memory-dream-and-crystallize.mjs": "MEMORY_DREAM_CRYSTALLIZE_TESTS_PASSED",
+    "tools/test-credential-redactor.mjs": "CREDENTIAL_REDACTOR_TESTS_PASSED",
+    "tools/test-security-event-log.mjs": "SECURITY_EVENT_LOG_TESTS_PASSED",
+    "tools/test-policy-leaves.mjs": "POLICY_LEAVES_TESTS_PASSED",
+    "tools/test-hub-extensions.mjs": "HUB_EXTENSIONS_TESTS_PASSED",
+    "tools/test-liveness-oracle.mjs": "LIVENESS_ORACLE_TESTS_PASSED",
+    "tools/test-pre-tool-gate.mjs": "PRE_TOOL_GATE_TESTS_PASSED",
+    "tools/test-network-recovery.mjs": "NETWORK_RECOVERY_TESTS_PASSED",
+    "tools/test-pi-rpc-driver.mjs": "test-pi-rpc-driver: ALL PASSED",
+    "tools/test-env-hub.mjs": "ENV_HUB_TESTS_PASSED",
+    "tools/test-account-tier-model-sync-and-audit-fixes.mjs": "ACCOUNT_TIER_MODEL_SYNC_AND_AUDIT_FIXES_PASSED",
+    "tools/test-model-pinning-stability.mjs": "MODEL_PINNING_STABILITY_PASSED",
+    "tools/test-in-app-browser.mjs": "IN_APP_BROWSER_TESTS_PASSED",
 }
-SELF_TESTS = {"tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
-              "tools/test-claude-turn-lifecycle.mjs"}
+SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
+              "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",
+              "tools/test-agent-control.mjs", "tools/test-agent-cloning-and-linux-envs.mjs",
+              "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs"}
 TAP = [
-    "tools/test-catalog-frames.mjs", "tools/test-cli-watch.mjs",
-    "tools/test-audit-batch1-m3.mjs", "tools/test-audit-batch1-m6.mjs",
-    "tools/test-audit-batch2-m3-render.mjs", "tools/test-audit-batch2-m4.mjs",
-    "tools/test-audit-batch3-m5-fs.mjs", "tools/test-audit-batch3-m6-debug.mjs",
-    "tools/test-audit-batch3-m6-pc.mjs", "tools/test-audit-batch4-m4.mjs",
-    "tools/test-audit-batch4-m5.mjs", "tools/test-audit-batch4-m6.mjs",
+    "tools/test-catalog-frames.mjs",
+    "tools/test-cli-watch.mjs",
+    "tools/test-sol-system.mjs",
+    "tools/test-audit-batch1-m3.mjs",
+    "tools/test-audit-batch1-m6.mjs",
+    "tools/test-audit-batch2-m3-render.mjs",
+    "tools/test-audit-batch2-m4.mjs",
+    "tools/test-audit-batch3-m5-fs.mjs",
+    "tools/test-audit-batch3-m6-debug.mjs",
+    "tools/test-audit-batch3-m6-pc.mjs",
+    "tools/test-audit-batch4-m4.mjs",
+    "tools/test-audit-batch4-m5.mjs",
+    "tools/test-audit-batch4-m6.mjs",
 ]
 
 
@@ -192,9 +249,92 @@ def verify_rules():
         paths = project_files()
         gaps = plan(paths)["unmatched"]
         print("路径归类", len(paths) - len(gaps), "/", len(paths))
-        sources = [p for p in gaps if p.startswith(("app/src/", "runtime/", "pc-agent/", "pc-agent-native/"))]
+        sources = [p for p in gaps if p.startswith(("app/src/", "runtime/", "pc-agent/", "pc-agent-native/", "panel/", "panel-protocol/", "sol-core/", "plugins/", "sdk/"))]
         if sources:
             raise SystemExit(f"请为新增源码登记关联测试或人工验收入口 {sources[:8]}")
+    verify_file_line_cap()
+    verify_node_no_skip()
+
+
+FILE_LINE_CAP = 2000
+FILE_LINE_CAP_BASELINE = Path("tools/baselines/file-line-cap-baseline.txt")
+UI_COPY_BASELINE = Path("app/src/test/resources/ui-copy-length-baseline.json")
+LINE_CAP_EXTS = {".mjs", ".js", ".cjs", ".kt", ".py", ".sh", ".c"}
+SKIP_TEST_RE = re.compile(r"\b(?:test|it|describe)\.skip\s*\(|\{\s*skip\s*:\s*true\b")
+
+
+def parse_line_cap_baseline(text):
+    rows = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            raise SystemExit(f"行数基线格式错误 {raw}")
+        rows.append((parts[1], int(parts[0])))
+    paths = [p for p, _ in rows]
+    if paths != sorted(paths) or len(paths) != len(set(paths)):
+        raise SystemExit("行数基线必须按相对路径升序且无重复")
+    return dict(rows)
+
+
+def verify_file_line_cap():
+    if not FILE_LINE_CAP_BASELINE.is_file():
+        return
+    baseline = parse_line_cap_baseline(FILE_LINE_CAP_BASELINE.read_text())
+    tracked = project_files() if Path(".git").exists() else [p.as_posix() for p in Path(".").rglob("*") if p.is_file()]
+    actual = {}
+    for rel in tracked:
+        if any(seg in rel.split("/") for seg in ("build", ".gradle", "node_modules", "dist", "downloads")):
+            continue
+        p = Path(rel)
+        if p.suffix not in LINE_CAP_EXTS or not p.is_file():
+            continue
+        count = len(p.read_text(errors="replace").splitlines())
+        if count > FILE_LINE_CAP or rel in baseline:
+            actual[rel] = count
+    for rel, count in sorted(actual.items()):
+        if count > FILE_LINE_CAP:
+            if rel not in baseline:
+                raise SystemExit(f"文件超出 {FILE_LINE_CAP} 行上限且未在基线中：{rel} ({count})")
+            if count > baseline[rel]:
+                raise SystemExit(f"基线大文件不允许继续膨胀：{rel} ({count} > {baseline[rel]})")
+    for rel, limit in sorted(baseline.items()):
+        count = actual.get(rel, 0)
+        if count <= FILE_LINE_CAP:
+            raise SystemExit(f"请从行数基线移除已缩减至上限内的文件：{rel} ({count} <= {FILE_LINE_CAP})")
+
+
+def verify_node_no_skip():
+    tools_dir = Path("tools")
+    if not tools_dir.is_dir():
+        return
+    candidates = list(sorted(tools_dir.glob("test-*.mjs")))
+    self_test = tools_dir / "self-test.mjs"
+    if self_test.is_file():
+        candidates.append(self_test)
+    for file in candidates:
+        if SKIP_TEST_RE.search(file.read_text(errors="replace")):
+            raise SystemExit(f"Node 测试禁止跳过用例 {file}")
+
+
+def verify_ratchet_monotonic(base):
+    if not base or not Path(".git").exists():
+        return
+    commit = revision(base)
+    if FILE_LINE_CAP_BASELINE.is_file() and git("ls-tree", "--name-only", commit, str(FILE_LINE_CAP_BASELINE)):
+        old_cap = parse_line_cap_baseline(git("show", f"{commit}:{FILE_LINE_CAP_BASELINE}"))
+        new_cap = parse_line_cap_baseline(FILE_LINE_CAP_BASELINE.read_text())
+        for rel, limit in new_cap.items():
+            if rel not in old_cap or limit > old_cap[rel]:
+                raise SystemExit(f"行数基线只允许收紧，禁止新增或放大：{rel} ({limit})")
+    if UI_COPY_BASELINE.is_file() and git("ls-tree", "--name-only", commit, str(UI_COPY_BASELINE)):
+        old_ui = json.loads(git("show", f"{commit}:{UI_COPY_BASELINE}"))
+        new_ui = json.loads(UI_COPY_BASELINE.read_text())
+        for key, limit in new_ui.items():
+            if key not in old_ui or limit > old_ui[key]:
+                raise SystemExit(f"UI 文案基线只允许收紧，禁止新增或放大：{key} ({limit})")
 
 
 def verify(base=None):
@@ -209,6 +349,7 @@ def verify(base=None):
                 missing = old - required[kind]
                 if missing:
                     raise SystemExit(f"删除了历史回归 {kind} {sorted(missing)}")
+        verify_ratchet_monotonic(base)
     areas = matrix()["areas"]
     for kind, source, field in [("JVM", "test", "jvm"), ("设备", "androidTest", "device")]:
         inventory = test_inventory(source)
@@ -321,15 +462,26 @@ def node_receipts(script, lines):
 
 
 def run_node(required):
-    ran = set()
-    for script in [*NODE, *TAP]:
+    import concurrent.futures
+    scripts = [*NODE, *TAP]
+
+    def _run_one(script):
         with tempfile.TemporaryDirectory(prefix="purrcat-tests-") as home:
-            print("运行", script, flush=True)
             cmd = ["node", *(["--test", "--test-reporter=tap"] if script in TAP else []), script]
-            process = subprocess.run(cmd, env=dict(os.environ, HOME=home), stdout=subprocess.PIPE, text=True)
-            print(process.stdout, end="", flush=True)
-            process.check_returncode()
-            ran |= node_receipts(script, process.stdout)
+            process = subprocess.run(cmd, env=dict(os.environ, HOME=home), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return script, process.returncode, process.stdout
+
+    ran = set()
+    max_workers = max(1, min(2, os.cpu_count() or 2))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_run_one, script) for script in scripts]
+        for fut in futures:
+            script, rc, out = fut.result()
+            print("运行", script, flush=True)
+            print(out, end="", flush=True)
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, ["node", script], output=out)
+            ran |= node_receipts(script, out)
     if missing := required - ran:
         raise SystemExit(f"Node 未执行 {sorted(missing)}")
     return sorted(ran)
@@ -337,9 +489,9 @@ def run_node(required):
 
 def gradle(device_abi=None):
     tasks = ([":app:assembleDebug", ":app:assembleDebugAndroidTest"] if device_abi
-             else [":app:testDebugUnitTest", ":app:compileDebugAndroidTestKotlin"])
-    args = ["bash", "gradlew", *tasks, "-PsolbraidDeviceAcceptance=true",
-            "-PsolbraidAbis=" + (device_abi or "arm64-v8a")]
+             else [":app:testDebugUnitTest", ":app:compileDebugAndroidTestKotlin", ":panel:compileDebugKotlin"])
+    args = ["bash", "gradlew", *tasks, "-PgaliaisDeviceAcceptance=true",
+            "-PgaliaisAbis=" + (device_abi or "arm64-v8a")]
     if platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64"):
         args.extend(["-Pkotlin.compiler.execution.strategy=in-process", "--max-workers=3"])
         sdk = os.environ.get("ANDROID_HOME")

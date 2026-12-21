@@ -80,4 +80,21 @@ object DhizukuBridge {
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         true
     }.getOrDefault(false)
+
+    /** 优先触发 Dhizuku 权限授权入口，回退至打开 Dhizuku 主应用。 */
+    fun requestPermission(context: Context): Boolean {
+        val direct = runCatching {
+            val intent = Intent("$PACKAGE.action.request.permission").apply {
+                setPackage(PACKAGE)
+                putExtra("package", context.packageName)
+                putExtra("uid", android.os.Process.myUid())
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (context.packageManager.resolveActivity(intent, 0) != null) {
+                context.startActivity(intent)
+                true
+            } else false
+        }.getOrDefault(false)
+        return direct || openDhizukuApp(context)
+    }
 }

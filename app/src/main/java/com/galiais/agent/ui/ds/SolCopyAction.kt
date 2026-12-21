@@ -23,9 +23,10 @@ private enum class CopyStatus { Idle, Copying, Copied, Failed }
 fun SolCopyAction(
     label: String,
     modifier: Modifier = Modifier,
+    targetKey: Any = label,
     onCopy: suspend () -> Unit,
-) {
-    var status by remember(label) { mutableStateOf(CopyStatus.Idle) }
+) = androidx.compose.runtime.key(remember(label, targetKey) { Any() }) {
+    var status by remember { mutableStateOf(CopyStatus.Idle) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(status) {
         if (status == CopyStatus.Copied) {

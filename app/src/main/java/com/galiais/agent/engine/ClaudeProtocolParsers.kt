@@ -1,5 +1,6 @@
 package com.galiais.agent.engine
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -509,4 +510,103 @@ internal fun formatClaudeRefusalNoFallbackNotice(message: JSONObject): String {
         if (explanation != null) append("：${explanation.take(180)}")
         append("。可长按上一条消息编辑后重新发送。")
     }
+}
+
+/** 格式化 Claude Code SDK `TerminalReason` 枚举（覆盖 0.3.346 全部 20 项官方终止原因）。 */
+internal fun formatClaudeTerminalReason(reason: String?): String? {
+    val clean = reason?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+    return when (clean) {
+        "completed", "background_requested" -> null
+        "five_hour_line_reached" -> "已触达 5 小时滚动配额上限"
+        "rapid_refill_breaker" -> "触发短时高频消费熔断保护"
+        "budget_exhausted" -> "会话预算额度已耗尽"
+        "blocking_limit" -> "触发订阅或组织阻塞限额"
+        "max_turns" -> "已达到最大执行轮次上限"
+        "prompt_too_long" -> "提示词或上下文长度超出模型上限"
+        "image_error" -> "附带图片格式或大小无法处理"
+        "hook_stopped" -> "生命周期 Hook 已中止本轮执行"
+        "stop_hook_prevented" -> "Stop Hook 阻止了本轮继续"
+        "aborted_tools" -> "工具调用已被中止"
+        "aborted_streaming" -> "流式输出已中断"
+        "tool_deferred" -> "工具调用已延迟处理"
+        "tool_deferred_unavailable" -> "请求的延迟工具当前不可用"
+        "malformed_tool_use_exhausted" -> "模型连续生成无效工具调用，已停止重试"
+        "structured_output_retry_exhausted" -> "结构化输出校验多次失败，已停止重试"
+        "turn_setup_failed" -> "轮次初始化失败"
+        "api_error" -> "Anthropic API 请求异常"
+        "model_error" -> "模型响应异常"
+        else -> "终止原因：$clean"
+    }
+}
+
+/** 格式化 Claude Code `SDKPermissionDenial[]`（含 0.3.346 `auto_mode_unchecked` 诊断）。 */
+internal fun formatClaudePermissionDenials(denials: JSONArray?): String? {
+    if (denials == null || denials.length() == 0) return null
+    val parts = mutableListOf<String>()
+    for (d in denials.objects()) {
+        val tool = d.str("tool_name")?.takeIf { it.isNotBlank() } ?: continue
+        val unchecked = when (d.str("auto_mode_unchecked")) {
+            "no_check_in_session" -> "自动审批未在本会话启用"
+            "no_verdict" -> "自动审批未得出明确判定"
+            "nobody_to_ask" -> "无交互确认通道"
+            else -> null
+        }
+        parts += if (unchecked != null) "$tool（$unchecked）" else tool
+        if (parts.size >= 3) break
+    }
+    if (parts.isEmpty()) return null
+    val more = if (denials.length() > parts.size) " 等 ${denials.length()} 项" else ""
+    return "权限被拒绝：${parts.joinToString("、")}$more"
+}
+
+/** 检查 Claude Code `result.permission_denials` 是否包含 `auto_mode_unchecked` 拒绝项。 */
+internal fun hasClaudeAutoModeUncheckedDenial(message: JSONObject): Boolean =
+    message.optJSONArray("permission_denials")?.objects()?.any { !it.str("auto_mode_unchecked").isNullOrBlank() } == true
+
+/** 格式化 Claude Code `SDKTaskNotificationMessage.task_type` 标签前缀。 */
+internal fun formatClaudeTaskTypePrefix(taskType: String?): String = when (taskType?.trim()?.lowercase(Locale.ROOT)) {
+    "local_bash" -> "后台命令"
+    "local_agent" -> "后台子代理"
+    "remote_agent" -> "远程子代理"
+    "in_process_teammate" -> "协作队友"
+    "local_workflow" -> "后台工作流"
+    "monitor_mcp" -> "MCP 监听任务"
+    "dream" -> "记忆整理任务"
+    else -> "后台任务"
+}
+
+/** 统一格式化 Claude Code `result` 终态提示（覆盖启动失败、网络重试失败、`terminal_reason` 与 `permission_denials`）。 */
+internal fun formatClaudeResultNotice(
+    message: JSONObject,
+    failed: Boolean,
+    detail: String,
+    startupFailure: String?,
+    retryCount: Int,
+    formatNetworkReason: (String) -> String,
+): Pair<String, Boolean>? {
+    val cleanTerm = message.str("terminal_reason")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+    val termHint = formatClaudeTerminalReason(cleanTerm)
+    val denialHint = formatClaudePermissionDenials(message.optJSONArray("permission_denials"))
+    val hasUncheckedDenials = hasClaudeAutoModeUncheckedDenial(message)
+    if (failed) {
+        val base = when {
+            startupFailure != null -> formatClaudeStartupFailure(startupFailure, detail, message.optJSONObject("invalid_config_file"))
+            retryCount > 0 -> "${formatNetworkReason(detail)}，已自动重试 $retryCount 次仍失败：$detail"
+            detail.isBlank() && denialHint != null -> if (termHint != null) "Claude Code $termHint · $denialHint" else "Claude Code 自动审批拦截 · $denialHint"
+            termHint != null && detail.isNotBlank() && !detail.contains(termHint) -> "Claude Code 本轮失败（$termHint）：$detail"
+            termHint != null -> "Claude Code 本轮失败：$termHint"
+            else -> "Claude Code 本轮失败：$detail"
+        }
+        val full = if (denialHint != null && !base.contains(denialHint)) "$base\n$denialHint" else base
+        return full to true
+    }
+    val effectiveDenial = denialHint?.takeIf { termHint != null || hasUncheckedDenials }
+    val nonErrParts = listOfNotNull(termHint, effectiveDenial)
+    if (nonErrParts.isEmpty()) return null
+    val isWarnErr = cleanTerm in setOf(
+        "five_hour_line_reached", "rapid_refill_breaker", "budget_exhausted", "blocking_limit",
+        "tool_deferred_unavailable", "prompt_too_long", "image_error", "turn_setup_failed",
+        "api_error", "model_error", "malformed_tool_use_exhausted", "structured_output_retry_exhausted", "max_turns",
+    )
+    return ("Claude Code 本轮已结束 · " + nonErrParts.joinToString("；")) to isWarnErr
 }

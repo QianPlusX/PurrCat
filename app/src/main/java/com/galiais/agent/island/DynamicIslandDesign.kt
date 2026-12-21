@@ -1,5 +1,6 @@
 package com.galiais.agent.island
 
+import com.galiais.sol.SolTokens as Tokens
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -37,18 +38,18 @@ internal data class IslandVisualPalette(
 
 internal object DynamicIslandDesign {
 
-    const val SURFACE_COLLAPSED: Int = 0xFF050608.toInt()
-    const val SURFACE_EXPANDED: Int = 0xFA0A0C10.toInt()
-    const val GLASS_BTN_FILL: Int = 0x18FFFFFF
-    const val GLASS_BTN_STROKE: Int = 0x26FFFFFF
-    const val DANGER_BTN_FILL: Int = 0x26EF4444
-    const val DANGER_BTN_STROKE: Int = 0x48EF4444
-    const val DANGER_BTN_TEXT: Int = 0xFFFCA5A5.toInt()
-    const val TEXT_PRIMARY: Int = 0xFFF8FAFC.toInt()
-    const val TEXT_SECONDARY: Int = 0xFFA2ACC0.toInt()
-    const val TEXT_MUTED: Int = 0xFF8B93A7.toInt()
-    const val HANDLE_COLOR: Int = 0x2EFFFFFF
-    const val CLOSE_BG_COLOR: Int = 0x16FFFFFF
+    const val SURFACE_COLLAPSED: Int = Tokens.ISLAND_COLLAPSED
+    const val SURFACE_EXPANDED: Int = Tokens.ISLAND_EXPANDED
+    const val GLASS_BTN_FILL: Int = Tokens.ISLAND_GLASS_FILL
+    const val GLASS_BTN_STROKE: Int = Tokens.ISLAND_GLASS_STROKE
+    const val DANGER_BTN_FILL: Int = Tokens.ISLAND_DANGER_FILL
+    const val DANGER_BTN_STROKE: Int = Tokens.ISLAND_DANGER_STROKE
+    const val DANGER_BTN_TEXT: Int = Tokens.ISLAND_DANGER_TEXT
+    const val TEXT_PRIMARY: Int = Tokens.ISLAND_PRIMARY
+    const val TEXT_SECONDARY: Int = Tokens.ISLAND_SECONDARY
+    const val TEXT_MUTED: Int = Tokens.ISLAND_MUTED
+    const val HANDLE_COLOR: Int = Tokens.ISLAND_HANDLE
+    const val CLOSE_BG_COLOR: Int = Tokens.ISLAND_CLOSE
 
     const val SLIM_BASE_HEIGHT_DP: Float = 25f
     const val SLIM_MAX_HEIGHT_DP: Float = 29f
@@ -62,39 +63,22 @@ internal object DynamicIslandDesign {
         else -> if (progress == null) R.drawable.sol_yarn_ball else 0
     }
 
+    private fun palette(accent: Int, text: Int, rim: Int, fill: Int, stroke: Int) =
+        IslandVisualPalette(accent, text, Tokens.ISLAND_ON_ACCENT, tint(rim, accent),
+            tint(fill, accent), tint(stroke, accent))
+
+    private fun tint(alpha: Int, color: Int): Int = (alpha shl 24) or (color and 0xFFFFFF)
+
+    private val warning = palette(Tokens.ISLAND_WARNING, Tokens.ISLAND_WARNING_TEXT, 98, 38, 92)
+    private val success = palette(Tokens.ISLAND_SUCCESS, Tokens.ISLAND_SUCCESS_TEXT, 66, 34, 82)
+    private val danger = palette(Tokens.ISLAND_DANGER, Tokens.ISLAND_DANGER_TEXT, 85, 38, 92)
+    private val info = palette(Tokens.ISLAND_INFO, Tokens.ISLAND_INFO_TEXT, 36, 34, 76)
+
     fun paletteFor(phase: IslandPhase): IslandVisualPalette = when (phase) {
-        IslandPhase.APPROVAL, IslandPhase.QUESTION -> IslandVisualPalette(
-            accentColor = 0xFFF59E0B.toInt(),
-            softAccentText = 0xFFFCD34D.toInt(),
-            primaryBtnText = 0xFF090B10.toInt(),
-            rimStrokeColor = 0x62F59E0B,
-            emblemFillColor = 0x26F59E0B,
-            emblemStrokeColor = 0x5CEAB308,
-        )
-        IslandPhase.COMPLETED -> IslandVisualPalette(
-            accentColor = 0xFF10B981.toInt(),
-            softAccentText = 0xFF6EE7B7.toInt(),
-            primaryBtnText = 0xFF06130E.toInt(),
-            rimStrokeColor = 0x4210B981,
-            emblemFillColor = 0x2210B981,
-            emblemStrokeColor = 0x5210B981,
-        )
-        IslandPhase.FAILED -> IslandVisualPalette(
-            accentColor = 0xFFEF4444.toInt(),
-            softAccentText = 0xFFFCA5A5.toInt(),
-            primaryBtnText = Color.WHITE,
-            rimStrokeColor = 0x55EF4444,
-            emblemFillColor = 0x26EF4444,
-            emblemStrokeColor = 0x5CEf4444,
-        )
-        else -> IslandVisualPalette(
-            accentColor = 0xFF3B82F6.toInt(),
-            softAccentText = 0xFF93C5FD.toInt(),
-            primaryBtnText = Color.WHITE,
-            rimStrokeColor = 0x24FFFFFF,
-            emblemFillColor = 0x223B82F6,
-            emblemStrokeColor = 0x4C3B82F6,
-        )
+        IslandPhase.APPROVAL, IslandPhase.QUESTION -> warning
+        IslandPhase.COMPLETED -> success
+        IslandPhase.FAILED -> danger
+        else -> info
     }
 
     /**

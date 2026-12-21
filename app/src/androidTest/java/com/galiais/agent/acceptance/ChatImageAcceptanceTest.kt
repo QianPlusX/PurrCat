@@ -8,7 +8,6 @@ import android.view.KeyEvent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
@@ -43,7 +42,7 @@ class ChatImageAcceptanceTest {
             DeviceEvidence.write("${description.methodName}-failure.txt", error.stackTraceToString().toByteArray(), "text/plain")
         }
     }
-    @get:Rule(order = 0) val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule(order = 0) val compose = mainScreenComposeRule()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private lateinit var app: GaliaisApplication
     private lateinit var fixture: ProtocolFixture

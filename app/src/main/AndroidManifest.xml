@@ -22,9 +22,29 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.WRITE_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <permission android:name="${applicationId}.permission.SESSION_PANEL" android:protectionLevel="signature" />
     <queries>
+        <package android:name="${panelPackage}" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.rosan.dhizuku" />
         <intent>
@@ -56,7 +76,7 @@
                 android:resource="@xml/file_paths" />
         </provider>
         <provider
-            android:name=".engine.fs.SolbraidDocumentsProvider"
+            android:name=".engine.fs.GaliaisDocumentsProvider"
             android:authorities="${applicationId}.documents"
             android:exported="true"
             android:grantUriPermissions="true"
@@ -66,6 +86,8 @@
             </intent-filter>
         </provider>
         <service android:name=".engine.MaintenanceJobService" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".SessionPanelService" android:exported="true"
+            android:permission="${applicationId}.permission.SESSION_PANEL" />
         <service android:name=".VmRuntimeService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="运行本地 Linux 环境并执行用户授权的编码任务" />
         </service>
@@ -90,8 +112,8 @@
             </intent-filter>
         </service>
         <service
-            android:name=".engine.mobile.SolbraidAccessibilityService"
-            android:exported="false"
+            android:name=".engine.mobile.GaliaisAccessibilityService"
+            android:exported="true"
             android:label="@string/mobile_control_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -102,8 +124,8 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
         <service
-            android:name=".engine.mobile.SolbraidNotificationListenerService"
-            android:exported="false"
+            android:name=".engine.mobile.GaliaisNotificationListenerService"
+            android:exported="true"
             android:label="@string/notification_listener_label"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
@@ -154,7 +176,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="solbraid" android:host="provider" />
+                <data android:scheme="galiais" android:host="provider" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

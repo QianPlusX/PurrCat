@@ -97,6 +97,12 @@ data class WorkTicket(
 ) {
     val dependsOnTicketId get() = dependsOnTicketIds.firstOrNull()
     val active: Boolean get() = stage !in setOf(TicketStage.MERGED, TicketStage.DISCARDED)
+    // Only the initial row inserted atomically with the finding is safe to resume.
+    internal val unstartedRepair: Boolean get() = repair != null && id.startsWith("repair-") &&
+        stage == TicketStage.QUEUED && revision == 1L && !cancelled && !deliveryPending &&
+        attemptId == null && childConversation == null && wantWorktree && !isolated &&
+        ruleFile == repair.file && ruleFile.isNotEmpty() && pendingFollowUp == null &&
+        dependsOnTicketIds.isEmpty() && role == RoleRouteConfig.ROLE_WORKER && !autoReview
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -176,7 +182,7 @@ data class WorkTicket(
             }
             val rawReviewStatus = obj.str("reviewStatus")
             val restoredReviewStatus = if (rawReviewStatus == REVIEW_RUNNING) REVIEW_FAILED else rawReviewStatus
-            return WorkTicket(
+            val ticket = WorkTicket(
                 id = obj.getString("id"),
                 title = obj.optString("title", "未命名工单"),
                 task = obj.optString("task"),
@@ -230,6 +236,11 @@ data class WorkTicket(
                 ruleFile = obj.optString("ruleFile"),
                 repair = obj.obj("repair")?.let(RepairAuthorization::parse),
             )
+            if (obj.str("stage") == TicketStage.QUEUED.id) {
+                val queued = ticket.copy(stage = TicketStage.QUEUED, error = obj.str("error"))
+                if (queued.unstartedRepair) return queued
+            }
+            return ticket
         }
     }
 }
@@ -459,6 +470,7 @@ class SuperAgentCoordinator internal constructor(
     private val deletedTicketIds = mutableSetOf<String>()
     private val ticketPersistence = Mutex()
     private val persistedRevisions = mutableMapOf<String, Long>()
+    private val admittedRepairs = mutableSetOf<String>()
     private var schedulingPaused = true
     private var environment = host.environment
     private var generation = 0L
@@ -537,6 +549,7 @@ class SuperAgentCoordinator internal constructor(
     fun resetActiveJobs() {
         generation++
         schedulingPaused = true
+        admittedRepairs.clear()
         pendingPrompts.clear()
         pendingReviews.clear()
         runningJobs.values.toList().forEach { it.cancel() }
@@ -548,7 +561,7 @@ class SuperAgentCoordinator internal constructor(
         if (planningFlow.value.running) {
             planningFlow.value = planningFlow.value.copy(running = false, error = "运行环境已停止，请就绪后重试")
         }
-        ticketsFlow.value.filter { it.stage == TicketStage.QUEUED }.forEach {
+        ticketsFlow.value.filter { it.stage == TicketStage.QUEUED && !it.unstartedRepair }.forEach {
             upsert(it.copy(stage = TicketStage.BLOCKED_FAILED, error = "运行环境已停止，请就绪后重试", updatedAt = System.currentTimeMillis()))
         }
         ticketsFlow.value.filter { it.reviewStatus == WorkTicket.REVIEW_RUNNING }.forEach {
@@ -560,8 +573,8 @@ class SuperAgentCoordinator internal constructor(
         engine: EngineKind,
         route: RoleRouteConfig,
         parent: ConversationKey? = null,
-    ): CreateOptions = if (engine.isCodexFamily) {
-        CreateOptions(
+    ): CreateOptions = when {
+        engine.isCodexFamily -> CreateOptions(
             providerId = route.providerId,
             model = route.model,
             permissionMode = "untrusted",
@@ -570,8 +583,14 @@ class SuperAgentCoordinator internal constructor(
             parent = parent,
             allowDelegation = false,
         )
-    } else {
-        CreateOptions(
+        engine.isPiFamily -> CreateOptions(
+            providerId = route.providerId,
+            model = route.model,
+            permissionMode = "default",
+            parent = parent,
+            allowDelegation = false,
+        )
+        else -> CreateOptions(
             providerId = route.providerId,
             model = route.model,
             permissionMode = "plan",
@@ -749,17 +768,21 @@ class SuperAgentCoordinator internal constructor(
         return created.toSortedMap().values.toList()
     }
 
-    private fun buildOrchestratorPlanPrompt(goal: String, repoCwd: String): String = buildString {
+    internal fun buildOrchestratorPlanPrompt(goal: String, repoCwd: String): String = buildString {
         appendLine("你是 $APP_NAME Super-Agent 的「总控规划」架构师，当前工作目录：`$repoCwd`。")
-        appendLine("请只读分析项目结构，将用户目标拆解为 1~5 个边界清晰、尽量可并行执行且减少文件冲突的子工单。切勿直接修改代码文件。")
+        appendLine("请只读分析项目结构，将用户目标拆解为 1~5 个边界清晰、尽量可并行执行且无文件冲突的子工单。切勿直接修改代码文件。")
+        appendLine("严格规划纪律：")
+        appendLine("1. 原样复述目标（Verbatim Goal Restatement）：在 summary 与子任务说明中必须原样保留用户目标的核心约束与验收条件，不得擅自删减、软化或扩写需求。")
+        appendLine("2. 单条件直做自检（Single-Condition DIY Test）：若目标属于单一高内聚改动（单文件或紧密耦合的单一模块，可在单次提交内闭环验证），请仅输出 1 个子工单，切勿为并行而人为拆分。")
+        appendLine("3. 并行子任务文件归属互斥（Non-Overlapping Ownership）：任意两个可并行执行（无传递 dependsOn 关系）的子工单，必须在 task 中显式列出各自独占修改的文件/产物清单且严格互不重叠；共享接口、清单或集成接线必须下沉到显式依赖前置任务的下游子工单中。")
         appendLine("请只输出一个 JSON 代码块，结构严格如下：")
         appendLine("```json")
-        appendLine("""{"summary":"一句话总体方案","tasks":[{"title":"简短标题","task":"明确改动范围、目标与验证方式","role":"worker","dependsOn":[]}]}""")
+        appendLine("""{"summary":"原样保留核心目标的一句话总体方案","tasks":[{"title":"简短标题","task":"明确独占文件/产物范围、改动目标与验证方式","role":"worker","dependsOn":[]}]}""")
         appendLine("```")
         appendLine("role 可选 worker 或 reviewer。dependsOn 是前置任务索引数组，从 0 开始。无依赖时填空数组。支持多个前置任务，禁止循环依赖。")
         appendLine("dependencyGate 默认 DEFAULT。需等待所有前置交付用 DELIVERED，通过实测用 VERIFIED，所有前置结束且有失败用 FAILURE，任意结果均可用 FINISHED。")
         appendLine()
-        appendLine("用户目标：")
+        appendLine("用户目标（原样）：")
         append(goal)
     }
 
@@ -837,6 +860,30 @@ class SuperAgentCoordinator internal constructor(
     private var drainAgain = false
 
     // A synchronous save or slot release may wake the scheduler inside its own pass.
+    /** Admit a committed queue row only once, after maintenance has restored the plan. */
+    internal fun admitRepair(ticket: WorkTicket): Boolean {
+        if (!ticket.unstartedRepair || ticket.ownerEnv != environment || environment != host.environment ||
+            ticket.id in deletedTicketIds || ticket.id in admittedRepairs || schedulingPaused) return false
+        val existing = ticketsFlow.value.firstOrNull { it.id == ticket.id }
+        if (existing != null && (existing != ticket || persistedRevisions[ticket.id] != ticket.revision)) return false
+        if (existing == null) {
+            persistedRevisions[ticket.id] = ticket.revision
+            ticketsFlow.value = listOf(ticket) + ticketsFlow.value
+        }
+        try {
+            host.checkGrant(ticket)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Exception) {
+            upsert(ticket.copy(stage = TicketStage.BLOCKED_FAILED, updatedAt = System.currentTimeMillis(),
+                error = err.message ?: "维护授权已失效，请重新巡检"))
+            return false
+        }
+        admittedRepairs += ticket.id
+        drainQueue()
+        return true
+    }
+
     private fun drainQueue() {
         if (draining) {
             drainAgain = true
@@ -873,6 +920,7 @@ class SuperAgentCoordinator internal constructor(
         }
         val queued = ticketsFlow.value.filter { it.stage == TicketStage.QUEUED }.sortedBy { it.createdAt }
         for (ticket in queued) {
+            if (ticket.unstartedRepair && ticket.id !in admittedRepairs) continue
             if (ticket.id in runningJobs || ticket.id in busyTicketsFlow.value || ticket.id in stopRequested) continue
             if (ticket.dependsOnTicketIds.any { id ->
                     val parent = byId[id]
@@ -893,6 +941,7 @@ class SuperAgentCoordinator internal constructor(
         if (initial.id in runningJobs || ticketsFlow.value.firstOrNull { it.id == initial.id }?.stage != TicketStage.QUEUED) return
         val owner = "ticket:${initial.id}"
         if (!registry.acquire(owner, limit, initial.repoCwd.takeUnless { initial.wantWorktree })) return
+        admittedRepairs.remove(initial.id)
         val epoch = generation
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var shouldAutoReview = false
@@ -946,7 +995,11 @@ class SuperAgentCoordinator internal constructor(
                         engine = engine,
                         cwd = current.targetCwd,
                         options = CreateOptions(
-                            permissionMode = if (current.repair == null) null else if (engine.isCodexFamily) "untrusted" else "default",
+                            permissionMode = if (current.repair == null) null else when {
+                                engine.isCodexFamily -> "untrusted"
+                                engine.isOpenCodeFamily -> "build"
+                                else -> "default"
+                            },
                             approvalsReviewer = "user".takeIf { current.repair != null && engine.isCodexFamily },
                             sandboxMode = "workspace-write".takeIf { current.repair != null && engine.isCodexFamily },
                             providerId = current.providerId,
@@ -973,7 +1026,7 @@ class SuperAgentCoordinator internal constructor(
                 }
                 val grant = current.repair
                 val reply = if (grant == null) executeWorker() else {
-                    val result = withTimeoutOrNull((grant.deadline - System.currentTimeMillis()).coerceAtLeast(1)) { executeWorker() }
+                    val result = grant.withinDeadline { executeWorker() }
                     if (result == null) {
                         runCatching { host.interrupt(childKey) }
                         error("修复已超时，请核对执行结果")
@@ -1148,6 +1201,7 @@ class SuperAgentCoordinator internal constructor(
         "repoRoot" to ticket.repoRoot, "worktreePath" to ticket.worktreePath, "cwd" to ticket.targetCwd,
         "branch" to ticket.branch, "baseBranch" to ticket.baseBranch, "baseCommit" to ticket.baseCommit,
         "requiredHead" to ticket.repair?.head,
+        "regression" to ticket.repair?.regression?.toJson(),
         "previewId" to ticket.previewId, "commitMessage" to "$APP_NAME ${ticket.id} · ${ticket.title}",
     )
 
@@ -1182,7 +1236,8 @@ class SuperAgentCoordinator internal constructor(
             check(report.targetHead == cur.repair.head) { "维护目标提交已变化，请重新巡检" }
             host.checkDelivery(cur)
         }
-        check(report.previewId == previewId && report.squash == squash && report.testFile == file && report.ruleFile == cur.ruleFile) { "验收内容不匹配，请刷新变更" }
+        check(report.previewId == previewId && report.squash == squash && report.testFile == file &&
+            report.ruleFile == cur.ruleFile && report.regression == cur.repair?.regression) { "验收内容不匹配，请刷新变更" }
         check(file.isEmpty() || cur.repoCwd in host.settingsState.value.trustedProjects) { "项目信任已撤销" }
         val ok = result.optBoolean("ok") && report.matches(previewId, squash, file)
         val message = if (ok || !result.optBoolean("ok")) report.message else "缺少有效测试报告，请重新验收"
@@ -1214,6 +1269,7 @@ class SuperAgentCoordinator internal constructor(
             check(host.snapshot.value.ready && host.hubAvailable) { "运行环境未就绪" }
             val report = checkNotNull(cur.verification) { "请先验收工单" }
             check((cur.repair == null || report.targetHead == cur.repair.head && report.ruleFile == cur.repair.file) &&
+                report.regression == cur.repair?.regression &&
                 report.ruleFile == cur.ruleFile && report.matches(cur.previewId, squash, report.testFile) && verificationId == report.verificationId) {
                 "验收记录已失效，请重新验收"
             }
@@ -1662,6 +1718,7 @@ class SuperAgentCoordinator internal constructor(
     )
 
     private fun upsert(ticket: WorkTicket, retry: Boolean = false): Deferred<Boolean> {
+        admittedRepairs.remove(ticket.id)
         if (ticket.id in deletedTicketIds || ticket.ownerEnv?.let { it != environment } == true) return CompletableDeferred(false)
         val previous = ticketsFlow.value.firstOrNull { it.id == ticket.id }
         // A late prepare can still supply worktree ownership, but cannot revive a stopped task.

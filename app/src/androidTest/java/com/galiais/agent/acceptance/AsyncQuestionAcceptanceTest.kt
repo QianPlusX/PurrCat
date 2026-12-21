@@ -5,11 +5,11 @@ import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import android.view.View
 import android.view.autofill.AutofillManager
-import android.view.inputmethod.InputMethodManager
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
@@ -30,21 +30,31 @@ import java.io.ByteArrayOutputStream
 /** Exercises native choice controls through the real adapter and outbound JSON-RPC. */
 @RunWith(AndroidJUnit4::class)
 class AsyncQuestionAcceptanceTest {
-    @get:Rule(order = 0) val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule(order = 0) val compose = createEmptyComposeRule()
     @get:Rule(order = 1) val evidence = object : TestWatcher() {
         override fun failed(error: Throwable, description: Description) {
             runCatching { screenshot("${description.methodName}-failure") }
             DeviceEvidence.write("${description.methodName}-failure.txt", error.stackTraceToString().toByteArray(), "text/plain")
         }
     }
+    private lateinit var display: IsolatedTestDisplay
     private lateinit var app: GaliaisApplication
     private lateinit var fixture: ProtocolFixture
     private lateinit var key: ConversationKey
     private val questionId = "async-choice"
 
     @After fun close() {
-        compose.runOnUiThread { compose.activity.getSystemService(AutofillManager::class.java)?.cancel() }
-        if (::fixture.isInitialized) fixture.close()
+        if (!::display.isInitialized) return
+        try {
+            compose.runOnUiThread {
+                display.activity.getSystemService(AutofillManager::class.java)?.cancel()
+                display.activity.setContent {}
+                if (::key.isInitialized) app.conversations.remove(key)
+                if (::fixture.isInitialized) fixture.close()
+            }
+        } finally {
+            display.close()
+        }
     }
 
     @Test fun runningQuestionIsInteractiveRetryableAndRestored() {
@@ -76,6 +86,7 @@ class AsyncQuestionAcceptanceTest {
         replayQuestion()
         compose.onNodeWithText("已提交回答").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("提交").assertDoesNotExist()
+        compose.onAllNodesWithText("回答：", substring = true).assertCountEquals(0)
         assertEquals(listOf("Continue now"), currentQuestion().questionAnswers?.get("q_0"))
         screenshot("async-question-answered")
     }
@@ -87,11 +98,11 @@ class AsyncQuestionAcceptanceTest {
         compose.onNodeWithText("Later").performScrollTo().performClick()
         compose.onNodeWithText("下一题").performScrollTo().performClick()
         compose.onNodeWithText("输入回答").performScrollTo().performTextInput("After the build completes")
-        closeSoftKeyboard()
+        awaitIsolatedImeHidden()
         compose.waitForIdle()
         compose.onNodeWithText("上一题").performScrollTo().performClick()
         compose.onNodeWithText("Later").performScrollTo().assertIsSelected()
-        closeSoftKeyboard()
+        awaitIsolatedImeHidden()
         compose.waitForIdle()
         val modelsBefore = fixture.sent("model/list").size
         compose.onNodeWithText("提交全部 · 2 项").performScrollTo().performClick()
@@ -102,7 +113,12 @@ class AsyncQuestionAcceptanceTest {
         fixture.complete(start, JSONObject().put("turn", JSONObject().put("id", "new-turn")))
         compose.waitUntil(5_000) { currentQuestion().questionAnswers?.size == 2 }
         assertEquals("Draft retained", app.settings.conversationDraft(key.route))
+        compose.onNodeWithText("已提交回答").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("回答：", substring = true).assertCountEquals(0)
+        assertTrue(app.conversations.state(key)!!.items.filterIsInstance<TimelineItem.UserMessage>()
+            .any { it.text.contains("回答：After the build completes") })
         replayQuestion(multiple = true)
+        compose.onAllNodesWithText("回答：", substring = true).assertCountEquals(0)
         assertEquals(listOf("After the build completes"), currentQuestion().questionAnswers?.get("q_1"))
         screenshot("async-question-multiple-answered")
     }
@@ -121,12 +137,58 @@ class AsyncQuestionAcceptanceTest {
         assertTrue(currentQuestion().questionAnswers!!.isEmpty())
     }
 
+    @Test fun restoredBatchExpandsWithoutExposingSecretAnswers() {
+        show(running = false)
+        val questions = JSONArray().put(jsonOf("title" to "选择系统"))
+            .put(jsonOf("title" to "访问凭据", "isSecret" to true))
+            .put(jsonOf("title" to "完成条件"))
+        compose.runOnUiThread {
+            app.settings.saveAsyncQuestionAnswers(key, questionId, mapOf(
+                "q_0" to listOf("Android"), "q_1" to listOf("private-fixture"), "q_2" to listOf("全部通过")))
+        }
+        item(jsonOf("id" to questionId, "type" to "agentMessage", "delivery" to "async",
+            "text" to "批量确认", "questions" to questions))
+        compose.onNodeWithText("完成条件").assertDoesNotExist()
+        compose.onNodeWithText("展开其余 2 项").performScrollTo().performClick()
+        compose.onNodeWithText("回答已隐藏").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("private-fixture", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("全部通过").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("收起").performScrollTo().performClick()
+        compose.onNodeWithText("完成条件").assertDoesNotExist()
+    }
+
+    @Test fun inlineCodeRendersWithoutChangingTheSubmittedText() {
+        show(running = true)
+        val title = "确认推送 `v1.0.7` 吗"
+        item(jsonOf("id" to questionId, "type" to "agentMessage", "delivery" to "async",
+            "phase" to "final_answer", "text" to title, "questions" to JSONArray().put(
+                jsonOf("title" to title, "options" to JSONArray(listOf("先验证", "取消"))))))
+        // Inline code has a non-breaking space on each side for the rounded background.
+        val rendered = "确认推送 \u00a0v1.0.7\u00a0 吗"
+        compose.onNodeWithText(rendered).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("先验证").performScrollTo().performClick()
+        compose.onNodeWithText("提交").performScrollTo().performClick()
+        val steer = awaitRequest("turn/steer")
+        val reply = "$title\n回答：先验证"
+        assertInput(steer, reply)
+        fixture.complete(steer)
+        compose.waitUntil(5_000) { currentQuestion().questionAnswers != null }
+        item(jsonOf("id" to "answer-echo", "clientId" to steer.getJSONObject("params").getString("clientUserMessageId"), "type" to "userMessage",
+            "content" to JSONArray().put(jsonOf("type" to "text", "text" to reply))))
+        compose.onNodeWithText("已提交回答").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(rendered).assertIsDisplayed()
+        compose.onAllNodesWithText("先验证", substring = true).assertCountEquals(1)
+        compose.onAllNodesWithText("回答：", substring = true).assertCountEquals(0)
+        screenshot("async-answer-inline")
+    }
+
     private fun show(running: Boolean) {
-        app = compose.activity.application as GaliaisApplication
+        display = IsolatedTestDisplay()
+        app = display.activity.application as GaliaisApplication
         key = ConversationKey(EngineKind.CODEX, "async-device-${System.nanoTime()}")
         compose.runOnUiThread {
-            compose.activity.window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            compose.activity.getSystemService(AutofillManager::class.java)?.cancel()
+            display.activity.window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            display.activity.getSystemService(AutofillManager::class.java)?.cancel()
             app.conversations.conversations.value.keys.toList().forEach(app.conversations::remove)
             fixture = ProtocolFixture(app, ready = true)
             app.settings.trust(app.filesDir.path)
@@ -139,9 +201,9 @@ class AsyncQuestionAcceptanceTest {
                 model = "test-model", approvalPolicy = "never", approvalsReviewer = "user",
                 items = listOf(TimelineItem.UserMessage("user", "Continue device testing.")),
             ) }
-        }
-        compose.setContent {
-            GaliaisTheme(dark = false) { ChatScreen(app, key, SnackbarHostState(), onBack = {}, onOpenConversation = {}) }
+            display.activity.setContent {
+                GaliaisTheme(dark = false) { ChatScreen(app, key, SnackbarHostState(), onBack = {}, onOpenConversation = {}) }
+            }
         }
         fixture.complete(awaitRequest("model/list"), modelList())
     }
@@ -172,16 +234,13 @@ class AsyncQuestionAcceptanceTest {
 
     private fun currentQuestion() = app.conversations.state(key)!!.items.filterIsInstance<TimelineItem.AgentMessage>().single { it.id == questionId }
 
-    private fun closeSoftKeyboard() {
-        compose.runOnUiThread {
-            compose.activity.getSystemService(InputMethodManager::class.java)
-                .hideSoftInputFromWindow(compose.activity.window.decorView.windowToken, 0)
-        }
+    private fun awaitIsolatedImeHidden() {
+        // The display policy must keep the IME hidden without sending a global hide request.
         var hiddenSince = 0L
         compose.waitUntil(5_000) {
             var visible = false
             compose.runOnUiThread {
-                visible = ViewCompat.getRootWindowInsets(compose.activity.window.decorView)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                visible = ViewCompat.getRootWindowInsets(display.activity.window.decorView)?.isVisible(WindowInsetsCompat.Type.ime()) == true
             }
             val now = android.os.SystemClock.uptimeMillis()
             if (visible) hiddenSince = 0L else if (hiddenSince == 0L) hiddenSince = now

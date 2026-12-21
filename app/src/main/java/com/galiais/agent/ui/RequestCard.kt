@@ -248,7 +248,7 @@ fun DockedApprovalPanel(
     modifier: Modifier = Modifier,
 ) {
     if (requests.isEmpty()) return
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     var activeRequestId by remember { mutableStateOf<Any?>(null) }
     val safeIndex = requests.indexOfFirst { it.requestId == activeRequestId }.takeIf { it >= 0 } ?: 0
     val active = requests[safeIndex]
@@ -256,7 +256,7 @@ fun DockedApprovalPanel(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(max = 480.dp)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 3.dp),
     ) {
         val isCompactHeight = maxHeight < 270.dp
         val availableBodyHeight = (maxHeight - if (isCompactHeight) 140.dp else 172.dp).coerceIn(72.dp, 320.dp)
@@ -462,8 +462,13 @@ fun RequestCard(
                             Text("预授权 · $prompt", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                         }
                     } else {
+                        val shellCmd = request.input.optString("command").ifBlank { request.input.optString("cmd") }
+                        val isShellTool = request.toolName.equals("Bash", ignoreCase = true) ||
+                            request.toolName.equals("shell", ignoreCase = true) ||
+                            request.toolName.equals("run_command", ignoreCase = true) ||
+                            request.reason.equals("execute", ignoreCase = true)
                         if (request.changes.isNotEmpty()) InlineDiffList(request.changes, inlineCompact = false)
-                        else if (request.toolName == "Bash") CodeBlock(request.input.optString("command"), "bash")
+                        else if (isShellTool && shellCmd.isNotBlank()) CodeBlock(shellCmd, "bash")
                         else if (request.input.length() > 0) CodeBlock(request.input.pretty(), "json")
                     }
                 }
@@ -638,14 +643,18 @@ internal fun isHighRiskApprovalRequest(request: PendingRequest): Boolean = when 
     is PendingRequest.FileApproval -> true
     is PendingRequest.ToolApproval -> !request.isExitPlanMode && (
         request.defaultToNo ||
+            request.changes.isNotEmpty() ||
+            request.reason.equals("execute", ignoreCase = true) ||
+            request.reason.equals("edit", ignoreCase = true) ||
             request.toolName.equals("Bash", ignoreCase = true) ||
             request.toolName.equals("Monitor", ignoreCase = true) ||
             request.toolName.equals("run_command", ignoreCase = true) ||
             request.toolName.contains("shell", ignoreCase = true) ||
             request.toolName.contains("delete", ignoreCase = true) ||
-            request.toolName.startsWith("solbraid_pc_", ignoreCase = true) ||
-            request.toolName.startsWith("solbraid_mobile_", ignoreCase = true) ||
-            request.toolName.equals("solbraid_self_build", ignoreCase = true)
+            controlToolLeaf(request.toolName).let { tool ->
+                tool.startsWith("galiais_pc_") || tool.startsWith("galiais_mobile_") ||
+                    tool == "galiais_self_build" || tool == "galiais_ctl"
+            }
         )
     else -> false
 }
@@ -681,7 +690,9 @@ private fun DecisionButtonsRow(
             }
             is PendingRequest.ToolApproval -> {
                 if (!request.engine.isCodexFamily && !request.engine.isClaudeFamily && request.permissionOptions.isNotEmpty()) {
-                    request.permissionOptions.filter { it.kind == "allow_once" }.forEachIndexed { idx, option ->
+                    val primaryOptions = request.permissionOptions.filter { it.kind == "allow_once" }
+                        .ifEmpty { request.permissionOptions.filter { it.kind == "allow_always" } }
+                    primaryOptions.forEachIndexed { idx, option ->
                         val select = { onDecision(Decision.Answers(mapOf("optionId" to listOf(option.id)))) }
                         val lbl = if (dwellReady) option.name else "确认中…"
                         if (idx == 0) PrimaryPillButton(lbl, enabled = dwellReady, onClick = select)
@@ -833,7 +844,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                         else -> G.surfaceSubtle
                     },
                     border = if (active) null else G.border,
-                    onClick = { activeStep = idx },
+                    onClick = { if (enabled) activeStep = idx },
                 )
             }
         }
@@ -857,7 +868,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                     )
                 }
             }
-            Text(question.text, style = SolTheme.typography.bodyMedium, color = G.ink, fontWeight = FontWeight.Medium)
+            Text(questionInline(question.text), style = SolTheme.typography.bodyMedium, color = G.ink, fontWeight = FontWeight.Medium)
             if (question.options.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     question.options.forEachIndexed { idx, option ->
@@ -891,7 +902,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        displayLabel,
+                                        questionInline(displayLabel),
                                         style = SolTheme.typography.labelLarge,
                                         color = if (isPicked) G.accent else G.ink,
                                         modifier = Modifier.weight(1f, fill = false),
@@ -900,7 +911,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                                         TagPill("推荐", fg = G.accent, bg = G.accentContainer)
                                     }
                                 }
-                                if (desc != null) Text(desc, style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                                if (desc != null) Text(questionInline(desc), style = SolTheme.typography.bodySmall, color = G.inkMuted)
                                 if (preview != null) {
                                     Surface(
                                         shape = D.shape(7.dp),
@@ -972,6 +983,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
             when {
                 request.allowPartialSkip -> onDecision(Decision.SkipQuestions(values = emptyMap(), skippedQuestions = request.questions.map { it.id }.toSet()))
                 request.isClaudeAskUserQuestion -> onDecision(Decision.Deny("用户跳过选择", interrupt = false))
+                !request.engine.isCodexFamily && !request.engine.isClaudeFamily -> onDecision(Decision.SkipQuestions(values = emptyMap(), skippedQuestions = request.questions.map { it.id }.toSet()))
                 else -> onDecision(Decision.Answers(emptyMap()))
             }
         })

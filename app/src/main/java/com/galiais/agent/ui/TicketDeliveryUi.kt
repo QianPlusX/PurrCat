@@ -87,7 +87,8 @@ internal fun TicketDeliveryHost(app: GaliaisApplication, ticketId: String, onDis
 internal fun TicketEvidence(ticket: WorkTicket) {
     val report = ticket.verification ?: return
     val delivered = ticket.deliveredCommit != null
-    val valid = report.ruleFile == ticket.ruleFile && report.matches(ticket.previewId, report.squash, report.testFile,
+    val valid = report.ruleFile == ticket.ruleFile && report.regression == ticket.repair?.regression &&
+        report.matches(ticket.previewId, report.squash, report.testFile,
         if (delivered) report.checkedAt else System.currentTimeMillis())
     val status = when {
         ticket.deliveryPending -> "合并结果待核对"
@@ -140,7 +141,8 @@ internal fun TicketDeliveryDialog(
             now = System.currentTimeMillis()
         }
     }
-    val approved = report?.ruleFile == ticket.ruleFile && report.matches(ticket.previewId, squash, file.trim(), now) == true
+    val approved = report?.ruleFile == ticket.ruleFile && report.regression == ticket.repair?.regression &&
+        report.matches(ticket.previewId, squash, file.trim(), now) == true
     val canAct = ready && !busy && ticket.reviewStatus != WorkTicket.REVIEW_RUNNING
     val pending = ticket.deliveryPending
     val label = when {
@@ -153,6 +155,7 @@ internal fun TicketDeliveryDialog(
         ticket.previewId == null -> "刷新变更"
         approved && report.manual -> "人工验收并合并"
         approved -> "确认合并"
+        ticket.repair?.regression != null -> "重新运行测试"
         ticket.ruleFile.isNotEmpty() -> "重新检查文件"
         file.isBlank() -> "生成集成版本"
         else -> "运行所选测试"
@@ -185,6 +188,10 @@ internal fun TicketDeliveryDialog(
             if (ticket.isolated && !pending) {
                 if (ticket.ruleFile.isNotEmpty()) {
                     Text("必检文件 · ${ticket.ruleFile}", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                    ticket.repair?.regression?.let {
+                        Text("固定测试 · ${it.file} · ${it.tests} 项 · ${it.blob.take(12)}",
+                            style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                    }
                 } else {
                     SegmentedPillBar(options = listOf(true to "压缩单提交", false to "保留提交历史"),
                         selected = squash, onSelect = { if (!busy) squash = it }, compact = true)

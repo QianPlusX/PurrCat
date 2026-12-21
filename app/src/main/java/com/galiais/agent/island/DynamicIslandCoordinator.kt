@@ -1,6 +1,9 @@
 package com.galiais.agent.island
 
 import android.app.Activity
+import android.app.KeyguardManager
+import com.galiais.agent.pendingNotificationDecision
+import com.galiais.agent.engine.Decision
 import android.app.Application
 import android.os.Bundle
 import android.os.Build
@@ -61,7 +64,7 @@ internal data class IslandActivityVisibility(
 }
 
 /**
- * Solbraid 灵动岛统一协调器：
+ * Galiais 灵动岛统一协调器：
  * - 订阅会话运行态、待审批/提问队列、设置变更与前后台切换；
  * - 智能节流系统通知频率（状态切换零延迟，流式内容 ~750ms 合并防系统限流）；
  * - 按设备能力自动路由 Android 16 Live Updates / 小米超级岛 / Flyme 实况胶囊 / 悬浮灵动岛。
@@ -113,19 +116,32 @@ class DynamicIslandCoordinator(
     private var lastCueRequestKey: String? = null
     private val cuePlayer = ApprovalCuePlayer(app)
 
+    private fun unlocked() = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
+
+    private fun decide(source: DynamicIslandState, allow: Boolean) {
+        val action = source.approvalAction ?: return
+        if (source.isPreview) {
+            if (stateFlow.value.isPreview) stopPreview()
+            return
+        }
+        if (!source.matchesTask(stateFlow.value) || action != stateFlow.value.approvalAction ||
+            (allow && !action.allowOnceSupported)) return
+        val request = pendingNotificationDecision(!unlocked(), action.engineId, source.conversationKey?.id,
+            action.requestId, conversations.requests.value, action.surfaceId) ?: return
+        conversations.resolve(request, if (allow) Decision.Allow else Decision.Deny("通知栏拒绝"))
+    }
+
     private val overlay = DynamicIslandOverlayController(
         app = app,
         onOpenConversation = { st -> openConversationFromIsland(st) },
-        onApprove = { act ->
-            if (act.requestId == "preview" || stateFlow.value.isPreview) stopPreview()
-            else conversations.resolveFromNotification(act.engineId, act.requestId, allow = true)
-        },
-        onDeny = { act ->
-            if (act.requestId == "preview" || stateFlow.value.isPreview) stopPreview()
-            else conversations.resolveFromNotification(act.engineId, act.requestId, allow = false)
-        },
+        onApprove = { decide(it, true) },
+        onDeny = { decide(it, false) },
         onInterrupt = { st ->
-            st.conversationKey?.let { key -> conversations.interrupt(key) }
+            val key = st.conversationKey
+            if (key != null && unlocked() && st.matchesTask(stateFlow.value)) {
+                val conversation = conversations.conversations.value[key]
+                if (conversation?.running == true && conversation.turnStartedAt == st.startedAtMs) conversations.interrupt(key)
+            }
         },
         onDismiss = { dismissCurrentIsland() },
     )
@@ -176,6 +192,7 @@ class DynamicIslandCoordinator(
                     engineId = "codex",
                     requestId = "preview",
                     allowOnceSupported = true,
+                    surfaceId = "preview",
                 ),
                 updatedAtMs = now,
                 isPreview = true,
@@ -410,7 +427,7 @@ class DynamicIslandCoordinator(
     }
 
     private fun buildDeliverySignature(state: DynamicIslandState): String =
-        "${settings.state.value.theme.illustrationStyle}|${state.conversationKey?.engine?.id}|${state.phase}|${state.chipText}|${state.title}|${state.subtitle}|${state.progressPercent}|${state.pendingRequestCount}|${state.approvalAction?.requestId}"
+        "${settings.state.value.theme.illustrationStyle}|${state.conversationKey?.engine?.id}|${state.phase}|${state.chipText}|${state.title}|${state.subtitle}|${state.progressPercent}|${state.pendingRequestCount}|${state.approvalAction?.surfaceId}"
 
     private fun cancelNativeNotificationIfShown() {
         throttledNotifyJob?.cancel()
@@ -462,7 +479,7 @@ class DynamicIslandCoordinator(
         }
 
         val sig = buildDeliverySignature(state)
-        val urgentKey = if (state.isUrgent) "${state.phase}:${state.approvalAction?.requestId ?: state.title}:${state.pendingRequestCount}" else null
+        val urgentKey = if (state.isUrgent) "${state.phase}:${state.approvalAction?.surfaceId ?: state.title}:${state.pendingRequestCount}" else null
         val alertNow = urgentKey != null && urgentKey != lastUrgentAlertKey
         val phaseChanged = state.phase != lastNotifiedPhase
         val now = System.currentTimeMillis()

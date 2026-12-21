@@ -261,9 +261,9 @@ internal fun CreateAndImportSheet(
                     needSep = true
                 }
                 if (needSep) Hairline(Modifier.padding(start = 46.dp))
-                SheetActionRow("收藏当前目录到书签", GaliaisIcons.BookOpen) { onDismiss(); onBookmarkDir() }
+                SheetActionRow("收藏当前目录到书签", GaliaisIcons.Bookmark) { onDismiss(); onBookmarkDir() }
                 Hairline(Modifier.padding(start = 46.dp))
-                SheetActionRow("打包导出当前目录为 ZIP", GaliaisIcons.Compress) { onDismiss(); onExportDirZip() }
+                SheetActionRow("打包导出当前目录为 ZIP", GaliaisIcons.FileZipper) { onDismiss(); onExportDirZip() }
                 onOpenDiskUsage?.let { du ->
                     Hairline(Modifier.padding(start = 46.dp))
                     SheetActionRow("磁盘空间占用分析", GaliaisIcons.BarChart) { onDismiss(); du() }

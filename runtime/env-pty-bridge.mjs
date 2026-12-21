@@ -93,20 +93,20 @@ const server = net.createServer(socket => {
     })();
     if (fs.existsSync("/usr/bin/python3")) {
       child = spawn("/usr/bin/python3", ["-c", PYTHON_PTY_HELPER, String(cols), String(rows), shell, "-li"], {
-        cwd, env, stdio: ["pipe", "pipe", "pipe", "pipe"],
+        cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe", "pipe"],
       });
       control = child.stdio[3];
       control.on("error", () => socket.destroy());
     } else if (hasScript) {
-      ttyDir = fs.mkdtempSync(path.join(tmpdir(), "solbraid-env-tty-"));
-      env.SOLBRAID_TTY_FILE = path.join(ttyDir, "tty");
-      const launch = 'stty cols "$COLUMNS" rows "$LINES"; tty > "$SOLBRAID_TTY_FILE"; exec "$SHELL" -li';
+      ttyDir = fs.mkdtempSync(path.join(tmpdir(), "galiais-env-tty-"));
+      env.GALIAIS_TTY_FILE = path.join(ttyDir, "tty");
+      const launch = 'stty cols "$COLUMNS" rows "$LINES"; tty > "$GALIAIS_TTY_FILE"; exec "$SHELL" -li';
       child = spawn(hasScript, ["-q", "-e", "-f", "-c", launch, "/dev/null"], {
-        cwd, env, stdio: ["pipe", "pipe", "pipe"],
+        cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"],
       });
     } else {
       const args = shell.endsWith("/sh") || shell.endsWith("/ash") ? ["-i"] : ["-l", "-i"];
-      child = spawn(shell, args, {cwd, env, stdio: ["pipe", "pipe", "pipe"]});
+      child = spawn(shell, args, {cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"]});
     }
     child.stdin.on("error", () => socket.destroy());
     child.stdout.on("data", chunk => { if (!socket.destroyed) socket.write(chunk); });
@@ -180,12 +180,20 @@ const server = net.createServer(socket => {
   }
   receive().catch(() => socket.destroy());
 
+  const killShellGroup = () => {
+    const pid = child?.pid;
+    if (!pid) return;
+    try { process.kill(-pid, "SIGHUP"); } catch {}
+    try { process.kill(-pid, "SIGTERM"); } catch {}
+    setTimeout(() => { try { process.kill(-pid, "SIGKILL"); } catch {} }, 180).unref?.();
+  };
+  process.once("SIGTERM", () => { killShellGroup(); cleanup(); process.exit(0); });
   socket.on("close", () => {
-    try { child?.kill("SIGTERM"); } catch {}
-    setTimeout(() => process.exit(0), 200);
+    killShellGroup();
+    setTimeout(() => process.exit(0), 250);
   });
   socket.on("error", () => {
-    try { child?.kill("SIGTERM"); } catch {}
+    killShellGroup();
     process.exit(0);
   });
 });

@@ -90,7 +90,7 @@ class RetryPauseRecallAndThemeTest {
 
     @Test
     fun nanoBananaSignatureArtThemesRoundTripAndBundleAssetsCleanly() {
-        val artIds = listOf("solbraid_aurora", "kyoto_washi", "cyber_atelier", "alpine_mist")
+        val artIds = listOf("galiais_aurora", "kyoto_washi", "cyber_atelier", "alpine_mist")
         assertTrue("ThemePresetCatalog must feature 艺术典藏 category", "艺术典藏" in ThemePresetCatalog.CATEGORIES)
 
         val repoRoot = listOf(File("."), File("..")).first { File(it, "app/src/main/assets/themes").isDirectory }

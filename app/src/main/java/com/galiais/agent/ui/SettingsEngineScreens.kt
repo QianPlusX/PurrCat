@@ -17,19 +17,26 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import com.galiais.agent.ui.ds.solLazyListEdgeFade
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -55,16 +62,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.ui.ds.SolLinearProgress
+import com.galiais.agent.engine.setClaudeAlwaysTrust
 import com.galiais.agent.engine.AgentAuthState
 import com.galiais.agent.engine.ClaudeAgentSummary
 import com.galiais.agent.engine.CliAuthStatus
-import com.galiais.agent.engine.CodexAccountSessionItem
+import com.galiais.agent.engine.CodexAccountSessionsSnapshot
 import com.galiais.agent.engine.CodexHookSummary
 import com.galiais.agent.engine.CodexPluginSummary
 import com.galiais.agent.engine.CustomProvider
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ExperimentalFeatureItem
 import com.galiais.agent.engine.McpServerSummary
+import com.galiais.agent.engine.ModelCapability
 import com.galiais.agent.engine.ModelOption
 import com.galiais.agent.engine.ParsedProviderDraft
 import com.galiais.agent.engine.ProviderAuthMode
@@ -74,9 +83,11 @@ import com.galiais.agent.engine.RateLimitSummary
 import com.galiais.agent.engine.RoutingGroup
 import com.galiais.agent.engine.RoutingTarget
 import com.galiais.agent.engine.SkillSummary
+import com.galiais.agent.engine.WEB_SEARCH_APIS
 import com.galiais.agent.engine.buildProviderShareUri
 import com.galiais.agent.engine.exportProvidersBundleJson
 import com.galiais.agent.engine.newProviderId
+import com.galiais.agent.engine.parseModelCatalogCapabilities
 import com.galiais.agent.engine.parsePastedProvider
 import com.galiais.agent.engine.parseProvidersBundleJson
 import com.galiais.agent.engine.cleanStr
@@ -88,7 +99,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
-internal data class ProviderTestResult(val ok: Boolean, val latencyMs: Int?, val message: String)
 
 private val claudeAliases = listOf(
     ModelOption("sonnet", "Sonnet"),
@@ -99,662 +109,6 @@ private val claudeAliases = listOf(
     ModelOption("fable", "Fable"),
 )
 
-/** 服务商中心（支持多协议端点、密钥池故障转移与跨服务商路由组）。 */
-@Composable
-fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBack: () -> Unit) {
-    val runtime by app.runtime.snapshot.collectAsState()
-    val settings by app.settings.state.collectAsState()
-    val hostPlugins by app.extensions.hostPlugins.collectAsState()
-    val activePluginProtocols = remember(hostPlugins) {
-        if (hostPlugins.safeMode) emptySet()
-        else hostPlugins.translators.map { "plugin:${it.id.lowercase()}" }.toSet()
-    }
-    val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboard.current
-    var activeTab by rememberSaveable { mutableStateOf("providers") } // "providers" | "groups"
-    var editingProvider by remember { mutableStateOf<CustomProvider?>(null) }
-    var addingProvider by remember { mutableStateOf(false) }
-    var pendingImportDraft by remember { mutableStateOf<ParsedProviderDraft?>(null) }
-    var deletingProvider by remember { mutableStateOf<CustomProvider?>(null) }
-    var editingGroup by remember { mutableStateOf<RoutingGroup?>(null) }
-    var addingGroup by remember { mutableStateOf(false) }
-    var deletingGroup by remember { mutableStateOf<RoutingGroup?>(null) }
-    var showImportDialog by remember { mutableStateOf(false) }
-    var importJsonText by remember { mutableStateOf("") }
-    var importError by remember { mutableStateOf<String?>(null) }
-    var fetchedPicker by remember { mutableStateOf<Pair<CustomProvider, List<String>>?>(null) }
-    val testStatus = remember { mutableStateMapOf<String, ProviderTestResult>() }
-    val busyActions = remember { mutableStateMapOf<String, String>() }
-    val healthMap = remember { mutableStateMapOf<String, ProviderHealthSnapshot>() }
-    val balanceMap = remember { mutableStateMapOf<String, ProviderBalanceSnapshot>() }
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-    val incomingDeepLinkDraft by app.conversations.pendingProviderImport.collectAsState()
-
-    LaunchedEffect(incomingDeepLinkDraft) {
-        val draft = incomingDeepLinkDraft ?: return@LaunchedEffect
-        app.conversations.consumePendingProviderImport(draft)
-        activeTab = "providers"
-        editingProvider = null
-        pendingImportDraft = draft
-        addingProvider = true
-    }
-
-    fun refreshHealth() {
-        if (!runtime.ready) {
-            healthMap.clear()
-            return
-        }
-        scope.launch {
-            val latest = runCatching { app.conversations.fetchProviderHealth() }.getOrDefault(emptyMap())
-            healthMap.clear()
-            healthMap.putAll(latest)
-        }
-    }
-
-    LaunchedEffect(runtime.ready, settings.providers, settings.routingGroups) {
-        if (!runtime.ready) {
-            healthMap.clear()
-            balanceMap.clear()
-        } else {
-            val latest = runCatching { app.conversations.fetchProviderHealth() }.getOrDefault(emptyMap())
-            healthMap.clear()
-            healthMap.putAll(latest)
-            val bals = runCatching { app.conversations.fetchAllProviderBalances(force = false) }.getOrDefault(emptyMap())
-            balanceMap.clear()
-            balanceMap.putAll(bals)
-        }
-    }
-
-    SubPageScaffold(
-        title = "服务商",
-        onBack = onBack,
-        snackbar = snackbar,
-        actions = {
-            if (settings.providers.isNotEmpty() || settings.routingGroups.isNotEmpty()) {
-                CompactActionButton(text = "导出", onClick = {
-                    val json = exportProvidersBundleJson(settings.providers, settings.routingGroups)
-                    scope.launch {
-                        clipboard.setClipEntry(ClipData.newPlainText("$APP_NAME-providers.json", json).toClipEntry())
-                        app.conversations.notify("已复制服务商配置 JSON，不含明文 API Key")
-                    }
-                })
-            }
-            CompactActionButton(text = "导入", tonal = true, onClick = {
-                importError = null
-                showImportDialog = true
-            })
-        },
-        floatingActionButton = {
-            PrimaryFab(
-                text = if (activeTab == "groups") "新建路由组" else "添加服务商",
-                icon = GaliaisIcons.Add,
-                onClick = { if (activeTab == "groups") addingGroup = true else addingProvider = true },
-            )
-        },
-    ) {
-        if (!runtime.ready) {
-            CrispCard(background = G.surfaceSubtle) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "运行环境未启动，启动后可拉取模型与连通性测试。",
-                        style = SolTheme.typography.bodySmall,
-                        color = G.inkMuted,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TagPill(
-                        text = if (runtime.busy) "启动中…" else "启动环境",
-                        fg = if (!runtime.busy && runtime.bound) G.onAccent else G.inkSubtle,
-                        bg = if (!runtime.busy && runtime.bound) G.accent else G.surface,
-                        onClick = if (!runtime.busy && runtime.bound) app.runtime::start else null,
-                    )
-                }
-            }
-        }
-
-        val allProvidersList = settings.providers
-        val resolveRouteLabel: (String?, String) -> Pair<String, Boolean> = { pid, officialLabel ->
-            if (pid.isNullOrBlank()) officialLabel to false
-            else {
-                val p = settings.provider(pid)
-                val g = settings.routingGroups.firstOrNull { it.virtualProviderId == pid }
-                (g?.name ?: p?.name ?: "已删除") to true
-            }
-        }
-        if (allProvidersList.isNotEmpty() || settings.routingGroups.isNotEmpty()) {
-            val (codexLbl, codexCustom) = resolveRouteLabel(settings.codexProviderId, "OpenAI 官方")
-            val (claudeLbl, claudeCustom) = resolveRouteLabel(settings.claudeProviderId, "Anthropic 官方")
-            val (agyLbl, agyCustom) = resolveRouteLabel(settings.agentProviders["antigravity"], "Antigravity 官方")
-            ActiveProviderRoutingOverview(
-                codexLabel = codexLbl,
-                codexCustom = codexCustom,
-                claudeLabel = claudeLbl,
-                claudeCustom = claudeCustom,
-                agyLabel = agyLbl,
-                agyCustom = agyCustom,
-            )
-        }
-
-        SegmentedPillBar(
-            options = listOf(
-                "providers" to "服务商 · ${allProvidersList.size}",
-                "groups" to "路由组 · ${settings.routingGroups.size}",
-            ),
-            selected = activeTab,
-            onSelect = { activeTab = it },
-        )
-        if (activeTab == "providers" && allProvidersList.size >= 4) {
-            SearchBar(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = "搜索服务商名称、域名、协议或模型…",
-            )
-        }
-
-        Box(Modifier.fillMaxWidth().defaultMinSize(minHeight = 260.dp)) {
-            KeepAliveTabHost(
-                activeTab = activeTab,
-                tabOrder = listOf("providers", "groups"),
-                modifier = Modifier.fillMaxWidth(),
-            ) { currentTab ->
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
-                    if (currentTab == "groups") {
-            if (settings.routingGroups.isEmpty()) {
-                EmptyStateView(
-                    icon = GaliaisIcons.SwapHoriz,
-                    title = "尚未创建路由组",
-                    description = "按主备、轮询或最低费率编排多节点路由。",
-                    actionLabel = "新建路由组",
-                    onAction = { addingGroup = true },
-                )
-            } else {
-                SectionLabel("已配置路由组 · ${settings.routingGroups.size}")
-                settings.routingGroups.forEach { group ->
-                    val vid = group.virtualProviderId
-                    val isCodex = settings.codexProviderId == vid
-                    val isClaude = settings.claudeProviderId == vid
-                    val isAgy = settings.agentProviders["antigravity"] == vid
-                    RoutingGroupListCard(
-                        group = group,
-                        resolveProvider = settings::provider,
-                        activePluginProtocols = activePluginProtocols,
-                        isCodex = isCodex,
-                        isClaude = isClaude,
-                        isAgy = isAgy,
-                        onEdit = { editingGroup = group },
-                        onDelete = { deletingGroup = group },
-                        onToggleCodex = { app.settings.setCodexProvider(if (isCodex) null else vid) },
-                        onToggleClaude = { app.settings.setClaudeProvider(if (isClaude) null else vid) },
-                        onToggleAgy = { app.settings.setAgentProvider("antigravity", if (isAgy) null else vid) },
-                    )
-                }
-            }
-        } else if (settings.providers.isEmpty()) {
-            EmptyStateView(
-                icon = GaliaisIcons.Plug,
-                title = "尚未添加服务商",
-                description = "配置自定义 API 端点、模型与密钥。",
-                actionLabel = "添加服务商",
-                onAction = { addingProvider = true },
-            )
-        } else {
-            val filteredProviders = remember(settings.providers, searchQuery) {
-                settings.providers.filter { matchesProviderQuery(it, searchQuery) }
-            }
-            if (filteredProviders.isEmpty()) {
-                CrispCard(background = G.surfaceSubtle) {
-                    Text("未找到与「${searchQuery.trim()}」匹配的服务商。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-                }
-            }
-            if (filteredProviders.isNotEmpty()) {
-                SectionLabel("自定义服务商 · ${filteredProviders.size}")
-                filteredProviders.forEach { provider ->
-                    val pIdx = settings.providers.indexOfFirst { it.id == provider.id }
-                    val isCodexDefault = settings.codexProviderId == provider.id
-                    val isClaudeDefault = settings.claudeProviderId == provider.id
-                    val isAgyDefault = settings.agentProviders["antigravity"] == provider.id
-                    val busyAction = busyActions[provider.id]
-
-                    fun runFetchModels() {
-                        if (!runtime.ready || busyAction != null) return
-                        busyActions[provider.id] = "fetch"
-                        scope.launch {
-                            try {
-                                val res = app.conversations.testProvider(provider, null)
-                                val ms = res.optInt("latencyMs")
-                                val count = res.optInt("modelCount")
-                                val remoteArr = res.optJSONArray("models")
-                                val remoteList = buildList {
-                                    if (remoteArr != null) {
-                                        for (i in 0 until remoteArr.length()) {
-                                            val m = remoteArr.optString(i).trim()
-                                            if (m.isNotEmpty()) add(m)
-                                        }
-                                    }
-                                }
-                                testStatus[provider.id] = ProviderTestResult(true, ms, "已获取 $count 个模型 · $ms ms")
-                                if (remoteList.isNotEmpty()) fetchedPicker = provider to remoteList
-                            } catch (e: Exception) {
-                                testStatus[provider.id] = ProviderTestResult(false, null, "连接失败：${e.message}")
-                            } finally {
-                                busyActions.remove(provider.id)
-                            }
-                        }
-                    }
-
-                    fun runPingProvider() {
-                        if (!runtime.ready || busyAction != null) return
-                        busyActions[provider.id] = "ping"
-                        scope.launch {
-                            try {
-                                val res = app.conversations.pingProvider(provider, null)
-                                val ttft = res.optInt("ttftMs")
-                                val ms = res.optInt("latencyMs")
-                                val m = res.optString("mappedModel").ifBlank { res.optString("model") }
-                                val prev = res.optString("preview")
-                                testStatus[provider.id] = ProviderTestResult(true, ms, "$m 测试通过 · 首次响应 ${ttft} 毫秒 · 总耗时 ${ms} 毫秒" + if (prev.isNotBlank()) " · 「$prev」" else "")
-                            } catch (e: Exception) {
-                                testStatus[provider.id] = ProviderTestResult(false, null, "推理实测失败：${e.message}")
-                            } finally {
-                                busyActions.remove(provider.id)
-                                refreshHealth()
-                            }
-                        }
-                    }
-
-                    CustomProviderListCard(
-                        provider = provider,
-                        index = pIdx,
-                        totalCount = settings.providers.size,
-                        isCodex = isCodexDefault,
-                        isClaude = isClaudeDefault,
-                        isAgy = isAgyDefault,
-                        activePluginProtocols = activePluginProtocols,
-                        runtimeReady = runtime.ready,
-                        busyAction = busyAction,
-                        status = testStatus[provider.id],
-                        health = healthMap[provider.id],
-                        balance = balanceMap[provider.id],
-                        onEdit = { editingProvider = provider },
-                        onToggleEnabled = { on -> app.conversations.saveProvider(provider.copy(enabled = on), null) },
-                        onFetchModels = ::runFetchModels,
-                        onPing = ::runPingProvider,
-                        onRefreshBalance = {
-                            if (!runtime.ready || busyAction != null) return@CustomProviderListCard
-                            busyActions[provider.id] = "balance"
-                            scope.launch {
-                                runCatching { app.conversations.fetchProviderBalance(provider, force = true) }
-                                    .onSuccess { bal ->
-                                        balanceMap[provider.id] = bal
-                                        if (bal.ok) app.conversations.notify("「${provider.name}」余额：${bal.display}")
-                                        else app.conversations.notify(bal.error.ifBlank { "未识别到余额接口" })
-                                    }
-                                    .onFailure { app.conversations.notify("余额查询失败：${it.message}") }
-                                busyActions.remove(provider.id)
-                            }
-                        },
-                        onCopyShareLink = {
-                            val link = buildProviderShareUri(provider)
-                            scope.launch {
-                                clipboard.setClipEntry(ClipData.newPlainText("$APP_NAME-provider-link", link).toClipEntry())
-                                app.conversations.notify("已复制分享链接，不含 API Key")
-                            }
-                        },
-                        onMoveUp = { app.conversations.moveProvider(provider.id, -1) },
-                        onMoveDown = { app.conversations.moveProvider(provider.id, +1) },
-                        onDuplicate = {
-                            val copyName = ("${provider.name} 副本").take(80)
-                            val clone = provider.copy(id = newProviderId(), name = copyName)
-                            val keys = app.settings.providerApiKeys(provider.id)
-                            app.conversations.saveProvider(clone, apiKey = keys.firstOrNull(), apiKeysPool = keys)
-                            app.conversations.notify("已复制为「$copyName」")
-                        },
-                        onResetCooldowns = {
-                            scope.launch {
-                                runCatching { app.conversations.resetProviderCooldowns(provider.id) }
-                                    .onSuccess {
-                                        app.conversations.notify("已恢复「${provider.name}」冷却密钥")
-                                        refreshHealth()
-                                    }
-                                    .onFailure { app.conversations.notify("恢复失败：${it.message}") }
-                            }
-                        },
-                        onDelete = { deletingProvider = provider },
-                        onDismissStatus = { testStatus.remove(provider.id) },
-                        onToggleCodex = { app.settings.setCodexProvider(if (isCodexDefault) null else provider.id) },
-                        onToggleClaude = { app.settings.setClaudeProvider(if (isClaudeDefault) null else provider.id) },
-                        onToggleAgy = { app.settings.setAgentProvider("antigravity", if (isAgyDefault) null else provider.id) },
-                    )
-                }
-            }
-        }
-                }
-            }
-        }
-        Spacer(Modifier.height(72.dp))
-    }
-
-    if (addingProvider || editingProvider != null) {
-        ProviderEditorDialog(
-            app = app,
-            initial = editingProvider,
-            importedDraft = if (editingProvider == null) pendingImportDraft else null,
-            onDismiss = { addingProvider = false; editingProvider = null; pendingImportDraft = null },
-        ) { saved ->
-            addingProvider = false; editingProvider = null; pendingImportDraft = null
-            app.conversations.notify("已保存服务商「${saved.name}」")
-        }
-    }
-
-    if (addingGroup || editingGroup != null) {
-        RoutingGroupEditorDialog(
-            providers = settings.providers,
-            initial = editingGroup,
-            onDismiss = { addingGroup = false; editingGroup = null },
-            onSave = { group ->
-                app.conversations.saveRoutingGroup(group)
-                addingGroup = false; editingGroup = null
-                app.conversations.notify("已保存路由组「${group.name}」")
-            },
-        )
-    }
-
-    deletingGroup?.let { target ->
-        GaliaisConfirmDialog(
-            title = "删除路由组？",
-            message = "将删除路由组「${target.name}」，不会删除其中的服务商。",
-            confirmText = "删除",
-            danger = true,
-            onConfirm = {
-                app.conversations.deleteRoutingGroup(target.id)
-                deletingGroup = null
-                app.conversations.notify("已删除路由组「${target.name}」")
-            },
-            onDismiss = { deletingGroup = null },
-        )
-    }
-
-    if (showImportDialog) {
-        GaliaisAlertDialog(
-            title = "导入服务商",
-            onDismissRequest = { showImportDialog = false },
-            confirmText = "识别并导入",
-            confirmEnabled = importJsonText.isNotBlank(),
-            onConfirm = {
-                val bundleAttempt = runCatching { parseProvidersBundleJson(importJsonText) }
-                if (bundleAttempt.isSuccess) {
-                    val (providers, groups) = bundleAttempt.getOrThrow()
-                    if (providers.size == 1 && groups.isEmpty() && !importJsonText.trim().startsWith("[") && !importJsonText.contains("\"providers\"")) {
-                        val draft = parsePastedProvider(importJsonText)
-                        if (draft != null) {
-                            showImportDialog = false
-                            importJsonText = ""
-                            pendingImportDraft = draft
-                            editingProvider = null
-                            addingProvider = true
-                            return@GaliaisAlertDialog
-                        }
-                    }
-                    providers.forEach { p -> app.conversations.saveProvider(p, null) }
-                    groups.forEach { g -> app.conversations.saveRoutingGroup(g) }
-                    showImportDialog = false
-                    importJsonText = ""
-                    app.conversations.notify("已导入 ${providers.size} 个服务商" + if (groups.isNotEmpty()) "与 ${groups.size} 个路由组" else "")
-                } else {
-                    val smartDraft = parsePastedProvider(importJsonText)
-                    if (smartDraft != null) {
-                        showImportDialog = false
-                        importJsonText = ""
-                        pendingImportDraft = smartDraft
-                        editingProvider = null
-                        addingProvider = true
-                    } else {
-                        importError = "未能识别有效配置：支持 JSON 导出包、cURL、.env、Claude settings、OpenCode、solbraid:// 链接或“地址+Key”"
-                    }
-                }
-            },
-        ) {
-            Text("可粘贴导出的 JSON、cURL、.env、export、Claude settings.json、opencode.json、solbraid:// 链接或地址和 API Key。导入单条配置时可先编辑再确认。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-            GaliaisTextField(
-                value = importJsonText,
-                onValueChange = { importJsonText = it; importError = null },
-                label = { Text("粘贴任意服务商配置 / 链接 / cURL") },
-                shape = D.fieldShape,
-                colors = galiaisTextFieldColors(),
-                textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
-                minLines = 4,
-                maxLines = 8,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            importError?.let { err ->
-                Text(err, style = SolTheme.typography.labelSmall, color = G.danger)
-            }
-        }
-    }
-
-    fetchedPicker?.let { (targetProvider, remoteModels) ->
-        RemoteModelPickerDialog(
-            remote = remoteModels,
-            existing = targetProvider.models.toSet(),
-            onDismiss = { fetchedPicker = null },
-            onConfirm = { chosen ->
-                val remoteSet = remoteModels.map { it.trim() }.toHashSet()
-                val manualKept = targetProvider.models.filterNot { it.trim() in remoteSet }
-                val merged = (manualKept + chosen).distinct()
-                runCatching {
-                    app.conversations.saveProvider(targetProvider.copy(models = merged), null)
-                    app.conversations.notify("已保存 ${merged.size} 个所选模型到「${targetProvider.name}」")
-                }.onFailure {
-                    app.conversations.notify("保存模型失败：${it.message}")
-                }
-                fetchedPicker = null
-            },
-        )
-    }
-
-    deletingProvider?.let { target ->
-        GaliaisConfirmDialog(
-            title = "删除服务商？",
-            message = "将删除「${target.name}」及其加密保存的全部 API Key。",
-            confirmText = "删除",
-            danger = true,
-            onConfirm = {
-                app.conversations.deleteProvider(target.id)
-                deletingProvider = null
-                app.conversations.notify("已删除服务商「${target.name}」")
-            },
-            onDismiss = { deletingProvider = null },
-        )
-    }
-}
-
-@Composable
-private fun RoutingGroupEditorDialog(
-    providers: List<CustomProvider>,
-    initial: RoutingGroup?,
-    onDismiss: () -> Unit,
-    onSave: (RoutingGroup) -> Unit,
-) {
-    val id = remember(initial) { initial?.id ?: newProviderId() }
-    var name by remember(initial) { mutableStateOf(initial?.name ?: "") }
-    var strategy by remember(initial) { mutableStateOf(initial?.strategy ?: "failover") }
-    var targets by remember(initial) { mutableStateOf(initial?.targets ?: emptyList()) }
-    var pickProviderId by remember(providers) { mutableStateOf(providers.firstOrNull { it.enabled }?.id ?: providers.firstOrNull()?.id ?: "") }
-    var pickModel by remember(pickProviderId, providers) {
-        mutableStateOf(providers.firstOrNull { it.id == pickProviderId }?.models?.firstOrNull() ?: "")
-    }
-    val pickedProvider = providers.firstOrNull { it.id == pickProviderId }
-
-    GaliaisSheetScaffold(
-        title = if (initial == null) "新建路由组" else "编辑路由组",
-        onDismiss = onDismiss,
-        footer = {
-            SecondaryPillButton("取消", onClick = onDismiss)
-            PrimaryPillButton(
-                text = "保存路由组",
-                modifier = Modifier.weight(1f),
-                enabled = name.isNotBlank() && targets.isNotEmpty(),
-                onClick = { onSave(RoutingGroup(id = id, name = name.trim(), strategy = strategy, targets = targets)) },
-            )
-        },
-    ) {
-        CrispCard(padding = PaddingValues(13.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                GaliaisTextField(
-                    value = name,
-                    onValueChange = { name = it.take(60) },
-                    label = { Text("路由组名称") },
-                    singleLine = true,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text("调度策略", style = SolTheme.typography.labelMedium, color = G.ink)
-                SegmentedPillBar(
-                    options = listOf("failover" to "主备故障转移", "round_robin" to "轮询均衡", "cheapest" to "最低费率"),
-                    selected = strategy,
-                    onSelect = { strategy = it },
-                )
-                Text(
-                    when (strategy) {
-                        "round_robin" -> "按权重轮询，点击权重标签可切换 1x–5x。"
-                        "cheapest" -> "优先低费率节点，故障自动回退。"
-                        else -> "按序请求，异常时自动故障转移。"
-                    },
-                    style = SolTheme.typography.labelSmall,
-                    color = G.inkMuted,
-                )
-            }
-        }
-
-        CrispCard(padding = PaddingValues(13.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                Text("添加目标节点", style = SolTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = G.ink)
-                if (providers.isEmpty()) {
-                    Text("请先在「服务商」页添加至少 1 个服务商。", style = SolTheme.typography.bodySmall, color = G.warning)
-                } else {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        providers.forEach { p ->
-                            val chipLabel = if (!p.enabled) "${p.name} · 已停用" else p.name
-                            SelectableChip(chipLabel, selected = pickProviderId == p.id, onClick = {
-                                pickProviderId = p.id
-                                pickModel = p.models.firstOrNull() ?: ""
-                            })
-                        }
-                    }
-                    if (pickedProvider != null && (!pickedProvider.enabled || (pickedProvider.authMode != ProviderAuthMode.NONE && !pickedProvider.hasApiKey))) {
-                        Surface(Modifier.fillMaxWidth(), shape = D.shape(8.dp), color = G.warningTint) {
-                            Text(
-                                if (!pickedProvider.enabled) "「${pickedProvider.name}」已停用，路由时将跳过。"
-                                else "「${pickedProvider.name}」未设置 API Key。",
-                                style = SolTheme.typography.labelSmall,
-                                color = G.warning,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                            )
-                        }
-                    }
-                    if (pickedProvider != null && pickedProvider.models.isNotEmpty()) {
-                        ModelPickerRow(
-                            label = "从服务商已启用模型中选择",
-                            current = pickModel.ifBlank { null },
-                            options = pickedProvider.models.map { ModelOption(it, it) },
-                            allowDefault = false,
-                        ) { selected ->
-                            if (selected != null) pickModel = selected
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        GaliaisTextField(
-                            value = pickModel,
-                            onValueChange = { pickModel = it.trim() },
-                            label = { Text("目标模型 ID") },
-                            singleLine = true,
-                            shape = D.fieldShape,
-                            colors = galiaisTextFieldColors(),
-                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
-                            modifier = Modifier.weight(1f),
-                        )
-                        PrimaryPillButton("加入", enabled = pickProviderId.isNotBlank() && pickModel.isNotBlank(), onClick = {
-                            targets = targets + RoutingTarget(pickProviderId, pickModel.trim(), weight = 1)
-                        })
-                    }
-                }
-            }
-        }
-
-        if (targets.isNotEmpty()) {
-            CrispCard(padding = PaddingValues(13.dp)) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("路由节点 · ${targets.size}", style = SolTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = G.ink)
-                    targets.forEachIndexed { idx, t ->
-                        val p = providers.firstOrNull { it.id == t.providerId }
-                        val pName = p?.name ?: t.providerId
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = D.shape(9.dp),
-                            color = G.surfaceSubtle,
-                            border = BorderStroke(D.hairline, G.border),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    "${idx + 1}",
-                                    style = SolTextRole.CodeCaption.style(),
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = G.accent,
-                                )
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                    Text(pName, style = SolTheme.typography.labelMedium, color = if (p == null || !p.enabled) G.inkSubtle else G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(t.model, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                if (strategy == "round_robin") {
-                                    CompactActionButton(text = "${t.weight}x", tonal = true, onClick = {
-                                        val nextWeight = if (t.weight >= 5) 1 else t.weight + 1
-                                        targets = targets.mapIndexed { i, item -> if (i == idx) item.copy(weight = nextWeight) else item }
-                                    })
-                                }
-                                if (idx > 0) {
-                                    IconButton(
-                                        onClick = {
-                                            val list = targets.toMutableList()
-                                            val cur = list.removeAt(idx)
-                                            list.add(idx - 1, cur)
-                                            targets = list
-                                        },
-                                        modifier = Modifier.size(28.dp),
-                                    ) {
-                                        SolIcon(GaliaisIcons.ArrowUp, contentDescription = "上移", tint = G.inkMuted, modifier = Modifier.size(14.dp))
-                                    }
-                                }
-                                if (idx < targets.lastIndex) {
-                                    IconButton(
-                                        onClick = {
-                                            val list = targets.toMutableList()
-                                            val cur = list.removeAt(idx)
-                                            list.add(idx + 1, cur)
-                                            targets = list
-                                        },
-                                        modifier = Modifier.size(28.dp),
-                                    ) {
-                                        SolIcon(GaliaisIcons.ArrowDown, contentDescription = "下移", tint = G.inkMuted, modifier = Modifier.size(14.dp))
-                                    }
-                                }
-                                IconButton(
-                                    onClick = { targets = targets.filterIndexed { i, _ -> i != idx } },
-                                    modifier = Modifier.size(28.dp),
-                                ) {
-                                    SolIcon(GaliaisIcons.Trash, contentDescription = "移除", tint = G.danger, modifier = Modifier.size(14.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 @Composable
 private fun AgentInstallSettings(app: GaliaisApplication, id: String, title: String, snackbar: SnackbarHostState, onBack: () -> Unit) {
@@ -773,7 +127,8 @@ fun CodexSettingsScreen(
     snackbar: SnackbarHostState,
     onBack: () -> Unit,
     onOpenProviders: () -> Unit,
-    onOpenExtensions: () -> Unit = {},
+    onOpenExtensions: (() -> Unit)? = null,
+    onOpenComputerUse: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     if (runtime.ready && runtime.engineInfo?.has("codex") != true) {
@@ -787,7 +142,8 @@ fun CodexSettingsScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
     var account by remember { mutableStateOf<String?>(null) }
-    var accountSessions by remember { mutableStateOf<List<CodexAccountSessionItem>>(emptyList()) }
+    var accountSessionsSnapshot by remember { mutableStateOf(CodexAccountSessionsSnapshot()) }
+    val accountSessions = accountSessionsSnapshot.sessions
     var codexModels by remember { mutableStateOf<List<ModelOption>>(emptyList()) }
     var mcpServers by remember { mutableStateOf<List<McpServerSummary>>(emptyList()) }
     var skills by remember { mutableStateOf<List<SkillSummary>>(emptyList()) }
@@ -799,7 +155,10 @@ fun CodexSettingsScreen(
     var pluginActionBusy by remember { mutableStateOf<String?>(null) }
     var rateLimits by remember { mutableStateOf<List<RateLimitSummary>>(emptyList()) }
     var expFeatures by remember { mutableStateOf<List<ExperimentalFeatureItem>>(emptyList()) }
-    var reloadingMcp by remember { mutableStateOf(false) }
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads["codex"]
+    val reloadingMcp = reload?.pending == true
+    val waitingForReload = reload?.phase == com.galiais.agent.engine.ReloadPhase.Waiting
     var codexKey by remember { mutableStateOf("") }
 
     fun report(action: String, block: suspend () -> Unit) = scope.launch {
@@ -810,9 +169,10 @@ fun CodexSettingsScreen(
 
     val navSettled = rememberNavTransitionSettled(key = "codex-settings")
 
-    LaunchedEffect(runtime.ready, accountVersion, navSettled) {
+    LaunchedEffect(runtime.ready, accountVersion, navSettled, reload?.phase) {
+        if (reloadingMcp) return@LaunchedEffect
         if (!runtime.ready) {
-            account = null; accountSessions = emptyList(); mcpServers = emptyList(); skills = emptyList()
+            account = null; accountSessionsSnapshot = CodexAccountSessionsSnapshot(); mcpServers = emptyList(); skills = emptyList()
             nativeHooks = emptyList(); nativePlugins = emptyList(); codexApps = emptyList(); rateLimits = emptyList(); expFeatures = emptyList()
             return@LaunchedEffect
         }
@@ -831,7 +191,7 @@ fun CodexSettingsScreen(
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (e: Exception) { "读取失败：${e.message}" }
             }
-            val sessionsDef = async { try { app.conversations.codex.accountSessions() } catch (_: Exception) { emptyList() } }
+            val sessionsDef = async { try { app.conversations.codex.accountSessionsSnapshot() } catch (_: Exception) { CodexAccountSessionsSnapshot() } }
             val mcpDef = async { try { app.conversations.codex.mcpServers() } catch (_: Exception) { emptyList() } }
             val skillsDef = async { try { app.conversations.codex.skills(settings.defaultCwd) } catch (_: Exception) { emptyList() } }
             val hooksDef = async { try { app.conversations.codex.listHooks() } catch (_: Exception) { emptyList() } }
@@ -841,7 +201,7 @@ fun CodexSettingsScreen(
             val expDef = async { try { app.conversations.codex.experimentalFeatures() } catch (_: Exception) { emptyList() } }
             kotlinx.coroutines.joinAll(accDef, sessionsDef, mcpDef, skillsDef, hooksDef, pluginsDef, appsDef, limitsDef, expDef)
             account = accDef.await()
-            accountSessions = sessionsDef.await()
+            accountSessionsSnapshot = sessionsDef.await()
             mcpServers = mcpDef.await()
             skills = skillsDef.await()
             nativeHooks = hooksDef.await()
@@ -850,10 +210,19 @@ fun CodexSettingsScreen(
             rateLimits = limitsDef.await()
             expFeatures = expDef.await()
         }
+        val accText = account
+        if (accText != null && accText != "未登录" && !accText.startsWith("读取失败") && loginFlow?.running != true) {
+            runCatching { app.conversations.codex.accountSessionsSnapshot(refreshWorkspaceMetadata = true) }
+                .getOrNull()
+                ?.takeIf { it.sessions.isNotEmpty() || it.supportsChatgptAccountSwitching }
+                ?.let { accountSessionsSnapshot = it }
+        }
     }
 
     val codexProvider = settings.provider(settings.codexProviderId)
     var codexLoading by remember { mutableStateOf(false) }
+    var codexPendingPoolLogin by remember { mutableStateOf(false) }
+    var showCodexOfficialAuth by remember { mutableStateOf(false) }
     LaunchedEffect(runtime.ready, settings.codexProviderId, settings.provider(settings.codexProviderId), accountVersion, navSettled) {
         if (!runtime.ready) { codexModels = emptyList(); return@LaunchedEffect }
         if (!navSettled) return@LaunchedEffect
@@ -898,6 +267,7 @@ fun CodexSettingsScreen(
             agentId = "codex",
             refreshTrigger = accountVersion,
             onAccountChanged = { app.conversations.codex.notifyAccountChanged() },
+            onPendingSwitchChanged = { codexPendingPoolLogin = it },
         )
         }
         item(key = "codex-model-section") {
@@ -907,36 +277,74 @@ fun CodexSettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ProviderPickerRow("默认服务商", settings.codexProviderId, "OpenAI", settings.allSelectableProviders()) { app.settings.setCodexProvider(it) }
                 Hairline()
-                if (codexProvider == null) {
+                if (codexProvider != null) {
+                    Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.codexTint) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                if (codexPendingPoolLogin) "正在新增官方隔离账号，请在下方完成登录（当前服务商保持不变）。"
+                                else "使用「${codexProvider.name}」，无需登录 OpenAI。",
+                                style = SolTheme.typography.bodySmall,
+                                color = G.codex,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (!codexPendingPoolLogin) {
+                                CompactActionButton(
+                                    text = if (showCodexOfficialAuth) "收起登录" else "官方登录",
+                                    onClick = { showCodexOfficialAuth = !showCodexOfficialAuth },
+                                )
+                            }
+                        }
+                    }
+                    val options = codexModels.ifEmpty { codexProvider.models.map { ModelOption(it, it) } }
+                    ModelPickerRow("默认模型", settings.codexModel ?: codexProvider.models.firstOrNull(), options, allowDefault = false) { app.settings.setCodexModel(it) }
+                    if (options.isEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("该服务商尚未配置模型。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
+                            TagPill("管理服务商", fg = G.accent, bg = G.accentContainer, onClick = onOpenProviders)
+                        }
+                    }
+                }
+                if (codexProvider == null || codexPendingPoolLogin || showCodexOfficialAuth || loginFlow?.running == true) {
+                    if (codexProvider != null) Hairline()
+                    val codexLoggedIn = account != null && account != "未登录" && !account!!.startsWith("读取失败")
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("账号：${account ?: if (runtime.busy) "运行环境启动中…" else "运行环境未就绪"}", style = SolTheme.typography.bodyMedium, color = G.ink, modifier = Modifier.weight(1f))
                         if (!runtime.ready && !runtime.busy && runtime.bound) {
                             TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
                         }
-                        if (runtime.ready && account != null && account != "未登录" && !account!!.startsWith("读取失败")) {
+                        if (runtime.ready && codexLoggedIn) {
                             CompactActionButton(text = "退出登录", danger = true, onClick = {
                                 report("退出失败") { app.conversations.codex.logout(); app.conversations.notify("已退出 Codex 账号") }
                             })
                         }
                     }
-                    if (runtime.ready && accountSessions.isNotEmpty()) {
+                    if (runtime.ready && (accountSessions.isNotEmpty() || (codexLoggedIn && accountSessionsSnapshot.supportsChatgptAccountSwitching))) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("已保存的账号会话 · ${accountSessions.size}", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 accountSessions.forEach { sess ->
                                     val baseLabel = buildString {
                                         append(sess.email ?: sess.label)
-                                        if (!sess.workspaceName.isNullOrBlank()) {
-                                            append(" · ")
-                                            append(sess.workspaceName)
-                                        }
+                                        if (!sess.workspaceName.isNullOrBlank()) append(" · ${sess.workspaceName}")
+                                        if (sess.isFedrampCompliantWorkspace) append(" · FedRAMP")
+                                        if (sess.isDeactivated) append(" · 已停用")
+                                        else if (sess.canAccessWithSession == false) append(" · 需重签")
                                     }
+                                    val switchable = !sess.active && !sess.isDeactivated && loginFlow?.running != true
                                     TagPill(
                                         text = baseLabel + if (sess.active) " · 当前" else "",
-                                        fg = if (sess.active) G.onAccent else G.ink,
+                                        fg = when {
+                                            sess.active -> G.onAccent
+                                            sess.isDeactivated -> G.inkMuted
+                                            else -> G.ink
+                                        },
                                         bg = if (sess.active) G.codex else G.surfaceSubtle,
                                         border = if (sess.active) null else G.border,
-                                        onClick = if (!sess.active) ({
+                                        onClick = if (switchable) ({
                                             report("切换账号失败") {
                                                 val authUrl = app.conversations.codex.switchAccountSession(sess.id, sess.accountId)
                                                 if (!authUrl.isNullOrBlank()) {
@@ -944,6 +352,25 @@ fun CodexSettingsScreen(
                                                     app.conversations.notify("请在浏览器中完成工作区 SSO 授权")
                                                 } else {
                                                     app.conversations.notify("已切换 Codex 账号：$baseLabel")
+                                                }
+                                            }
+                                        }) else null,
+                                    )
+                                }
+                                if (accountSessionsSnapshot.supportsChatgptAccountSwitching) {
+                                    TagPill(
+                                        text = "+ 添加账号",
+                                        fg = if (loginFlow?.running == true) G.inkMuted else G.codex,
+                                        bg = if (loginFlow?.running == true) G.surfaceSubtle else G.codexTint,
+                                        border = if (loginFlow?.running == true) G.border else G.codex.copy(alpha = 0.35f),
+                                        onClick = if (loginFlow?.running != true) ({
+                                            report("添加账号失败") {
+                                                val authUrl = app.conversations.codex.addAccountSession(switchToAddedAccount = true)
+                                                if (!authUrl.isNullOrBlank()) {
+                                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))) }
+                                                    app.conversations.notify("请在浏览器中登录要添加的 Codex 账号")
+                                                } else {
+                                                    app.conversations.notify("已发起 Codex 账号添加流程")
                                                 }
                                             }
                                         }) else null,
@@ -1088,23 +515,8 @@ fun CodexSettingsScreen(
                         },
                     )
                     Text("订阅账号推荐设备码登录；API Key 仅保存在本机。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
-                    ModelPickerRow("默认模型", settings.codexModel, codexModels) { app.settings.setCodexModel(it) }
-                } else {
-                    Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.codexTint) {
-                        Text(
-                            "使用「${codexProvider.name}」，无需登录 OpenAI。",
-                            style = SolTheme.typography.bodySmall,
-                            color = G.codex,
-                            modifier = Modifier.padding(10.dp),
-                        )
-                    }
-                    val options = codexModels.ifEmpty { codexProvider.models.map { ModelOption(it, it) } }
-                    ModelPickerRow("默认模型", settings.codexModel ?: codexProvider.models.firstOrNull(), options, allowDefault = false) { app.settings.setCodexModel(it) }
-                    if (options.isEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("该服务商尚未配置模型。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
-                            TagPill("管理服务商", fg = G.accent, bg = G.accentContainer, onClick = onOpenProviders)
-                        }
+                    if (codexProvider == null) {
+                        ModelPickerRow("默认模型", settings.codexModel, codexModels) { app.settings.setCodexModel(it) }
                     }
                 }
                 val efforts = codexModelOption?.reasoningEfforts().orEmpty()
@@ -1214,7 +626,7 @@ fun CodexSettingsScreen(
                     app.settings.setApprovalPolicy("on-request")
                     app.settings.setApprovalsReviewer("auto_review")
                 }
-                RadioChoiceRow("Guardian 子代理审校", activePosture == "guardian_subagent") {
+                RadioChoiceRow("Guardian 子代理审校（仅限 Codex）", activePosture == "guardian_subagent") {
                     app.settings.setApprovalPolicy("on-request")
                     app.settings.setApprovalsReviewer("guardian_subagent")
                 }
@@ -1222,7 +634,20 @@ fun CodexSettingsScreen(
                     app.settings.setApprovalPolicy("never")
                     app.settings.setApprovalsReviewer("user")
                 }
-                Text("下轮生效，可在对话中按会话切换。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
+                Text(
+                    "下轮生效，可按会话切换。仅控制 Codex 审批，不影响「电脑操控」安全护栏。",
+                    style = SolTheme.typography.bodySmall,
+                    color = G.inkSubtle,
+                )
+                if (onOpenComputerUse != null) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+                        CompactActionButton(
+                            text = "管理电脑操控安全护栏 →",
+                            tonal = true,
+                            onClick = onOpenComputerUse,
+                        )
+                    }
+                }
             }
         }
         }
@@ -1269,25 +694,18 @@ fun CodexSettingsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("MCP 服务器 · ${mcpServers.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                         TagPill(
-                            text = if (reloadingMcp) "重新加载中…" else "重新加载 MCP",
-                            fg = if (!reloadingMcp) G.accent else G.inkSubtle,
-                            bg = if (!reloadingMcp) G.accentContainer else G.surfaceSubtle,
-                            onClick = if (!reloadingMcp) {
-                                {
-                                    reloadingMcp = true
-                                    scope.launch {
-                                        try {
-                                            app.conversations.codex.reloadMcpServers()
-                                            mcpServers = app.conversations.codex.mcpServers()
-                                            app.conversations.notify("Codex MCP 配置已重新加载")
-                                        } catch (e: Exception) {
-                                            app.conversations.notify("重新加载 MCP 失败：${e.message}")
-                                        } finally {
-                                            reloadingMcp = false
-                                        }
-                                    }
-                                }
-                            } else null,
+                            text = if (waitingForReload) "取消排队" else if (reloadingMcp) "正在重载" else "重载 MCP 与技能",
+                            fg = G.accent,
+                            bg = G.accentContainer,
+                            onClick = when {
+                                waitingForReload -> { { app.conversations.cliUpdates.cancelReload("codex") } }
+                                reloadingMcp -> null
+                                else -> { {
+                                    app.conversations.cliUpdates.schedule(com.galiais.agent.engine.ReloadRequest(
+                                        "codex", com.galiais.agent.engine.ReloadAction.Tools, cwd = settings.defaultCwd,
+                                    ))
+                                } }
+                            },
                         )
                     }
                     if (mcpServers.isEmpty()) {
@@ -1319,7 +737,9 @@ fun CodexSettingsScreen(
                                 skills = app.conversations.codex.skills(settings.defaultCwd, forceReload = true)
                             }
                         })
-                        CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                        if (onOpenExtensions != null) {
+                            CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                        }
                     }
                     if (skills.isEmpty()) {
                         Text("当前工作区未发现 Codex 技能。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
@@ -1361,7 +781,9 @@ fun CodexSettingsScreen(
                                 codexApps = app.conversations.codex.listApps(forceRefetch = true)
                             }
                         })
-                        CompactActionButton(text = "资源库", onClick = onOpenExtensions)
+                        if (onOpenExtensions != null) {
+                            CompactActionButton(text = "资源库", onClick = onOpenExtensions)
+                        }
                     }
                     if (nativePlugins.isEmpty()) {
                         Text("暂无可用的 Codex 原生插件。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
@@ -1557,6 +979,121 @@ fun CodexSettingsScreen(
     }
 }
 
+/**
+ * Host-side web search proxy settings, opened from the Agent management page.
+ * Saved config applies to sessions created afterwards.
+ */
+@Composable
+fun WebSearchProxySheet(app: GaliaisApplication, onDismiss: () -> Unit) {
+    val settings by app.settings.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    var api by remember(settings.webSearchApi) { mutableStateOf(settings.webSearchApi) }
+    var webSearchUrl by remember(settings.webSearchUrl) { mutableStateOf(settings.webSearchUrl) }
+    var webSearchKey by remember(api, webSearchUrl) { mutableStateOf("") }
+    val changed = api != settings.webSearchApi || webSearchUrl != settings.webSearchUrl
+    val savedKey = !changed && settings.hasWebSearchKey
+
+    var saving by remember { mutableStateOf(false) }
+    fun save(delete: Boolean = false) = scope.launch {
+        if (saving) return@launch
+        saving = true
+        val selected = api
+        val address = webSearchUrl
+        val key = webSearchKey
+        try {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                if (delete) app.settings.deleteWebSearchKey(selected, address)
+                else app.settings.saveWebSearch(selected, address, key)
+            }
+            if (selected == api && address == webSearchUrl && key == webSearchKey) webSearchKey = ""
+            app.conversations.notify(if (delete) "已删除密钥" else "已保存，新会话生效")
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            app.conversations.notify("保存失败：${e.message}")
+        } finally {
+            saving = false
+        }
+    }
+
+    GaliaisSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("网页搜索代搜", style = SolTheme.typography.titleLarge, color = G.ink)
+                    Text("自定义服务商无法联网时由本机调用搜索 API", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                }
+                SecondaryPillButton("关闭", onClick = onDismiss)
+            }
+            SettingsToggleRow(
+                title = "由本机代搜",
+                subtitle = "上游无法联网时由本机调用搜索 API 并回传结果",
+                checked = settings.webSearchEnabled,
+                onCheckedChange = app.settings::setWebSearchEnabled,
+            )
+            AgentOptionChips(
+                "搜索 API",
+                listOf("none" to "关闭") + WEB_SEARCH_APIS,
+                api,
+            ) {
+                val selected = it ?: "none"
+                if (selected != api) {
+                    api = selected
+                    webSearchUrl = if (api == settings.webSearchApi) settings.webSearchUrl else ""
+                }
+            }
+            GaliaisTextField(
+                value = webSearchUrl,
+                onValueChange = { webSearchUrl = it.trim() },
+                label = { Text(if (api == "searxng") "SearXNG 搜索地址" else "自定义搜索地址，官方服务留空") },
+                singleLine = true,
+                shape = D.fieldShape,
+                colors = galiaisTextFieldColors(),
+                textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                if (savedKey) "当前服务与地址已有密钥" else "密钥仅用于当前服务和地址。You.com、Context.dev 和 SearXNG 可留空",
+                style = SolTheme.typography.labelSmall,
+                color = if (savedKey) G.success else G.inkMuted,
+            )
+            GaliaisTextField(
+                value = webSearchKey,
+                onValueChange = { webSearchKey = it.trim() },
+                label = { Text("搜索 API Key") },
+                singleLine = true,
+                shape = D.fieldShape,
+                colors = galiaisTextFieldColors(),
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryPillButton(
+                    text = "保存代搜设置",
+                    enabled = !saving && (webSearchKey.isNotBlank() || changed),
+                    onClick = { save() },
+                )
+                if (savedKey) {
+                    SecondaryPillButton("删除密钥", danger = true, enabled = !saving, onClick = { save(delete = true) })
+                }
+            }
+            Text(
+                "密钥在本机加密保存。旧版密钥未绑定服务和地址，请重新填写。",
+                style = SolTheme.typography.bodySmall,
+                color = G.inkSubtle,
+            )
+        }
+    }
+}
+
 /** Claude Code 设置专属设置子页面。 */
 @Composable
 fun ClaudeSettingsScreen(
@@ -1564,7 +1101,7 @@ fun ClaudeSettingsScreen(
     snackbar: SnackbarHostState,
     onBack: () -> Unit,
     onOpenProviders: () -> Unit,
-    onOpenExtensions: () -> Unit = {},
+    onOpenExtensions: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     if (runtime.ready && runtime.engineInfo?.has("claude") != true) {
@@ -1597,7 +1134,10 @@ fun ClaudeSettingsScreen(
     val navSettled = rememberNavTransitionSettled(key = "claude-settings")
 
     var claudeLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(runtime.ready, refreshTick, authCompletedVersion, settings.claudeProviderId, settings.provider(settings.claudeProviderId), claudeAuthState?.done, settings.hasClaudeKey, settings.hasClaudeOauthToken, navSettled) {
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads["claude"]
+    LaunchedEffect(runtime.ready, refreshTick, authCompletedVersion, settings.claudeProviderId, settings.provider(settings.claudeProviderId), claudeAuthState?.done, settings.hasClaudeKey, settings.hasClaudeOauthToken, navSettled, reload?.phase) {
+        if (reload?.pending == true) return@LaunchedEffect
         if (!runtime.ready) {
             claudeAuthStatus = null
             claudeModels = emptyList()
@@ -1648,6 +1188,9 @@ fun ClaudeSettingsScreen(
         )
     }
 
+    var claudePendingPoolLogin by remember { mutableStateOf(false) }
+    var showClaudeOfficialAuth by remember { mutableStateOf(false) }
+
     SubPageScaffold(
         title = "Claude Code 设置",
         onBack = onBack,
@@ -1674,7 +1217,15 @@ fun ClaudeSettingsScreen(
         }
         item(key = "claude-cli-update") { CrispCard { CliUpdateControls(app, "claude") } }
         item(key = "claude-config-entry") { AgentConfigurationEntry(app, "claude") }
-        item(key = "claude-account-pool") { AgentMultiAccountPoolCard(app = app, agentId = "claude", refreshTrigger = refreshTick + authCompletedVersion, onAccountChanged = { refreshTick++ }) }
+        item(key = "claude-account-pool") {
+            AgentMultiAccountPoolCard(
+                app = app,
+                agentId = "claude",
+                refreshTrigger = refreshTick + authCompletedVersion,
+                onAccountChanged = { refreshTick++ },
+                onPendingSwitchChanged = { claudePendingPoolLogin = it },
+            )
+        }
         item(key = "claude-model-efforts") { ProviderModelEffortsCard(app, "claude") }
         item(key = "claude-model-section") {
         Column(verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
@@ -1683,7 +1234,39 @@ fun ClaudeSettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ProviderPickerRow("默认服务商", settings.claudeProviderId, "Anthropic", settings.allSelectableProviders()) { app.settings.setClaudeProvider(it) }
                 Hairline()
-                if (claudeProvider == null) {
+                if (claudeProvider != null) {
+                    Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.claudeTint) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                if (claudePendingPoolLogin) "正在新增官方隔离账号，请在下方完成登录（当前服务商保持不变）。"
+                                else "使用「${claudeProvider.name}」的模型和 API Key。",
+                                style = SolTheme.typography.bodySmall,
+                                color = G.claude,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (!claudePendingPoolLogin) {
+                                CompactActionButton(
+                                    text = if (showClaudeOfficialAuth) "收起登录" else "官方登录",
+                                    onClick = { showClaudeOfficialAuth = !showClaudeOfficialAuth },
+                                )
+                            }
+                        }
+                    }
+                    val options = claudeModels.ifEmpty { claudeProvider.models.map { ModelOption(it, it) } }
+                    ModelPickerRow("默认模型", settings.claudeModel ?: claudeProvider.models.firstOrNull(), options, allowDefault = false) { app.settings.setClaudeModel(it) }
+                    if (options.isEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("该服务商尚未配置模型。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
+                            TagPill("管理服务商", fg = G.accent, bg = G.accentContainer, onClick = onOpenProviders)
+                        }
+                    }
+                }
+                if (claudeProvider == null || claudePendingPoolLogin || showClaudeOfficialAuth || claudeAuthState?.shouldShowPanel == true) {
+                    if (claudeProvider != null) Hairline()
                     val authLabel = when {
                         !runtime.ready -> "运行环境未就绪"
                         claudeAuthStatus?.loggedIn == true -> buildString {
@@ -1713,171 +1296,163 @@ fun ClaudeSettingsScreen(
                         selected = claudeAuthTab,
                         onSelect = { claudeAuthTab = it },
                     )
-                    when (claudeAuthTab) {
-                        "oauth" -> {
-                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PrimaryPillButton(
-                                    text = if (claudeAuthState?.running == true) "等待授权完成…" else "Claude.ai OAuth 登录",
-                                    solid = true,
-                                    enabled = runtime.ready && claudeAuthState?.running != true,
-                                    onClick = { report("启动 Claude OAuth 失败") { app.conversations.hub.startCliAuth("claude", "oauth") } },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    SecondaryPillButton(
-                                        text = "setup-token 登录",
-                                        enabled = runtime.ready && claudeAuthState?.running != true,
-                                        onClick = { report("启动 setup-token 失败") { app.conversations.hub.startCliAuth("claude", "setup-token") } },
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (runtime.ready && claudeAuthStatus?.loggedIn == true) {
-                                        SecondaryPillButton(
-                                            text = "退出登录",
-                                            danger = true,
-                                            onClick = {
-                                                report("退出登录失败") {
-                                                    app.conversations.hub.logoutAuth("claude")
-                                                    refreshTick++
-                                                    app.conversations.notify("已退出 Claude 账号")
-                                                }
-                                            },
-                                            modifier = Modifier.weight(0.8f),
+                    AnimatedTabContent(
+                        claudeAuthTab, Modifier.fillMaxWidth(),
+                        tabOrder = listOf("oauth", "token", "apikey"), label = "claudeAuth",
+                    ) { method ->
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            when (method) {
+                                "oauth" -> {
+                                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PrimaryPillButton(
+                                            text = if (claudeAuthState?.running == true) "等待授权完成…" else "Claude.ai OAuth 登录",
+                                            solid = true,
+                                            enabled = runtime.ready && claudeAuthState?.running != true,
+                                            onClick = { report("启动 Claude OAuth 失败") { app.conversations.hub.startCliAuth("claude", "oauth") } },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            SecondaryPillButton(
+                                                text = "setup-token 登录",
+                                                enabled = runtime.ready && claudeAuthState?.running != true,
+                                                onClick = { report("启动 setup-token 失败") { app.conversations.hub.startCliAuth("claude", "setup-token") } },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (runtime.ready && claudeAuthStatus?.loggedIn == true) {
+                                                SecondaryPillButton(
+                                                    text = "退出登录",
+                                                    danger = true,
+                                                    onClick = {
+                                                        report("退出登录失败") {
+                                                            app.conversations.hub.logoutAuth("claude")
+                                                            refreshTick++
+                                                            app.conversations.notify("已退出 Claude 账号")
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(0.8f),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (claudeAuthState?.shouldShowPanel == true) {
+                                        CliInteractiveAuthCard(
+                                            app = app,
+                                            agentId = "claude",
+                                            authState = claudeAuthState,
+                                            onCancel = { report("取消登录失败") { app.conversations.hub.cancelAuth("claude") } },
+                                            onDismiss = { app.conversations.hub.dismissAuthState("claude") },
                                         )
                                     }
                                 }
-                            }
-                            if (claudeAuthState?.shouldShowPanel == true) {
-                                CliInteractiveAuthCard(
-                                    app = app,
-                                    agentId = "claude",
-                                    authState = claudeAuthState,
-                                    onCancel = { report("取消登录失败") { app.conversations.hub.cancelAuth("claude") } },
-                                    onDismiss = { app.conversations.hub.dismissAuthState("claude") },
-                                )
-                            }
-                        }
-                        "token" -> {
-                            Text(
-                                if (settings.hasClaudeOauthToken) "已保存长效 OAuth Token" else "粘贴 claude setup-token 生成的 Token",
-                                style = SolTheme.typography.labelSmall,
-                                color = if (settings.hasClaudeOauthToken) G.success else G.inkMuted,
-                            )
-                            GaliaisTextField(
-                                value = claudeOauthInput,
-                                onValueChange = { claudeOauthInput = it.trim() },
-                                label = { Text("CLAUDE_CODE_OAUTH_TOKEN") },
-                                singleLine = true,
-                                shape = D.fieldShape,
-                                colors = galiaisTextFieldColors(),
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PrimaryPillButton(
-                                    text = "保存 Token",
-                                    enabled = claudeOauthInput.isNotBlank(),
-                                    onClick = {
-                                        report("保存 Token 失败") {
-                                            app.settings.setClaudeOauthToken(claudeOauthInput)
-                                            claudeOauthInput = ""
-                                            app.conversations.notify("已加密保存 OAuth Token，新会话生效")
+                                "token" -> {
+                                    Text(
+                                        if (settings.hasClaudeOauthToken) "已保存长效 OAuth Token" else "粘贴 claude setup-token 生成的 Token",
+                                        style = SolTheme.typography.labelSmall,
+                                        color = if (settings.hasClaudeOauthToken) G.success else G.inkMuted,
+                                    )
+                                    GaliaisTextField(
+                                        value = claudeOauthInput,
+                                        onValueChange = { claudeOauthInput = it.trim() },
+                                        label = { Text("CLAUDE_CODE_OAUTH_TOKEN") },
+                                        singleLine = true,
+                                        shape = D.fieldShape,
+                                        colors = galiaisTextFieldColors(),
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PrimaryPillButton(
+                                            text = "保存 Token",
+                                            enabled = claudeOauthInput.isNotBlank(),
+                                            onClick = {
+                                                report("保存 Token 失败") {
+                                                    app.settings.setClaudeOauthToken(claudeOauthInput)
+                                                    claudeOauthInput = ""
+                                                    app.conversations.notify("已加密保存 OAuth Token，新会话生效")
+                                                }
+                                            },
+                                        )
+                                        if (settings.hasClaudeOauthToken) {
+                                            SecondaryPillButton("删除 Token", danger = true, onClick = { app.settings.setClaudeOauthToken(null) })
                                         }
-                                    },
-                                )
-                                if (settings.hasClaudeOauthToken) {
-                                    SecondaryPillButton("删除 Token", danger = true, onClick = { app.settings.setClaudeOauthToken(null) })
+                                    }
+                                }
+                                else -> {
+                                    Text(
+                                        if (settings.hasClaudeKey) "已保存 Anthropic API Key" else "输入 Anthropic API Key",
+                                        style = SolTheme.typography.labelSmall,
+                                        color = if (settings.hasClaudeKey) G.success else G.inkMuted,
+                                    )
+                                    GaliaisTextField(
+                                        value = claudeKey,
+                                        onValueChange = { claudeKey = it.trim() },
+                                        label = { Text("Anthropic API Key") },
+                                        singleLine = true,
+                                        shape = D.fieldShape,
+                                        colors = galiaisTextFieldColors(),
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PrimaryPillButton(
+                                            text = "保存密钥",
+                                            enabled = claudeKey.isNotBlank(),
+                                            onClick = {
+                                                report("保存失败") {
+                                                    app.settings.setClaudeApiKey(claudeKey)
+                                                    claudeKey = ""
+                                                    app.conversations.notify("已保存，新会话生效")
+                                                }
+                                            },
+                                        )
+                                        if (settings.hasClaudeKey) SecondaryPillButton("删除密钥", danger = true, onClick = { app.settings.setClaudeApiKey(null) })
+                                    }
                                 }
                             }
                         }
-                        else -> {
-                            Text(
-                                if (settings.hasClaudeKey) "已保存 Anthropic API Key" else "输入 Anthropic API Key",
-                                style = SolTheme.typography.labelSmall,
-                                color = if (settings.hasClaudeKey) G.success else G.inkMuted,
-                            )
-                            GaliaisTextField(
-                                value = claudeKey,
-                                onValueChange = { claudeKey = it.trim() },
-                                label = { Text("Anthropic API Key") },
-                                singleLine = true,
-                                shape = D.fieldShape,
-                                colors = galiaisTextFieldColors(),
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PrimaryPillButton(
-                                    text = "保存密钥",
-                                    enabled = claudeKey.isNotBlank(),
-                                    onClick = {
-                                        report("保存失败") {
-                                            app.settings.setClaudeApiKey(claudeKey)
-                                            claudeKey = ""
-                                            app.conversations.notify("已保存，新会话生效")
-                                        }
-                                    },
-                                )
-                                if (settings.hasClaudeKey) SecondaryPillButton("删除密钥", danger = true, onClick = { app.settings.setClaudeApiKey(null) })
-                            }
+                    }
+                    if (claudeProvider == null) {
+                        Hairline()
+                        ModelPickerRow("默认模型", settings.claudeModel, claudeModels.ifEmpty { claudeAliases }) {
+                            app.settings.setClaudeModel(it)
+                            claudeModel = it ?: ""
                         }
-                    }
-                    Hairline()
-                    ModelPickerRow("默认模型", settings.claudeModel, claudeModels.ifEmpty { claudeAliases }) {
-                        app.settings.setClaudeModel(it)
-                        claudeModel = it ?: ""
-                    }
-                    Collapsible(
-                        title = if (claudeUrl.isNotBlank()) "自定义 API 地址和模型 · 已配置" else "自定义 API 地址和模型",
-                        initiallyOpen = claudeUrl.isNotBlank(),
-                    ) {
-                        Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GaliaisTextField(
-                                value = claudeUrl,
-                                onValueChange = { claudeUrl = it.trim() },
-                                label = { Text("HTTPS API 地址") },
-                                singleLine = true,
-                                shape = D.fieldShape,
-                                colors = galiaisTextFieldColors(),
-                                textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            GaliaisTextField(
-                                value = claudeModel,
-                                onValueChange = { claudeModel = it.trim() },
-                                label = { Text("自定义模型") },
-                                singleLine = true,
-                                shape = D.fieldShape,
-                                colors = galiaisTextFieldColors(),
-                                textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            SecondaryPillButton("保存地址与模型", onClick = {
-                                report("保存失败") {
-                                    app.settings.setClaudeBaseUrl(claudeUrl)
-                                    app.settings.setClaudeModel(claudeModel.ifBlank { null })
-                                    app.conversations.notify("已保存")
-                                }
-                            })
+                        Collapsible(
+                            title = if (claudeUrl.isNotBlank()) "自定义 API 地址和模型 · 已配置" else "自定义 API 地址和模型",
+                            initiallyOpen = claudeUrl.isNotBlank(),
+                        ) {
+                            Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GaliaisTextField(
+                                    value = claudeUrl,
+                                    onValueChange = { claudeUrl = it.trim() },
+                                    label = { Text("HTTPS API 地址") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                GaliaisTextField(
+                                    value = claudeModel,
+                                    onValueChange = { claudeModel = it.trim() },
+                                    label = { Text("自定义模型") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                SecondaryPillButton("保存地址与模型", onClick = {
+                                    report("保存失败") {
+                                        app.settings.setClaudeBaseUrl(claudeUrl)
+                                        app.settings.setClaudeModel(claudeModel.ifBlank { null })
+                                        app.conversations.notify("已保存")
+                                    }
+                                })
+                            }
                         }
                     }
                     Text("凭据仅加密保存在本机。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
-                } else {
-                    Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.claudeTint) {
-                        Text(
-                            "使用「${claudeProvider.name}」的模型和 API Key。",
-                            style = SolTheme.typography.bodySmall,
-                            color = G.claude,
-                            modifier = Modifier.padding(10.dp),
-                        )
-                    }
-                    val options = claudeModels.ifEmpty { claudeProvider.models.map { ModelOption(it, it) } }
-                    ModelPickerRow("默认模型", settings.claudeModel ?: claudeProvider.models.firstOrNull(), options, allowDefault = false) { app.settings.setClaudeModel(it) }
-                    if (options.isEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("该服务商尚未配置模型。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
-                            TagPill("管理服务商", fg = G.accent, bg = G.accentContainer, onClick = onOpenProviders)
-                        }
-                    }
                 }
                 val efforts = claudeModelOption?.reasoningEfforts().orEmpty()
                 var showClaudeCustomEffort by remember { mutableStateOf(false) }
@@ -1916,6 +1491,8 @@ fun ClaudeSettingsScreen(
                         app.settings.setClaudeFastMode(it?.toBooleanStrict())
                     }
                 }
+                AgentOptionChips("网页搜索", listOf(null to "默认", "disabled" to "关闭", "live" to "实时"),
+                    settings.claudeWebSearch, app.settings::setClaudeWebSearch)
                 Hairline()
                 AgentOptionChips(
                     title = "推理摘要",
@@ -2191,8 +1768,8 @@ private fun ProviderPickerRow(label: String, currentId: String?, officialLabel: 
 internal fun ModelPickerRow(
     label: String, current: String?, options: List<ModelOption>, allowDefault: Boolean = true, onSelect: (String?) -> Unit,
 ) {
-    var open by remember { mutableStateOf(false) }
     val catalog = remember(options) { deduplicateModelOptions(options) }
+    var open by remember(catalog, allowDefault) { mutableStateOf(false) }
     val selectedId = current?.let { id -> catalog.selectedModel(id)?.id ?: id }
     val currentText = catalog.firstOrNull { it.id == selectedId }?.label ?: current ?: "引擎默认"
     Box {

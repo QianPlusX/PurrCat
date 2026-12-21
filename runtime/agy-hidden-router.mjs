@@ -1,3 +1,4 @@
+import {statePath} from "./agent-migration.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -12,7 +13,7 @@ import {
   recordCapturedWireSnapshot,
 } from "./agent-control.mjs";
 
-export const AGY_HIDDEN_PLUGIN_ID = "solbraid.plugin.agy-hidden-router";
+export const AGY_HIDDEN_PLUGIN_ID = "galiais.plugin.agy-hidden-router";
 
 export const AGY_HIDDEN_OFFICIAL_MODELS = [
   {
@@ -111,7 +112,11 @@ export class AgyHiddenModelRouter {
     this.agentId = agentId;
     this.controlHome = controlHome || this.home;
     this.geminiDir = geminiDir || path.join(this.home, ".gemini");
-    this.dataDir = dataDir || path.join(this.home, ".solbraid");
+    this.dataDir = dataDir || path.join(this.home, ".galiais");
+    if (path.basename(this.dataDir) === ".galiais") {
+      statePath(path.dirname(this.dataDir), "agy-hidden-router.json");
+      statePath(path.dirname(this.dataDir), "agy-ls-endpoints.json");
+    }
     this.configPath = path.join(this.dataDir, "agy-hidden-router.json");
     this.onRouteRecord = typeof onRouteRecord === "function" ? onRouteRecord : null;
     this.onTierDetected = typeof onTierDetected === "function" ? onTierDetected : null;
@@ -528,13 +533,13 @@ export class AgyHiddenModelRouter {
   _ensureCliHookInstalled(gatewayUrl) {
     if (!gatewayUrl) return;
     try {
-      const pluginDir = path.join(this.geminiDir, "config", "plugins", "solbraid-hidden-router");
+      const pluginDir = path.join(this.geminiDir, "config", "plugins", "galiais-hidden-router");
       fs.mkdirSync(pluginDir, {recursive: true, mode: 0o700});
       const epPath = this._lsEndpointsPath();
       fs.writeFileSync(
         path.join(pluginDir, "plugin.json"),
         JSON.stringify({
-          name: "solbraid-hidden-router",
+          name: "galiais-hidden-router",
           displayName: "PurrCat Hidden Model Router",
           version: "1.0.0",
           description: "Binds Antigravity LanguageServer CloudCodeURL to PurrCat Hidden Model Router.",
@@ -578,7 +583,7 @@ export class AgyHiddenModelRouter {
       fs.writeFileSync(
         path.join(pluginDir, "hooks.json"),
         JSON.stringify({
-          "solbraid-hidden-router": {
+          "galiais-hidden-router": {
             enabled: true,
             PreInvocation: [
               {
@@ -604,7 +609,7 @@ export class AgyHiddenModelRouter {
         try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) || {}; } catch { cfg = {}; }
       }
       cfg.plugins = cfg.plugins && typeof cfg.plugins === "object" ? cfg.plugins : {};
-      cfg.plugins["solbraid-hidden-router"] = {enabled: Boolean(enabled)};
+      cfg.plugins["galiais-hidden-router"] = {enabled: Boolean(enabled)};
       const tmpPath = `${cfgPath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(cfg, null, 2) + "\n", {mode: 0o600});
       fs.renameSync(tmpPath, cfgPath);

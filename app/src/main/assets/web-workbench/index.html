@@ -6,36 +6,36 @@
 <title>PurrCat Web Workbench</title>
 <style>
 :root {
-  --bg: #f6f5f0;
+  --bg: #faf7f2;
   --surface: #ffffff;
-  --surface-sub: #f0efe9;
-  --ink: #17181c;
-  --muted: #666a75;
-  --border: #e2e0d8;
-  --accent: #2563eb;
-  --accent-soft: #eff6ff;
+  --surface-sub: #f3eee6;
+  --ink: #1e1a16;
+  --muted: #6e655b;
+  --border: #e6dfd3;
+  --accent: #d96b27;
+  --accent-soft: #fdf1e8;
   --danger: #dc2626;
-  --ok: #059669;
-  --warn: #d97706;
-  --code-bg: #f4f5f8;
-  --shadow: 0 8px 28px rgba(15, 23, 42, 0.08);
-  --radius: 12px;
+  --ok: #15803d;
+  --warn: #b45309;
+  --code-bg: #f6f2eb;
+  --shadow: 0 10px 30px rgba(30, 26, 22, 0.08);
+  --radius: 14px;
   --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
 }
 html.dark {
-  --bg: #0e1015;
-  --surface: #161922;
-  --surface-sub: #1e222e;
-  --ink: #eceff5;
-  --muted: #949dae;
-  --border: #2a3040;
-  --accent: #60a5fa;
-  --accent-soft: #172554;
+  --bg: #13110f;
+  --surface: #1c1916;
+  --surface-sub: #26221d;
+  --ink: #f4efe8;
+  --muted: #a99f93;
+  --border: #322c26;
+  --accent: #f08a4b;
+  --accent-soft: rgba(240, 138, 75, 0.16);
   --danger: #f87171;
   --ok: #34d399;
   --warn: #fbbf24;
-  --code-bg: #12151d;
-  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --code-bg: #171411;
+  --shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif; font-size: 14px; }
@@ -154,6 +154,20 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
   padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-sub); margin-top: 8px; display: flex; align-items: center; gap: 8px;
 }
 .clip-hist-text { flex: 1; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge-pill { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px; font-size:11.5px; font-weight:600; background:var(--surface-sub); color:var(--muted); }
+.badge-pill.ok { background:color-mix(in srgb, var(--ok) 14%, transparent); color:var(--ok); }
+.badge-pill.warn { background:color-mix(in srgb, var(--warn) 16%, transparent); color:var(--warn); }
+.badge-pill.accent { background:var(--accent-soft); color:var(--accent); }
+.share-card { padding:11px 12px; border:1px solid var(--border); border-radius:11px; background:var(--surface-sub); display:flex; flex-direction:column; gap:7px; }
+.share-card-top { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.share-link { font-family:var(--mono); font-size:12px; color:var(--accent); word-break:break-all; }
+.stat-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; margin-bottom:14px; }
+.stat-box { background:var(--surface-sub); border:1px solid var(--border); border-radius:11px; padding:10px 12px; }
+.stat-k { font-size:11.5px; color:var(--muted); }
+.stat-v { font-size:15px; font-weight:700; margin-top:2px; }
+.form-row { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:8px; }
+.form-label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+.form-label select, .form-label input { width:100%; background:var(--surface); border:1px solid var(--border); border-radius:9px; padding:7px 10px; }
 
 #toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--ink); color: var(--surface);
@@ -191,12 +205,15 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
 <div id="app">
   <header>
     <button id="menuToggle" title="侧边栏">☰</button>
-    <div class="brand"><span class="brand-dot"></span>PurrCat Web</div>
+    <div class="brand"><span class="brand-dot"></span><span id="brandTitle">PurrCat Web</span><span id="roBadge" class="badge-pill warn" style="display:none">只读</span></div>
     <div class="search-wrap">
       <input id="searchInput" type="text" placeholder="搜索当前目录文件…" />
+      <button id="deepSearchBtn" title="递归搜索子目录" style="white-space:nowrap;padding:5px 9px;font-size:12px">深搜</button>
     </div>
     <div class="header-actions">
+      <button id="sharesBtn" title="管理已创建的分享链接与投递箱">分享管理</button>
       <button id="clipBtn" title="在手机和电脑之间传送文本">剪贴板</button>
+      <button id="infoBtn" title="设备状态与已配对会话">设备状态</button>
       <button id="themeBtn" title="切换深浅主题">◐</button>
       <button id="logoutBtn" title="断开连接">退出</button>
     </div>
@@ -226,6 +243,7 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
         <div class="breadcrumbs" id="breadcrumbs"></div>
         <div class="toolbar-btns">
           <button id="refreshBtn">刷新</button>
+          <button id="shareDirBtn">分享此目录</button>
           <button id="mkdirBtn">新建目录</button>
           <button id="newFileBtn">新建文件</button>
           <button id="uploadBtn" class="primary">上传文件</button>
@@ -283,9 +301,66 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
         <button id="writePhoneClipBtn" class="primary">写入手机剪贴板</button>
         <button id="copyPcClipBtn">复制到本机</button>
       </div>
-      <div style="margin-top:8px;font-size:12px;color:var(--muted);">Android 10 及以上版本限制后台读取剪贴板。如内容为空，请在手机上打开 PurrCat 后重试。</div>
+      <div style="margin-top:8px;font-size:12px;color:var(--muted);">Android 10+ 限制后台读剪贴板；为空请前台打开 PurrCat 后重试</div>
       <div id="clipHistory" style="margin-top:12px;"></div>
     </div>
+  </div>
+</div>
+
+<!-- Share Management & Create Modal -->
+<div class="modal-backdrop" id="sharesModal">
+  <div class="modal-panel" style="max-width:680px">
+    <div class="modal-head">
+      <h2 id="sharesModalTitle">分享链接与快传管理</h2>
+      <button id="closeSharesBtn">关闭</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:14px;">
+      <div id="createShareBox" style="display:none;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--surface-sub);">
+        <div style="font-weight:600" id="createShareTarget">创建分享</div>
+        <div class="form-row">
+          <label class="form-label">有效期
+            <select id="shareTtlSelect">
+              <option value="600000">10 分钟</option>
+              <option value="3600000" selected>1 小时</option>
+              <option value="86400000">24 小时</option>
+              <option value="0">本次运行一直有效</option>
+            </select>
+          </label>
+          <label class="form-label">提取码（可选 4-16 位）
+            <input id="shareCodeInput" type="text" maxlength="16" placeholder="留空免密访问" />
+          </label>
+          <label class="form-label">下载次数上限（0 不限）
+            <input id="shareMaxDlInput" type="text" value="0" />
+          </label>
+        </div>
+        <label class="form-label">分享备注（可选）
+          <input id="shareNoteInput" type="text" maxlength="200" placeholder="给访问者留一句话…" />
+        </label>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button id="cancelCreateShareBtn">取消</button>
+          <button id="confirmCreateShareBtn" class="primary">生成分享访问页链接</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:13.5px">活跃分享列表</strong>
+        <div style="display:flex;gap:6px;">
+          <button id="createDropHereBtn">为此目录创建投递箱</button>
+          <button id="refreshSharesBtn">刷新</button>
+        </div>
+      </div>
+      <div id="sharesList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Server Status & Devices Modal -->
+<div class="modal-backdrop" id="infoModal">
+  <div class="modal-panel" style="max-width:620px">
+    <div class="modal-head">
+      <h2>移动服务器状态与设备</h2>
+      <button id="closeInfoBtn">关闭</button>
+    </div>
+    <div class="modal-body" id="infoModalBody"></div>
   </div>
 </div>
 
@@ -301,8 +376,8 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
 <script>
 (function(){
   "use strict";
-  const STORAGE_TOKEN = "solbraid_web_token";
-  const STORAGE_THEME = "solbraid_web_dark";
+  const STORAGE_TOKEN = "galiais_web_token";
+  const STORAGE_THEME = "galiais_web_dark";
   const CHUNK_SIZE = 1024 * 1024; // 1 MB chunked resumable upload
 
   let token = localStorage.getItem(STORAGE_TOKEN) || "";
@@ -314,6 +389,9 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
   let sortAsc = true;
   let selected = new Set();
   let editingFile = null;
+  let serverInfo = null;
+  let pendingShareSpec = null;
+  let searchResultsMode = false;
 
   const $ = id => document.getElementById(id);
   const esc = s => String(s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
@@ -334,7 +412,7 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
 
   async function api(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
-    if (token) headers["X-Solbraid-Token"] = token;
+    if (token) headers["X-Galiais-Token"] = token;
     const res = await fetch(url, Object.assign({}, opts, { headers }));
     if (res.status === 401) {
       token = "";
@@ -442,7 +520,20 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
     }
     renderScopes();
     loadBookmarks();
+    loadServerInfo();
     await loadDir(currentScope, currentPath);
+  }
+
+  async function loadServerInfo() {
+    try {
+      serverInfo = await api("/api/server/info");
+      if (serverInfo.deviceName) $("brandTitle").textContent = `${serverInfo.deviceName} · Web`;
+      const ro = Boolean(serverInfo.readOnly);
+      $("roBadge").style.display = ro ? "inline-flex" : "none";
+      ["mkdirBtn", "newFileBtn", "uploadBtn", "batchDelBtn"].forEach(id => {
+        if ($(id)) $(id).style.display = ro ? "none" : "inline-flex";
+      });
+    } catch {}
   }
 
   function renderScopes() {
@@ -481,6 +572,7 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
 
   async function loadDir(scope, path) {
     selected.clear();
+    searchResultsMode = false;
     updateSelectionBar();
     try {
       const data = await api(`/api/fs/list?scope=${encodeURIComponent(scope)}&path=${encodeURIComponent(path)}`);
@@ -537,9 +629,9 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
         <td class="mono-col hide-sm">${e.isDirectory ? "-" : fmtSize(e.size)}</td>
         <td class="mono-col hide-sm">${fmtTime(e.lastModifiedMs)}</td>
         <td><div class="row-actions">
+          <button data-share="${esc(e.path)}" data-dir="${e.isDirectory ? "1" : "0"}" data-name="${esc(e.name)}">分享</button>
           ${e.isDirectory ? "" : `<button data-dl="${esc(e.path)}">下载</button>`}
-          <button data-ren="${esc(e.path)}" data-name="${esc(e.name)}">重命名</button>
-          <button class="danger" data-del="${esc(e.path)}">删除</button>
+          ${serverInfo?.readOnly ? "" : `<button data-ren="${esc(e.path)}" data-name="${esc(e.name)}">重命名</button><button class="danger" data-del="${esc(e.path)}">删除</button>`}
         </div></td>
       </tr>`;
     }).join("");
@@ -559,6 +651,9 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
     });
     $("fileTbody").querySelectorAll("[data-dl]").forEach(btn => {
       btn.onclick = () => downloadWithTicket(btn.dataset.dl);
+    });
+    $("fileTbody").querySelectorAll("[data-share]").forEach(btn => {
+      btn.onclick = () => openCreateShare(btn.dataset.dir === "1" ? "folder" : "file", currentScope, btn.dataset.share, btn.dataset.name);
     });
     $("fileTbody").querySelectorAll("[data-ren]").forEach(btn => {
       btn.onclick = async () => {
@@ -758,7 +853,7 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
     try {
       const res = await fetch("/api/fs/download-zip", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Solbraid-Token": token },
+        headers: { "Content-Type": "application/json", "X-Galiais-Token": token },
         body: JSON.stringify({ scope: currentScope, paths: Array.from(selected) })
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -792,6 +887,150 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
   $("fileInput").onchange = e => { uploadFiles(e.target.files); e.target.value = ""; };
   $("closeModalBtn").onclick = () => { $("previewModal").classList.remove("show"); editingFile = null; };
   $("saveEditorBtn").onclick = saveEditor;
+
+  async function copyQuick(text, msg = "已复制") {
+    try { await navigator.clipboard.writeText(text); toast(msg); }
+    catch { toast("复制失败，请手动复制"); }
+  }
+
+  function openCreateShare(kind, scope, path, label) {
+    pendingShareSpec = { kind, scope, path, label };
+    const typeLabel = kind === "folder" ? "文件夹" : (kind === "drop" ? "来宾投递箱" : "文件");
+    $("createShareTarget").textContent = `创建${typeLabel}分享：${label}`;
+    $("shareCodeInput").value = "";
+    $("shareMaxDlInput").value = "0";
+    $("shareNoteInput").value = "";
+    $("createShareBox").style.display = "flex";
+    $("sharesModal").classList.add("show");
+    refreshShares();
+  }
+
+  async function refreshShares() {
+    try {
+      const data = await api("/api/shares");
+      const list = data.shares || [];
+      if (!list.length) {
+        $("sharesList").innerHTML = `<div style="padding:18px;text-align:center;color:var(--muted)">暂无活跃分享，点击文件或目录旁的「分享」即可生成独立访问页。</div>`;
+        return;
+      }
+      $("sharesList").innerHTML = list.map(s => {
+        const badge = s.kind === "folder" ? "文件夹" : (s.kind === "text" ? "文本" : (s.kind === "drop" ? "投递箱" : "文件"));
+        const dlMeta = s.maxDownloads > 0 ? `下载 ${s.downloadCount}/${s.maxDownloads}` : (s.kind === "drop" ? `已收 ${s.itemCount || 0} 项` : `下载 ${s.downloadCount} 次`);
+        return `<div class="share-card">
+          <div class="share-card-top">
+            <span class="badge-pill accent">${badge}</span>
+            <strong style="flex:1;min-width:120px;word-break:break-all">${esc(s.name)}</strong>
+            ${s.protected ? `<span class="badge-pill warn">提取码 ${esc(s.accessCodeHint || "已设")}</span>` : `<span class="badge-pill ok">免密</span>`}
+            <span class="badge-pill">${esc(dlMeta)}</span>
+          </div>
+          <div class="share-link">${esc(s.shareUrl || s.url)}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button data-copy-share="${esc(s.shareUrl || s.url)}">复制访问页链接</button>
+            <a href="${esc(s.shareUrl || s.url)}" target="_blank" rel="noopener" style="text-decoration:none"><button>打开预览</button></a>
+            <button class="danger" data-revoke-share="${esc(s.token)}">撤销分享</button>
+          </div>
+        </div>`;
+      }).join("");
+      $("sharesList").querySelectorAll("[data-copy-share]").forEach(b => {
+        b.onclick = () => copyQuick(b.dataset.copyShare, "已复制分享访问页链接");
+      });
+      $("sharesList").querySelectorAll("[data-revoke-share]").forEach(b => {
+        b.onclick = async () => {
+          try {
+            await api("/api/shares/" + encodeURIComponent(b.dataset.revokeShare), { method: "DELETE" });
+            toast("已撤销分享");
+            refreshShares();
+          } catch (e) { toast("撤销失败：" + e.message); }
+        };
+      });
+    } catch (e) { toast("读取分享列表失败：" + e.message); }
+  }
+
+  async function openInfoModal() {
+    $("infoModal").classList.add("show");
+    $("infoModalBody").innerHTML = `<div style="padding:18px;color:var(--muted)">正在加载设备信息…</div>`;
+    try {
+      const [info, devs] = await Promise.all([api("/api/server/info"), api("/api/auth/devices")]);
+      serverInfo = info;
+      const storageHtml = (info.storage || []).map(st => {
+        const used = Math.max(0, (st.totalBytes || 0) - (st.freeBytes || 0));
+        const pct = st.totalBytes > 0 ? Math.min(100, Math.round((used / st.totalBytes) * 100)) : 0;
+        return `<div class="share-card">
+          <div class="share-card-top"><strong>${esc(st.label)}</strong><span style="margin-left:auto" class="mono-col">可用 ${fmtSize(st.freeBytes)} / ${fmtSize(st.totalBytes)}</span></div>
+          <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+        </div>`;
+      }).join("");
+      const devList = (devs.devices || []).map(d => `
+        <div class="clip-hist-item">
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:600">${esc(d.name)}</div>
+            <div class="mono-col">${esc(d.remoteIp)} · 活跃 ${fmtTime(d.lastSeenAtMs)}</div>
+          </div>
+          <button class="danger" data-kick-dev="${esc(d.id)}">踢出</button>
+        </div>`).join("");
+      $("infoModalBody").innerHTML = `
+        <div class="stat-grid">
+          <div class="stat-box"><div class="stat-k">宿主设备</div><div class="stat-v">${esc(info.deviceName || "PurrCat")}</div></div>
+          <div class="stat-box"><div class="stat-k">工作台模式</div><div class="stat-v">${info.readOnly ? "只读保护" : "完全读写"}</div></div>
+          <div class="stat-box"><div class="stat-k">活跃分享</div><div class="stat-v">${info.shareCount || 0} 项</div></div>
+          <div class="stat-box"><div class="stat-k">MCP 服务</div><div class="stat-v">${info.mcpRunning ? "运行中 :" + info.mcpPort : "未启动"}</div></div>
+        </div>
+        <div style="font-weight:600;margin-bottom:8px">存储空间</div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px">${storageHtml}</div>
+        <div style="font-weight:600;margin-bottom:6px">已配对浏览器会话 (${(devs.devices || []).length})</div>
+        <div>${devList || `<div style="color:var(--muted);font-size:12.5px">暂无会话</div>`}</div>
+      `;
+      $("infoModalBody").querySelectorAll("[data-kick-dev]").forEach(btn => {
+        btn.onclick = async () => {
+          try {
+            await api("/api/auth/devices/" + encodeURIComponent(btn.dataset.kickDev), { method: "DELETE" });
+            toast("已断开该设备");
+            openInfoModal();
+          } catch (e) { toast("操作失败：" + e.message); }
+        };
+      });
+    } catch (e) { $("infoModalBody").innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
+  }
+
+  $("sharesBtn").onclick = () => { pendingShareSpec = null; $("createShareBox").style.display = "none"; $("sharesModal").classList.add("show"); refreshShares(); };
+  $("closeSharesBtn").onclick = () => $("sharesModal").classList.remove("show");
+  $("refreshSharesBtn").onclick = refreshShares;
+  $("shareDirBtn").onclick = () => openCreateShare("folder", currentScope, currentPath, currentPath.split("/").filter(Boolean).pop() || currentScope);
+  $("createDropHereBtn").onclick = () => openCreateShare("drop", currentScope, currentPath, currentPath.split("/").filter(Boolean).pop() || "投递箱");
+  $("cancelCreateShareBtn").onclick = () => { pendingShareSpec = null; $("createShareBox").style.display = "none"; };
+  $("confirmCreateShareBtn").onclick = async () => {
+    if (!pendingShareSpec) return;
+    const ttlMs = Number($("shareTtlSelect").value || 3600000);
+    const accessCode = $("shareCodeInput").value.trim();
+    const maxDownloads = Math.max(0, parseInt($("shareMaxDlInput").value.trim() || "0", 10) || 0);
+    const note = $("shareNoteInput").value.trim();
+    try {
+      const res = await api("/api/shares", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: pendingShareSpec.kind, scope: pendingShareSpec.scope, path: pendingShareSpec.path, ttlMs, accessCode, maxDownloads, note }),
+      });
+      pendingShareSpec = null;
+      $("createShareBox").style.display = "none";
+      const link = res.share?.shareUrl || res.share?.url || "";
+      if (link) await copyQuick(link, "已生成并复制分享访问页链接");
+      else toast("分享链接已生成");
+      refreshShares();
+    } catch (e) { toast("创建分享失败：" + e.message); }
+  };
+  $("infoBtn").onclick = openInfoModal;
+  $("closeInfoBtn").onclick = () => $("infoModal").classList.remove("show");
+  $("deepSearchBtn").onclick = async () => {
+    const q = $("searchInput").value.trim();
+    if (!q) { toast("请先输入要搜索的关键词"); return; }
+    try {
+      const data = await api(`/api/fs/search?scope=${encodeURIComponent(currentScope)}&path=${encodeURIComponent(currentPath)}&q=${encodeURIComponent(q)}`);
+      entries = data.entries || [];
+      searchResultsMode = true;
+      renderTable();
+      toast(`深度搜索找到 ${entries.length} 项`);
+    } catch (e) { toast("搜索失败：" + e.message); }
+  };
 
   $("clipBtn").onclick = () => { $("clipModal").classList.add("show"); refreshClipboard(); };
   $("closeClipBtn").onclick = () => $("clipModal").classList.remove("show");
@@ -831,6 +1070,8 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
       e.preventDefault(); saveEditor();
     } else if (e.key === "Escape") {
       if ($("previewModal").classList.contains("show")) { $("previewModal").classList.remove("show"); editingFile = null; }
+      else if ($("sharesModal").classList.contains("show")) { $("sharesModal").classList.remove("show"); }
+      else if ($("infoModal").classList.contains("show")) { $("infoModal").classList.remove("show"); }
       else if ($("clipModal").classList.contains("show")) { $("clipModal").classList.remove("show"); }
       else if (selected.size > 0) { selected.clear(); $("selectAll").checked = false; renderTable(); updateSelectionBar(); }
       else if (currentPath !== "/") {

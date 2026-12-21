@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>PurrCat · 项目维护推演</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper:#f8f6f1; --card:#fff; --ink:#24221f; --muted:#655f57; --line:#ded9cf;
+  --dim:#f4f1eb; --accent:#a74020; --fill:#cd6442; --ok:#19684f; --wash:#e6f4ec;
+  --warning:#85410b; --warm:#fff0dc;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    --paper:#191816; --card:#24221f; --ink:#f6f2eb; --muted:#c6bfb2; --line:#504940;
+    --dim:#332f2a; --accent:#ffa788; --fill:#e68b69; --ok:#92e2bd; --wash:#14382e;
+    --warning:#ffd29d; --warm:#482f15;
+  }
+}
+* {box-sizing:border-box}
+body {margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main {max-width:1120px;margin:auto;padding:28px clamp(14px,4vw,44px) 44px}
+header,.line,.brand {display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap}
+.brand {color:var(--accent);font-size:21px;font-weight:750;gap:8px}
+h1,h2,p {margin:0}
+h1 {font-size:clamp(25px,5vw,38px);letter-spacing:-.04em;margin:26px 0 4px}
+h2 {font-size:21px;letter-spacing:-.02em}
+.intro,small,footer, .note {color:var(--muted)}
+small,footer,.note {font-size:14px}
+button,input,select {font:inherit;color:inherit;accent-color:var(--accent);cursor:pointer}
+input[type=number],select,button {border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--card);min-height:44px}
+button:hover {background:var(--dim)}
+:focus-visible {outline:3px solid var(--accent);outline-offset:3px}
+input[type=checkbox] {width:19px;height:19px;margin:0;flex-shrink:0}
+input[type=number],select {display:block;min-width:0;width:100%;margin-top:5px;cursor:auto}
+select {text-overflow:ellipsis;cursor:pointer}
+.check {display:flex;align-items:center;gap:9px;cursor:pointer;min-height:44px}
+.grid {display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start;margin:24px 0}
+section {background:var(--card);border:1px solid var(--line);border-radius:19px;padding:clamp(16px,3vw,28px);min-width:0}
+.num {font:650 .82em ui-monospace,monospace;color:var(--accent);margin-right:10px}
+section > p {margin-top:6px}
+label.field {font-size:14px;display:block;color:var(--muted);margin:14px 0 4px}
+.field select,.field input {font-size:16px;color:var(--ink)}
+.fields {display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.fields>* {min-width:0}
+.stat {font-variant-numeric:tabular-nums;background:var(--dim);border-radius:14px;padding:16px;margin:14px 0}
+.stat b {font-size:30px;letter-spacing:-.02em;line-height:1.25}
+.stat p {font-size:14px;margin-top:6px}
+strong {font-weight:680}
+.metric {margin:19px 0;font-variant-numeric:tabular-nums}
+.track {display:flex;width:100%;height:12px;background:var(--dim);border-radius:9px;overflow:hidden;margin:8px 0 4px}
+.keep {background:var(--ok)}
+.dup {background:var(--fill)}
+hr {border:0;border-top:1px solid var(--line);margin:20px 0 12px}
+output {display:block;color:var(--accent);margin:12px 0 6px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.status {padding:13px 16px;background:var(--warm);color:var(--warning);border-radius:12px;font-weight:650;margin:12px 0}
+.status.go {background:var(--wash);color:var(--ok)}
+ol {list-style:none;counter-reset:step;margin:12px 0 0;padding:0}
+li {position:relative;padding:0 0 16px 36px;counter-increment:step}
+li:last-child {padding-bottom:0}
+li::before {content:counter(step);position:absolute;left:0;top:1px;background:var(--dim);color:var(--muted);border-radius:50%;font:600 14px/24px ui-monospace,monospace;text-align:center;width:24px}
+li small {display:block;margin-top:3px}
+footer {border-top:1px solid var(--line);padding-top:15px}
+@media(max-width:850px) {.grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:420px) {main{padding-top:16px}.fields{grid-template-columns:minmax(0,1fr);gap:0}.line{gap:5px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="brand">
+    <svg aria-hidden="true" width="38" height="38" viewBox="0 0 42 42" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 18 6 6l10 6a18 18 0 0 1 10 0l10-6-1 12c8 23-35 23-28 0Z"/>
+      <path d="M7 27c8-8 16-10 28-9M12 33c6-7 13-11 24-11M18 35c5-5 11-8 17-9M8 20l4 3m-1-8 6 5m6 15 4-4c4 6 7 6 12 4"/>
+    </svg>
+    PurrCat
+  </div>
+  <button type="button" id="reset">重置推演</button>
+</header>
+<h1>项目维护推演</h1>
+<p class="intro">用提交历史看验证请求如何合并，再模拟一次跨渠道修复。所有计算都在本地完成。</p>
+<noscript>此页需要启用 JavaScript。设计文档中保留了静态统计表和复算方法。</noscript>
+<div class="grid">
+  <section aria-labelledby="history">
+    <h2 id="history"><span class="num">01</span>验证请求</h2>
+    <p class="note">同一提交内，多个子系统申请同类测试时共享一次验证。假定输入、平台和环境一致。</p>
+    <label class="field">查看范围<select id="scope"><option value="all">全部普通提交</option></select></label>
+    <label class="check"><input type="checkbox" id="known">排除含未归类路径的提交</label>
+    <div aria-live="polite">
+      <div class="stat">
+        <div class="line"><b id="saved"></b><strong id="percent"></strong></div>
+        <p id="count"></p>
+      </div>
+      <div class="metric" id="jvm">
+        <div class="line"><strong>JVM 测试</strong><span></span></div>
+        <div class="track" aria-hidden="true"><div class="keep"></div><div class="dup"></div></div>
+        <small></small>
+      </div>
+      <div class="metric" id="device">
+        <div class="line"><strong>设备测试</strong><span></span></div>
+        <div class="track" aria-hidden="true"><div class="keep"></div><div class="dup"></div></div>
+        <small></small>
+      </div>
+      <p class="note" id="coverage"></p>
+    </div>
+    <hr>
+    <strong>估算重复请求对应的工作量</strong>
+    <div class="fields">
+      <label class="field">每项 JVM 测试用时，秒<input id="jsec" type="number" min="0" step="any" inputmode="decimal" placeholder="输入实测均值"></label>
+      <label class="field">每项设备测试用时，秒<input id="dsec" type="number" min="0" step="any" inputmode="decimal" placeholder="输入实测均值"></label>
+    </div>
+    <output id="time" for="jsec dsec scope known"></output>
+    <p class="note">按逐项串行计算。并发、缓存与初始化都会改变实际耗时。当前统一回归已整批执行。</p>
+  </section>
+  <section aria-labelledby="delivery">
+    <h2 id="delivery"><span class="num">02</span>从反馈到发布</h2>
+    <p class="note">GitHub 和私有频道各报告一处断链。假定候选已通过独立验证，目标是决定后续动作。</p>
+    <label class="check"><input type="checkbox" id="same" checked>两个入口已证实根因相同</label>
+    <label class="check"><input type="checkbox" id="authorized" checked>授权包含标签和自动发布</label>
+    <label class="check"><input type="checkbox" id="moved">提交前目标分支已变化</label>
+    <label class="field">模拟渠道状态
+      <select id="receipt">
+        <option value="unknown">回包丢失，暂时查不到</option>
+        <option value="confirmed">回包丢失，已独立核实可下载</option>
+        <option value="pending">已收到标签，仍在构建</option>
+        <option value="mismatch">已公开，工件摘要不符</option>
+        <option value="degraded">已公开，关键指标恶化</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" id="publicReply" checked>允许回复原 GitHub 讨论</label>
+    <label class="check"><input type="checkbox" id="privateReply">允许回复原私有频道</label>
+    <div aria-live="polite">
+      <div id="status" class="status"></div>
+      <ol id="steps"></ol>
+    </div>
+  </section>
+</div>
+<footer>设计模拟 · 数据来自 PurrCat 的 0b1e77786c 提交及其历史。按该版本的固定矩阵推算，未运行历史代码或比较 Magpie 账单。本页不联网、不写入项目、不发送消息。</footer>
+</main>
+<script>
+"use strict";
+// 每行依次是提交、未归类文件数、JVM 原始与合并条数、设备原始与合并条数。
+const rows = [
+  ["c6ee3ccf52",0,93,93,37,31],
+  ["cd72d0b291",2,95,95,38,32],
+  ["f9d2aa8342",3,105,104,43,33],
+  ["9c14d260a6",1,106,106,41,32],
+  ["1810b5e247",0,91,91,36,31],
+  ["c8fa048ed2",0,24,24,14,12],
+  ["4fd5f92593",8,82,82,34,28],
+  ["3d372c1a5f",0,11,11,3,3],
+  ["1475c7e774",0,48,48,18,18],
+  ["efacde815d",0,53,53,22,21],
+  ["1ea35a5a60",0,56,56,24,22],
+  ["63f7d1b441",0,16,16,8,8],
+  ["706c7f0a52",0,39,39,13,13],
+  ["b630953023",0,96,95,39,30],
+  ["bd39574e87",0,79,79,32,26],
+  ["ff0f2600ba",0,83,83,32,26],
+  ["a66202fc10",0,8,8,2,2],
+  ["b6d7700926",0,7,7,1,1],
+  ["68cf984112",0,7,7,1,1],
+  ["82814afbee",0,38,38,12,12],
+  ["993b50871e",0,92,92,37,31],
+  ["af6854feb5",0,48,48,19,18],
+  ["cc242cc7bb",0,75,75,30,25],
+  ["0015b0c02d",0,65,65,30,24],
+  ["209dcde9c9",0,14,14,4,4],
+  ["78474188de",0,0,0,0,0],
+  ["b31aa7988c",0,3,3,1,1],
+  ["ca3cba460f",0,14,14,4,4],
+  ["4cc53755eb",0,14,14,4,4],
+  ["eba18b0994",0,3,3,1,1],
+  ["593fbf43c6",0,31,31,11,11],
+  ["7b67682875",0,47,46,17,17],
+  ["8f509db63f",0,37,37,14,14],
+  ["850c75f950",0,3,3,1,1],
+  ["6d7b717544",0,42,42,14,14],
+  ["a2a4de984b",0,11,11,3,3],
+  ["2e7393a072",0,8,8,2,2],
+  ["942b47d439",0,79,79,32,28],
+  ["9409f709e0",0,0,0,0,0],
+  ["f9362dccc1",0,107,105,45,34],
+  ["cf9ab573db",0,14,14,4,4],
+  ["0adf4b0ec4",0,3,3,1,1],
+  ["8c5647d0db",0,3,3,1,1],
+  ["9e2df3c936",0,48,47,17,17],
+  ["923aa00b4c",0,41,41,14,14],
+  ["96c5772eb6",0,43,43,16,14],
+  ["8be0a9514b",0,68,68,27,25],
+  ["5a930f6153",0,55,55,23,21],
+  ["00614252a3",0,6,6,1,1],
+  ["616ba9728f",0,39,39,13,13],
+  ["1df0602240",0,9,9,5,5],
+  ["98be2d5af3",0,3,3,2,2],
+  ["b7a768eb0c",0,7,7,1,1],
+  ["42a829e1d3",0,7,7,1,1],
+  ["8273deec36",0,53,53,24,20],
+  ["afe463ea37",0,44,44,17,14],
+  ["f33cbfc93b",2,87,87,34,29],
+  ["481270298d",0,94,94,39,31],
+  ["6eec068b64",0,2,2,1,1],
+  ["95820d9364",0,55,55,18,18],
+  ["95951c6fa0",0,67,66,26,20],
+  ["579ee8a240",0,56,55,26,22],
+  ["ca72848ad8",0,3,3,1,1],
+  ["8061bfe288",0,67,67,27,26],
+  ["bb5f2b3f2a",0,56,56,26,22],
+  ["ffb617fd05",0,77,77,32,28],
+  ["0ef4aadc3e",0,50,50,16,15],
+  ["103a3015f7",0,54,53,20,17],
+  ["c3d6be5f50",0,65,64,21,20],
+  ["0f946235ff",2,45,45,20,18],
+  ["57aa0b5a1e",0,36,35,14,14],
+  ["be3de31563",0,72,72,29,24],
+  ["abda1b45dd",0,70,70,31,27],
+  ["cc63305f48",0,4,4,0,0],
+  ["99b6eac7c3",0,94,93,33,26],
+  ["dc1608948b",0,109,108,43,33],
+  ["e142b1240a",0,47,47,16,14],
+  ["5540e416d2",0,39,39,13,13],
+  ["3578ff1813",0,85,85,34,29],
+  ["f6db701091",0,109,108,43,33],
+  ["c6b9170223",0,0,0,0,0],
+  ["72c267b296",0,109,108,43,33],
+  ["b7f0dbb8c2",0,111,109,45,34],
+  ["cb69f05564",0,109,108,43,33],
+  ["8eb691e528",0,109,108,43,33],
+  ["5e6cba7ddc",0,3,3,1,1],
+  ["086b2accef",0,40,40,20,16],
+  ["5000470110",0,12,12,5,4],
+  ["f573cb17ae",0,78,78,34,27],
+  ["86db4f1c15",0,37,37,14,13],
+  ["103a8fc4ca",0,38,38,14,11],
+  ["d59e408970",0,15,15,10,10],
+  ["43cd2de224",0,97,97,37,32],
+  ["b6670450c7",0,62,60,25,21],
+  ["613843720f",0,0,0,0,0],
+  ["6f4f267578",0,3,3,1,1],
+  ["9dc4c44016",0,64,64,30,27],
+  ["24bed772ac",0,6,6,3,3],
+  ["8e6a33cd9c",0,58,58,27,24],
+  ["020ab57423",0,23,23,8,7],
+  ["6f4110c6c5",0,6,6,3,3],
+  ["a344e18c0d",0,3,3,1,1],
+  ["70ae7d022a",0,38,38,19,18],
+  ["c1ec80ec15",0,106,105,42,33],
+  ["59380504df",0,29,28,18,14],
+  ["6ae36866f4",0,41,41,21,18],
+  ["64f9d7253f",0,68,68,27,23],
+  ["134c589556",0,46,46,21,20],
+  ["0b1e77786c",0,0,0,0,0]
+];
+const byId = id => document.getElementById(id);
+const scope = byId("scope");
+const known = byId("known");
+const pct = (n, total) => total ? (100*n/total).toFixed(2) + "%" : "无请求";
+function options() {
+  const previous = scope.value;
+  scope.length = 1;
+  for (const [sha, gaps] of [...rows].reverse()) {
+    if (known.checked && gaps) continue;
+    scope.add(new Option(sha + (gaps ? " · 含未归类路径" : ""), sha));
+  }
+  scope.value = previous;
+  if (!scope.value) scope.value = "all";
+}
+function metric(id, total, kept) {
+  const area = byId(id);
+  area.querySelector("span").textContent = total + " → " + kept + " 条";
+  area.querySelector(".keep").style.width = pct(kept, total || 1);
+  area.querySelector(".dup").style.width = pct(total-kept, total || 1);
+  area.querySelector("small").textContent = total
+    ? "保留 " + kept + " 条，可合并 " + (total-kept) + " 条，占 " + pct(total-kept, total)
+    : "无该类请求";
+}
+function historyView() {
+  const subset = rows.filter(([sha,gaps]) =>
+    (!known.checked || !gaps) && (scope.value === "all" || scope.value === sha));
+  let j = 0, jk = 0, d = 0, dk = 0, gaps = 0, overlap = 0;
+  for (const [,unmapped,a,b,c,e] of subset) {
+    j += a; jk += b; d += c; dk += e;
+    if (unmapped) gaps++;
+    if (a>b || c>e) overlap++;
+  }
+  const saved = j+d-jk-dk;
+  byId("saved").textContent = "可合并 " + saved + " 条";
+  byId("percent").textContent = pct(saved, j+d);
+  byId("count").textContent = subset.length+" 次提交中有 "+overlap+" 次重叠，合计 "+(j+d)+" → "+(jk+dk)+" 条。";
+  byId("coverage").textContent = gaps
+    ? gaps+" 次提交含未归类路径，实际执行时需补充影响判断。"
+    : "路径已归类。没有请求也不代表验收通过。";
+  metric("jvm", j, jk);
+  metric("device", d, dk);
+  const inputs = [[byId("jsec"),j-jk],[byId("dsec"),d-dk]];
+  let seconds = 0, message = "";
+  for (const [input,n] of inputs) {
+    if (!input.validity.valid) {message = "请输入有效的非负秒数"; break;}
+    if (!n) continue;
+    if (!input.value) {message = "请填写有重复请求的测试用时"; break;}
+    seconds += n * input.valueAsNumber;
+  }
+  if (!Number.isFinite(seconds) || seconds > Number.MAX_SAFE_INTEGER) message = "超出可计算范围";
+  const minutes = seconds/60;
+  const duration = minutes > 0 && minutes < 0.01 ? "不足 0.01" : "约 " + minutes.toFixed(2);
+  byId("time").textContent = message || "重复请求对应的串行工作量"+duration+" 分钟";
+}
+function deliveryView() {
+  const same = byId("same").checked;
+  const granted = byId("authorized").checked;
+  const moved = byId("moved").checked;
+  const receipt = byId("receipt");
+  receipt.disabled = moved || !granted;
+  const status = byId("status");
+  const steps = byId("steps");
+  steps.replaceChildren();
+  status.classList.remove("go");
+  function step(title, reason) {
+    const item = document.createElement("li");
+    const detail = document.createElement("small");
+    detail.textContent = reason;
+    item.append(title, detail);
+    steps.append(item);
+  }
+  step(same ? "两条反馈，共用一次修复" : "两条反馈，独立调查",
+    same ? "保留两组失败断言与各自的回复义务。" : "本次只跟踪 GitHub 的修复。私有频道的问题保持开放。");
+  if (moved || !granted) {
+    status.textContent = moved ? "暂停交付，重新验证" : "保留候选，等待授权";
+    if (moved) step("作废旧批准", "重新生成集成版本并复验。旧结果只供追溯。");
+    if (!granted) step("缺少完整授权", "标签将触发自动发布。发出前须确认公开影响。");
+    step("未发出请求", "保留草稿，不发送发布通知。");
+    return;
+  }
+  step("记录意图，触发一次流水线", "固定版本、源码与产物要求。恢复时沿用原操作标识。");
+  if (receipt.value === "confirmed") {
+    status.classList.add("go");
+    status.textContent = "渠道已核实，进入观察期";
+    step("补记发布回执", "标签、提交、签名、工件摘要和公开下载均匹配。无需重复发布。");
+    const response = id => byId(id).checked ? "可按授权发送" : "仅保留草稿";
+    step("逐条处理回复", "GitHub "+response("publicReply")+"。"+
+      (same ? "私有频道"+response("privateReply")+"。" : "私有频道等待独立结论。")+"公开回复不引用私密内容。");
+    return;
+  }
+  const outcomes = {
+    unknown:["结果待核对","只读查询","渠道可能延迟。禁止重发标签、覆盖资产或自动回滚。"],
+    pending:["构建中","等待真实工件","标签存在尚不足以确认用户可以下载。"],
+    mismatch:["暂停交付，工件不符","核对产物来源","冻结后续发布并通知负责人，不覆盖已有资产。"],
+    degraded:["停止扩大范围","启动恢复流程","仅执行已授权且能验证的补救动作，否则请负责人接管。"]
+  };
+  const [title, action, reason] = outcomes[receipt.value];
+  status.textContent = title;
+  step(action,reason);
+  step("保留两条跟进记录","暂不发送已解决通知。");
+}
+function update() { historyView(); deliveryView(); }
+known.addEventListener("change", () => {options(); historyView();});
+document.querySelectorAll("input,select").forEach(node => {
+  if (node !== known) node.addEventListener(node.type === "number" ? "input" : "change", update);
+});
+byId("reset").addEventListener("click", () => {
+  for (const input of document.querySelectorAll("input")) {
+    if (input.type === "checkbox") input.checked = input.defaultChecked;
+    else input.value = "";
+  }
+  scope.value = "all";
+  byId("receipt").selectedIndex = 0;
+  options();
+  update();
+});
+options();
+update();
+</script>
+</body>
+</html>

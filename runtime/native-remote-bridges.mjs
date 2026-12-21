@@ -1,9 +1,11 @@
 // 三大桌面端原生远连传输桥接层（Codex / Claude / Antigravity）：
 // 严格遵循三家各自公开/官方的本地、SSH、WebSocket 与 CCR 协议，不做任何签名/认证伪造。
+import {statePath} from "./agent-migration.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import net from "node:net";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
@@ -21,7 +23,10 @@ import {
 } from "./remote-desktop-discovery.mjs";
 
 const HOME = process.env.HOME || os.homedir() || "/home/agent";
-const DEFAULT_ENDPOINTS_FILE = path.join(HOME, ".solbraid", "remote-endpoints.json");
+function defaultEndpointsFile() {
+  statePath(HOME, "remote-endpoints.json.key");
+  return statePath(HOME, "remote-endpoints.json");
+}
 
 function resolveClaudeCcrAuth(endpoint) {
   const url = new URL(String(endpoint.url || "https://api.anthropic.com"));
@@ -39,6 +44,40 @@ function resolveClaudeCcrAuth(endpoint) {
   const cred = readClaudeAccountCredential();
   if (!cred.accessToken) throw new Error("请先登录 Claude 账号，或填写此连接的 Token");
   return {baseUrl, token: cred.accessToken, orgUuid: cred.orgUuid || ""};
+}
+
+// The installed browser SDK owns CCR framing, control requests and SSE resume.
+// The phone's local UUID is only used to route UI events, never as the CCR session ID.
+export function createClaudeCcrQuery(endpoint, browser, {
+  prompt, controller, onPermission, onElicitation, onTruncated, onDelivery,
+}) {
+  if (endpoint.kind !== "claude_ccr" || !/^(cse|session)_[A-Za-z0-9_-]+$/.test(endpoint.sessionId)) {
+    throw new Error("Claude 远程会话编号无效");
+  }
+  const {baseUrl, token, orgUuid} = resolveClaudeCcrAuth(endpoint);
+  if (baseUrl !== "https://api.anthropic.com") throw new Error("账号远控仅支持 Claude 官方服务");
+  const sessionId = endpoint.sessionId;
+  const events = `${baseUrl}/v1/code/sessions/${encodeURIComponent(sessionId)}/events`;
+  return browser.query({
+    prompt: (async function* () {
+      for await (const message of prompt) yield {...message, session_id: sessionId};
+    })(),
+    abortController: controller,
+    sse: {
+      sessionId, streamUrl: events + "/stream", sendUrl: events,
+      headers: {...buildClaudeCcrHeaders(token, {orgUuid}), "anthropic-client-platform": "android"},
+      onCatchUpTruncated: onTruncated,
+      onDeliveryUpdate: onDelivery,
+    },
+    canUseTool: async (toolName, input, request) => {
+      const decision = await onPermission(toolName, input, request);
+      // Do not carry a local permanent permission or an unrelated path grant to another machine.
+      return decision?.behavior === "allow"
+        ? {behavior: "allow", updatedInput: decision.updatedInput ?? input}
+        : {behavior: "deny", message: decision?.message || "未获用户批准", interrupt: decision?.interrupt === true};
+    },
+    onElicitation,
+  });
 }
 
 export const REMOTE_ENDPOINT_KINDS = Object.freeze([
@@ -149,9 +188,37 @@ export function computeDesktopHostShortFingerprint(publicKeyPemOrSpki) {
   return digest.slice(0, 16).match(/.{1,4}/g).join("-");
 }
 
+// Keep the original route, including escaped separators, duplicate parameters and trailing slashes.
+export function splitCodexAddress(raw) {
+  const text = String(raw || "").trim();
+  let url;
+  try { url = new URL(text); } catch { throw new Error("请填写有效的 Codex WebSocket 地址"); }
+  if (!/^wss?:\/\/[^/?#]/i.test(text) || /[\s\\]/.test(text) || !url.hostname || url.username || url.password || url.port === "0") {
+    throw new Error("请填写不含用户名和密码的 ws 或 wss 地址");
+  }
+  const credentials = new Set();
+  const keep = part => {
+    const [key, value] = new URLSearchParams(part).entries().next().value || [];
+    if (!["token", "auth"].includes(key?.toLowerCase())) return true;
+    if (value?.trim()) credentials.add(value.trim());
+    return false;
+  };
+  const query = url.search.slice(1).split("&").filter(keep).join("&");
+  if (url.hash && url.hash.slice(1).split("&").some(keep)) throw new Error("WebSocket 地址不能包含其他片段");
+  if (credentials.size > 1) throw new Error("连接地址包含多个不同令牌");
+  return {url: text.split(/[?#]/, 1)[0] + (query ? "?" + query : ""), bearerToken: [...credentials][0] || ""};
+}
+
+function normalizedEndpoint(raw) {
+  if (raw.kind !== "codex_ws") return raw;
+  const {url, bearerToken} = splitCodexAddress(raw.url);
+  if (bearerToken && raw.bearerToken && bearerToken !== raw.bearerToken) throw new Error("地址与输入的令牌不一致");
+  return {...raw, url, bearerToken: bearerToken || raw.bearerToken};
+}
+
 /** 远端端点 HMAC 防篡改存储。 */
 export class RemoteEndpointStore {
-  constructor(filePath = DEFAULT_ENDPOINTS_FILE, opts = {}) {
+  constructor(filePath = defaultEndpointsFile(), opts = {}) {
     this.store = new HmacPolicyStore(filePath, opts);
     this._writeQueue = Promise.resolve();
   }
@@ -165,9 +232,17 @@ export class RemoteEndpointStore {
   _redact(ep) {
     if (!ep || typeof ep !== "object") return ep;
     const {bearerToken, authToken, ...rest} = ep;
+    if (ep.kind === "codex_ws") {
+      try {
+        const parsed = splitCodexAddress(ep.url);
+        rest.url = parsed.url;
+        if (rest.name === ep.url || (parsed.bearerToken && /[?#&](token|auth)=/i.test(rest.name))) rest.name = new URL(parsed.url).host;
+        if (parsed.bearerToken) rest.hasToken = true;
+      } catch { rest.url = ""; }
+    }
     return {
       ...rest,
-      hasToken: Boolean(bearerToken || authToken),
+      hasToken: Boolean(bearerToken || authToken || rest.hasToken),
     };
   }
 
@@ -188,6 +263,15 @@ export class RemoteEndpointStore {
     return (res.data?.endpoints || []).find(e => e.id === id) || null;
   }
 
+  async requireActive(engine, id, updatedAt) {
+    const snapshot = await this.list({includeSecrets: true});
+    const ep = snapshot.endpoints.find(item => item.id === id && item.engine === engine);
+    if (!snapshot.verified || snapshot.tampered || !ep || snapshot.activeByEngine[engine] !== id ||
+        (updatedAt != null && updatedAt !== ep.updatedAt)) throw new Error("桌面连接已变更，请重新连接原设备");
+    assertExecutableRemoteEndpoint(ep);
+    return ep;
+  }
+
   async upsert(raw) {
     return await this._serializeWrite(async () => {
       if (!raw || typeof raw !== "object") throw new Error("远端端点配置必须是对象");
@@ -200,8 +284,17 @@ export class RemoteEndpointStore {
         : "antigravity";
       const id = String(raw.id || `${kind}-${crypto.randomBytes(4).toString("hex")}`).replace(/[^a-zA-Z0-9._-]/g, "");
       const cur = await this.store.read({endpoints: [], activeByEngine: {}});
+      if (!cur.verified) throw new Error("保存的连接未通过校验，请先恢复配置");
+      if (!id || (raw.id && id !== raw.id)) throw new Error("连接标识无效");
       const endpoints = Array.isArray(cur.data?.endpoints) ? [...cur.data.endpoints] : [];
       const existing = endpoints.find(e => e.id === id) || {};
+      if (existing.kind && existing.kind !== kind) throw new Error("连接类型已变更，请另存为新连接");
+      if (existing.id && cur.data.activeByEngine?.[engine] === id) throw new Error("请先切回本机，再修改当前连接");
+      if (raw.expectedUpdatedAt != null && (existing.updatedAt || 0) !== raw.expectedUpdatedAt) throw new Error("连接已变更，请刷新后重试");
+      if (kind === "codex_ws" && raw.url != null) raw = normalizedEndpoint(raw);
+      if (existing.bearerToken && raw.url != null && raw.url !== existing.url && !raw.bearerToken && !raw.clearToken) {
+        throw new Error("连接地址已变更，请重新填写令牌或明确清除");
+      }
       const entry = {
         id,
         engine,
@@ -220,7 +313,7 @@ export class RemoteEndpointStore {
         socksPort: Number(raw.socksPort ?? existing.socksPort ?? 0) || 0,
         zstdCompression: Boolean(raw.zstdCompression ?? existing.zstdCompression ?? false),
         localOnlyGuard: raw.localOnlyGuard !== false,
-        bearerToken: raw.bearerToken !== undefined ? String(raw.bearerToken || "") : String(existing.bearerToken || ""),
+        bearerToken: raw.clearToken ? "" : raw.bearerToken !== undefined ? String(raw.bearerToken || "") : String(existing.bearerToken || ""),
         accountAuth: Boolean(raw.accountAuth ?? existing.accountAuth ?? false),
         machineName: String(raw.machineName ?? existing.machineName ?? "").trim(),
         webUrl: String(raw.webUrl ?? existing.webUrl ?? "").trim(),
@@ -229,8 +322,15 @@ export class RemoteEndpointStore {
         desktopHostFingerprint: raw.desktopHostPubKey
           ? computeDesktopHostShortFingerprint(raw.desktopHostPubKey)
           : String(existing.desktopHostFingerprint || ""),
-        updatedAt: Date.now(),
+        updatedAt: Math.max(Date.now(), (existing.updatedAt || 0) + 1),
       };
+      if (kind.endsWith("_ssh")) {
+        if (!Number.isInteger(entry.sshPort) || entry.sshPort < 1 || entry.sshPort > 65535 || (raw.sshPort != null && !Number(raw.sshPort))) throw new Error("SSH 端口无效");
+        if (entry.sshUser && /[\s@]/.test(entry.sshUser)) throw new Error("SSH 用户名无效");
+        buildHardenedSshArgs({host: entry.sshHost, user: entry.sshUser, port: entry.sshPort, identityFile: entry.sshIdentityFile});
+      }
+      // Verify the exact merged draft. A failed probe must not overwrite a saved route.
+      const probe = raw.verifyBeforeSave === true ? await testRemoteEndpoint(entry) : null;
       const idx = endpoints.findIndex(e => e.id === id);
       if (idx >= 0) endpoints[idx] = entry; else endpoints.push(entry);
       const activeByEngine = {...(cur.data?.activeByEngine || {})};
@@ -239,20 +339,23 @@ export class RemoteEndpointStore {
         activeByEngine[engine] = id;
       }
       await this.store.write({endpoints, activeByEngine});
-      return {ok: true, endpoint: this._redact(entry), activeByEngine};
+      return {ok: true, endpoint: this._redact(entry), activeByEngine, ...(probe ? {probe} : {})};
     });
   }
 
-  async setActive(engine, endpointId) {
+  async setActive(engine, endpointId, {expectedUpdatedAt, expectedActiveId} = {}) {
     return await this._serializeWrite(async () => {
       const cur = await this.store.read({endpoints: [], activeByEngine: {}});
       const endpoints = Array.isArray(cur.data?.endpoints) ? cur.data.endpoints : [];
       const activeByEngine = {...(cur.data?.activeByEngine || {})};
+      if (!cur.verified) throw new Error("保存的连接未通过校验");
+      if (expectedActiveId !== undefined && (activeByEngine[engine] || "") !== expectedActiveId) throw new Error("当前连接已改变，请刷新后重试");
       if (!endpointId) {
         delete activeByEngine[engine];
       } else {
         const ep = endpoints.find(e => e.id === endpointId && e.engine === engine);
         if (!ep) throw new Error(`找不到 ${engine} 远端端点：${endpointId}`);
+        if (expectedUpdatedAt != null && ep.updatedAt !== expectedUpdatedAt) throw new Error("连接已变更，请重新测试");
         assertExecutableRemoteEndpoint(ep);
         activeByEngine[engine] = endpointId;
       }
@@ -261,9 +364,12 @@ export class RemoteEndpointStore {
     });
   }
 
-  async remove(id) {
+  async remove(id, {requireInactive, expectedUpdatedAt} = {}) {
     return await this._serializeWrite(async () => {
       const cur = await this.store.read({endpoints: [], activeByEngine: {}});
+      if (!cur.verified) throw new Error("保存的连接未通过校验");
+      if (requireInactive && Object.values(cur.data.activeByEngine || {}).includes(id)) throw new Error("请先切回本机再删除连接");
+      if (expectedUpdatedAt != null && cur.data.endpoints.find(e => e.id === id)?.updatedAt !== expectedUpdatedAt) throw new Error("连接已变更，请重新确认");
       const endpoints = (cur.data?.endpoints || []).filter(e => e.id !== id);
       const activeByEngine = {...(cur.data?.activeByEngine || {})};
       for (const [eng, activeId] of Object.entries(activeByEngine)) {
@@ -273,6 +379,57 @@ export class RemoteEndpointStore {
       return {ok: true, activeByEngine};
     });
   }
+}
+
+// Codex exposes its WebSocket through an owned link whose name is hashed into a private socket.
+// Connect to the independently derived path. Never follow an arbitrary imported symlink.
+function resolveCodexSocket(file) {
+  const source = path.resolve(file);
+  const uid = process.getuid?.();
+  const original = validateSocketSecurity(source, {requireExists: true, requireDir0700: false});
+  if (uid == null) return original;
+  const root = path.join(os.tmpdir(), "codex-daemon-" + uid);
+  if (original.ok) {
+    if (path.dirname(source) === root && /^[0-9a-f]{64}$/.test(path.basename(source))) {
+      return {...validateSocketSecurity(source), websocket: true};
+    }
+    return {...original, websocket: path.basename(source) === "app-server-control.sock"};
+  }
+  try {
+    const link = fs.lstatSync(source);
+    if (!link.isSymbolicLink() || link.uid !== uid) return original;
+    const parent = fs.lstatSync(path.dirname(source));
+    if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o022) !== 0) return original;
+    const target = path.join(root, crypto.createHash("sha256").update(source).digest("hex"));
+    if (fs.readlinkSync(source) !== target) return original;
+    return {...validateSocketSecurity(target), websocket: true};
+  } catch {
+    return original;
+  }
+}
+
+// Reuse Node's WebSocket framing, masking and upgrade verification over a Unix socket.
+function unixWebSocketDispatcher(socketPath) {
+  return {
+    dispatch(options, handler) {
+      const req = http.request({
+        socketPath, path: "/", method: "GET", agent: false,
+        headers: {...options.headers, host: "localhost", connection: "Upgrade", upgrade: "websocket"},
+      });
+      req.once("error", error => handler.onError(error));
+      req.once("response", res => {
+        res.destroy();
+        handler.onError(new Error("Codex 套接字没有接受 WebSocket 连接"));
+      });
+      req.once("upgrade", (res, socket, head) => {
+        if (head.length) socket.unshift(head);
+        handler.onUpgrade(res.statusCode, res.rawHeaders.map(h => Buffer.from(h, "latin1")), socket);
+      });
+      handler.onConnect(reason => req.destroy(reason));
+      req.end();
+      return true;
+    },
+  };
 }
 
 /**
@@ -302,32 +459,46 @@ export class CodexRemoteTransport {
     }
   }
 
-  _connectWebSocket() {
-    const rawUrl = String(this.endpoint.url || "").trim();
-    if (!/^wss?:\/\//i.test(rawUrl)) throw new Error("Codex WebSocket 端点必须以 ws:// 或 wss:// 开头");
+  _connectWebSocket(socketPath = "") {
+    const {url: rawUrl, bearerToken} = socketPath
+      ? {url: "ws://codex.invalid/", bearerToken: ""}
+      : normalizedEndpoint(this.endpoint);
+    const target = socketPath ? {kind: "codex_daemon", socketPath} : {kind: "codex_ws", url: rawUrl};
     if (typeof globalThis.WebSocket !== "function") {
       throw new Error("当前 Node 运行时不支持原生 WebSocket");
     }
     return new Promise((resolve, reject) => {
-      const token = String(this.endpoint.bearerToken || "").trim();
-      const ws = token
-        ? new globalThis.WebSocket(rawUrl, {headers: {Authorization: `Bearer ${token}`}})
-        : new globalThis.WebSocket(rawUrl);
+      const token = String(bearerToken || "").trim();
+      const ws = socketPath
+        ? new globalThis.WebSocket(rawUrl, {dispatcher: unixWebSocketDispatcher(socketPath)})
+        : token
+          ? new globalThis.WebSocket(rawUrl, {headers: {Authorization: `Bearer ${token}`}})
+          : new globalThis.WebSocket(rawUrl);
       try { ws.binaryType = "arraybuffer"; } catch {}
       this.ws = ws;
       let opened = false;
+      let settled = false;
+      const failHandshake = message => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.ws = null;
+        reject(new Error(message));
+      };
       const timer = setTimeout(() => {
-        reject(new Error("Codex WebSocket 握手超时"));
-        ws.close();
+        failHandshake("Codex WebSocket 握手超时");
+        try { ws.close(); } catch {}
       }, 15_000);
       const onOpen = () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         opened = true;
-        this.onStatus({state: "connected", kind: "codex_ws", url: rawUrl});
+        this.onStatus({state: "connected", ...target});
         while (this.pendingQueue.length > 0 && ws.readyState === 1) {
           ws.send(this.pendingQueue.shift());
         }
-        resolve({ok: true, transport: "codex_ws", url: rawUrl});
+        resolve({ok: true, transport: target.kind, ...(socketPath ? {socketPath} : {url: rawUrl})});
       };
       ws.addEventListener("open", onOpen, {once: true});
       ws.addEventListener("message", ev => {
@@ -337,17 +508,19 @@ export class CodexRemoteTransport {
           if (trimmed) this.onMessage(trimmed);
         }
       });
+      // Do not call ws.close() inside the error listener: Node 22 undici re-enters error recursively.
       ws.addEventListener("error", err => {
         if (!opened) {
-          clearTimeout(timer);
-          reject(new Error(`连接 Codex WebSocket 失败：${err?.message || "握手失败"}`));
-          ws.close();
+          failHandshake(`连接 Codex WebSocket 失败：${err?.message || "请确认电脑已启动 app-server 且地址与令牌正确"}`);
         }
       });
       ws.addEventListener("close", ev => {
         clearTimeout(timer);
         this.ws = null;
-        if (!opened) reject(new Error(`Codex WebSocket 握手未完成 · ${ev.code}`));
+        if (!opened) {
+          failHandshake(`Codex WebSocket 握手未完成 · ${ev.code}`);
+          return;
+        }
         const reason = this.closed ? "closed" : "connection_lost";
         this.closed = true;
         this.pendingQueue.length = 0;
@@ -360,8 +533,9 @@ export class CodexRemoteTransport {
   _connectDaemonSocket() {
     const sockPath = this.endpoint.socketPath
       || path.join(process.env.CODEX_HOME || path.join(HOME, ".codex"), "app-server-control", "app-server-control.sock");
-    const check = validateSocketSecurity(sockPath, {requireExists: true, requireDir0700: false});
+    const check = resolveCodexSocket(sockPath);
     if (!check.ok) throw new Error(`Codex Daemon Socket 安全校验失败：${check.reason}`);
+    if (check.websocket) return this._connectWebSocket(check.path);
     return new Promise((resolve, reject) => {
       const sock = net.createConnection(check.path);
       this.socket = sock;
@@ -370,16 +544,18 @@ export class CodexRemoteTransport {
         opened = true;
         this.onStatus({state: "connected", kind: "codex_daemon", socketPath: check.path});
         const rl = createInterface({input: sock, crlfDelay: Infinity});
+        rl.on("error", () => sock.destroy());
         rl.on("line", line => { const t = line.trim(); if (t) this.onMessage(t); });
         while (this.pendingQueue.length > 0) sock.write(`${this.pendingQueue.shift()}\n`);
         resolve({ok: true, transport: "codex_daemon", socketPath: check.path});
       });
-      sock.once("error", err => {
+      sock.on("error", err => {
         if (!opened) reject(new Error(`连接 Codex Daemon 失败：${err?.message || err}`));
       });
       sock.once("close", () => {
         this.socket = null;
         if (opened) this.onClose({reason: "daemon_closed"});
+        else reject(new Error("Codex 守护进程已断开"));
       });
     });
   }
@@ -410,6 +586,7 @@ export class CodexRemoteTransport {
     };
     proc.stderr.setEncoding("utf8");
     proc.stderr.on("data", chunk => { stderrTail = (stderrTail + chunk).slice(-2048); });
+    proc.stdin.on("error", err => { proc.kill("SIGTERM"); emitClose({reason: "ssh_input_closed", error: err.message}); });
     proc.once("error", err => emitClose({reason: "ssh_error", error: err?.message || String(err), stderr: stderrTail.trim()}));
     proc.once("exit", (code, signal) => emitClose({reason: "ssh_exit", code, signal, stderr: stderrTail.trim()}));
     this.onStatus({state: "connected", kind: "codex_ssh", host: this.endpoint.sshHost});
@@ -464,10 +641,10 @@ export class ClaudeRemoteTransport {
     this.closed = false;
   }
 
-  async connect({resumeSessionId = "", model = "", permissionMode = ""} = {}) {
+  async connect({sessionId = "", resumeSessionId = "", model = "", permissionMode = ""} = {}) {
     this.closed = false;
     if (this.endpoint.kind === "claude_ssh") {
-      return this._connectSsh({resumeSessionId, model, permissionMode});
+      return this._connectSsh({sessionId, resumeSessionId, model, permissionMode});
     }
     if (this.endpoint.kind === "claude_ccr") {
       return this._connectCcr();
@@ -475,10 +652,11 @@ export class ClaudeRemoteTransport {
     throw new Error(`ClaudeRemoteTransport 不支持类型：${this.endpoint.kind}`);
   }
 
-  _connectSsh({resumeSessionId, model, permissionMode}) {
+  _connectSsh({sessionId, resumeSessionId, model, permissionMode}) {
     const bin = this.endpoint.remoteBinary || "claude";
     const cliParts = [shellSingleQuote(bin), "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--include-partial-messages", "--verbose"];
     if (resumeSessionId) cliParts.push("--resume", shellSingleQuote(resumeSessionId));
+    else if (sessionId) cliParts.push("--session-id", shellSingleQuote(sessionId));
     if (model) cliParts.push("--model", shellSingleQuote(model));
     if (permissionMode) cliParts.push("--permission-mode", shellSingleQuote(permissionMode));
     const remoteCmd = this.endpoint.remoteCwd
@@ -509,6 +687,7 @@ export class ClaudeRemoteTransport {
     };
     proc.stderr.setEncoding("utf8");
     proc.stderr.on("data", d => { stderrTail = (stderrTail + d).slice(-2048); });
+    proc.stdin.on("error", err => { proc.kill("SIGTERM"); emitClose({reason: "ssh_input_closed", error: err.message}); });
     proc.once("error", err => emitClose({reason: "ssh_error", error: err?.message || String(err), stderr: stderrTail.trim()}));
     proc.once("exit", (code, signal) => emitClose({reason: "ssh_exit", code, signal, stderr: stderrTail.trim()}));
     this.onStatus({state: "connected", kind: "claude_ssh", host: this.endpoint.sshHost});
@@ -608,7 +787,7 @@ export class ClaudeRemoteTransport {
         redirect: "error",
         signal: AbortSignal.timeout(30_000),
         headers: buildClaudeCcrHeaders(token, {orgUuid, includeBeta: true}),
-        body: JSON.stringify(bodyObj),
+        body: JSON.stringify({session_id: sessionId, events: bodyObj.events}),
       });
       if (!res.ok) throw new Error(`发送 Claude CCR 事件失败 · HTTP ${res.status}`);
       return {ok: true};
@@ -622,7 +801,7 @@ export class ClaudeRemoteTransport {
         type: "control_request",
         request_id: `int-${crypto.randomUUID()}`,
         request: {subtype: "interrupt"},
-      }).catch(() => {});
+      });
       return true;
     }
     if (this.endpoint.kind === "claude_ssh" && this.proc) {
@@ -646,12 +825,11 @@ export class ClaudeRemoteTransport {
  */
 export async function probeAntigravityRemoteSsh(endpoint, {timeoutMs = 15_000} = {}) {
   const marker = crypto.randomBytes(12).toString("hex");
-  const candidateBin = endpoint.remoteBinary || "";
+  const candidateBin = endpoint.remoteBinary || "agy";
   const probeScript = [
+    ...(endpoint.remoteCwd ? [`cd ${shellSingleQuote(endpoint.remoteCwd)} || exit 1`] : []),
     `M=${shellSingleQuote(marker)}`,
-    candidateBin
-      ? `BIN=${shellSingleQuote(candidateBin)}`
-      : `BIN=$(command -v agy || command -v antigravity || echo "")`,
+    `BIN=$(command -v ${shellSingleQuote(candidateBin)} || echo "")`,
     `if [ -z "$BIN" ]; then echo "__AGY_BOOT_ERR__:$M:NOT_FOUND"; exit 2; fi`,
     `VER=$("$BIN" --version 2>/dev/null | head -n 1 | tr -d '\\r')`,
     `echo "__AGY_BOOT_OK__:$M:$BIN:$VER"`,
@@ -661,7 +839,7 @@ export async function probeAntigravityRemoteSsh(endpoint, {timeoutMs = 15_000} =
     user: endpoint.sshUser,
     port: endpoint.sshPort,
     identityFile: endpoint.sshIdentityFile,
-    remoteCommand: `sh -lc ${shellSingleQuote(probeScript)}`,
+    remoteCommand: `sh -c ${shellSingleQuote(probeScript)}`,
     connectTimeoutSec: Math.ceil(timeoutMs / 1000),
   });
   return await new Promise((resolve, reject) => {
@@ -691,6 +869,10 @@ export async function probeAntigravityRemoteSsh(endpoint, {timeoutMs = 15_000} =
           const sep = rest.indexOf(":");
           const remoteBinary = sep >= 0 ? rest.slice(0, sep) : rest;
           const version = sep >= 0 ? rest.slice(sep + 1) : "";
+          if (code !== 0 || !remoteBinary || !version.trim()) {
+            reject(new Error("未能确认远端 Antigravity 版本"));
+            return;
+          }
           resolve({ok: true, markerVerified: true, remoteBinary, version, localOnlyGuarded: true});
           return;
         }
@@ -815,40 +997,59 @@ export class NativeRemoteControlDaemonManager {
   }
 }
 
+// Test the same application protocol as the live channel without opening a conversation.
+async function probeCodex(endpoint) {
+  const id = crypto.randomUUID();
+  let timer;
+  let finish;
+  const outcome = new Promise(resolve => { finish = resolve; });
+  const tr = new CodexRemoteTransport(endpoint, {
+    onMessage(line) {
+      let response;
+      try { response = JSON.parse(line); } catch { return; }
+      if (response?.id !== id) return;
+      if (response.error || typeof response.result?.userAgent !== "string" || !response.result.userAgent.trim()) {
+        finish(new Error("Codex 初始化响应无效，请确认电脑已启动 app-server"));
+      } else finish(null);
+    },
+    onClose: () => finish(new Error("Codex 初始化前连接已断开，请检查电脑端服务与授权")),
+  });
+  try {
+    timer = setTimeout(() => finish(new Error("Codex 初始化超时，请检查电脑端服务")), 18_000);
+    const request = tr.connect().then(() => {
+      tr.sendLine(JSON.stringify({id, method: "initialize", params: {
+        clientInfo: {name: "purrcat", title: "PurrCat", version: "1.0"},
+        capabilities: {experimentalApi: true},
+      }}));
+      return outcome;
+    }).catch(err => (err instanceof Error ? err : new Error(String(err))));
+    const error = await Promise.race([request, outcome]);
+    if (error) throw error;
+    tr.sendLine(JSON.stringify({method: "initialized", params: {}}));
+    return {ok: true, transport: endpoint.kind, detail: "Codex 初始化通过"};
+  } finally {
+    clearTimeout(timer);
+    tr.close();
+  }
+}
+
 /** 通用远端端点连通性探测。 */
 export async function testRemoteEndpoint(endpoint) {
   if (!endpoint || typeof endpoint !== "object") throw new Error("缺少远端端点配置");
   switch (endpoint.kind) {
-    case "codex_ws": {
-      const tr = new CodexRemoteTransport(endpoint);
-      try {
-        const res = await tr.connect();
-        return {...res, detail: `已连接 Codex WebSocket · ${endpoint.url}`};
-      } finally { tr.close(); }
-    }
-    case "codex_daemon": {
-      const tr = new CodexRemoteTransport(endpoint);
-      try {
-        const res = await tr.connect();
-        return {...res, detail: `校验通过，已连接 Codex Daemon · ${res.socketPath}`};
-      } finally { tr.close(); }
-    }
-    case "codex_ssh": {
-      const sshArgs = buildHardenedSshArgs({
-        host: endpoint.sshHost, user: endpoint.sshUser, port: endpoint.sshPort, identityFile: endpoint.sshIdentityFile,
-        remoteCommand: `${shellSingleQuote(endpoint.remoteBinary || "codex")} --version`,
-      });
-      return await runQuickProbe("ssh", sshArgs, "Codex SSH");
-    }
+    case "codex_ws":
+    case "codex_daemon":
+    case "codex_ssh":
+      return await probeCodex(endpoint);
     case "claude_ssh": {
       const sshArgs = buildHardenedSshArgs({
         host: endpoint.sshHost, user: endpoint.sshUser, port: endpoint.sshPort, identityFile: endpoint.sshIdentityFile,
-        remoteCommand: `${shellSingleQuote(endpoint.remoteBinary || "claude")} --version`,
+        remoteCommand: (endpoint.remoteCwd ? `cd ${shellSingleQuote(endpoint.remoteCwd)} && ` : "") + `${shellSingleQuote(endpoint.remoteBinary || "claude")} --version`,
       });
       return await runQuickProbe("ssh", sshArgs, "Claude SSH");
     }
     case "claude_ccr": {
-      if (!endpoint.sessionId) throw new Error("请提供 cse_* 或 session_* 格式的 CCR 会话 ID");
+      if (!/^(cse|session)_[A-Za-z0-9_-]+$/.test(endpoint.sessionId)) throw new Error("请提供 cse_* 或 session_* 格式的 CCR 会话 ID");
       const {baseUrl, token, orgUuid} = resolveClaudeCcrAuth(endpoint);
       const res = await fetch(`${baseUrl}/v1/code/sessions/${encodeURIComponent(endpoint.sessionId)}`, {
         headers: buildClaudeCcrHeaders(token, {orgUuid, includeBeta: true}),
@@ -857,6 +1058,8 @@ export async function testRemoteEndpoint(endpoint) {
       });
       if (!res.ok) throw new Error(`Claude CCR 探测失败 · HTTP ${res.status}`);
       const info = await res.json().catch(() => null);
+      if ((info?.id || info?.session_id) !== endpoint.sessionId) throw new Error("Claude 返回的会话与目标不一致");
+      if (["archived", "deleted"].includes(String(info.status).toLowerCase())) throw new Error("Claude 会话已归档或移除");
       const title = info?.title ? `「${info.title}」` : "";
       const st = info?.worker_status || info?.status || "";
       return {ok: true, transport: "claude_ccr", detail: `CCR 会话 ${endpoint.sessionId}${title}${st ? ` · ${st}` : ""} 可达`};
@@ -890,7 +1093,7 @@ function runQuickProbe(cmd, args, label) {
     proc.once("close", code => {
       if (done) return;
       done = true; clearTimeout(timer);
-      if (code === 0) resolve({ok: true, version: out.trim().split(/\r?\n/)[0] || "", detail: `${label} 可达：${out.trim()}`});
+      if (code === 0 && out.trim()) resolve({ok: true, version: out.trim().split(/\r?\n/)[0] || "", detail: `${label} 可达：${out.trim()}`});
       else reject(new Error(`${label} 探测失败 · 退出码 ${code} · ${err.trim() || out.trim()}`));
     });
   });
@@ -902,7 +1105,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (idx >= 0 && process.argv[idx + 1]) {
     const endpointId = process.argv[idx + 1];
     const store = new RemoteEndpointStore();
-    const ep = await store.get(endpointId);
+    const ep = process.argv[idx + 2] === undefined
+      ? await store.get(endpointId)
+      : await store.requireActive("codex", endpointId, Number(process.argv[idx + 2]));
     if (!ep) {
       process.stderr.write(`Codex 远端端点不存在：${endpointId}\n`);
       process.exit(2);

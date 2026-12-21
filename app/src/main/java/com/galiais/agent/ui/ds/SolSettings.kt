@@ -18,7 +18,7 @@ import com.galiais.agent.ui.SolIcon
 import com.galiais.agent.ui.D
 import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisIcons
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 
 /** The parent owns the only action. A trailing switch or chevron is decorative. */
 @Composable
@@ -99,7 +99,7 @@ fun SolSettingsToggle(
     enabled: Boolean = true,
     icon: ImageVector? = null,
 ) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     SolSettingsRow(
         title, subtitle,
         modifier.fillMaxWidth().clip(D.controlShape).toggleable(value = checked, enabled = enabled, role = Role.Switch) {

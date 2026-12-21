@@ -130,7 +130,7 @@ internal fun SolComponentGallery(config: ThemeConfig, onBack: () -> Unit, handle
             }
         }
     }
-    LocalPageStack(detail?.id.orEmpty(), parent, back) { page ->
+    LocalPageStack(detail?.id.orEmpty(), parent, back, depth = detailPath.size) { page ->
         val spec = SolComponentRegistry.find(page)
         if (spec != null) {
             details.SaveableStateProvider(spec.id) {
@@ -309,9 +309,41 @@ private fun ComponentDetail(
         Hairline()
         DesignRule("窄屏", spec.narrowScreenRule)
         DesignRule("无障碍", spec.accessibilityRule)
+        DesignRule("焦点", spec.focusRule)
+        DesignRule("替代方式", spec.fallbackRule)
         DesignRule("减弱动效", spec.reducedMotionRule)
         Hairline()
         DesignRule("层级", "${spec.layer.shortCode} · ${spec.layer.label}")
+        DesignRule("适用范围", if (spec.scope == "S0") "应用窗口" else "应用内容")
+        DesignRule("输入方式", spec.inputModes.joinToString(" · ") {
+            when (it) {
+                "presentation" -> "仅展示"
+                "touch" -> "触控"
+                "pen" -> "手写笔"
+                "mouse" -> "鼠标"
+                "keyboard" -> "键盘"
+                "assistive" -> "辅助技术"
+                else -> it
+            }
+        })
+        DesignRule("平台实现", spec.platformAdapters.entries.groupBy { it.value }.map { (renderer, ports) ->
+            val names = ports.joinToString("、") {
+                when (it.key) {
+                    "android" -> "Android"
+                    "macos" -> "macOS"
+                    "linux" -> "Linux"
+                    "windows" -> "Windows"
+                    else -> it.key
+                }
+            }
+            val kind = when (renderer) {
+                "compose" -> "Compose"
+                "web-clipboard" -> "网页剪贴板"
+                "css" -> "CSS"
+                else -> "网页参考实现"
+            }
+            "$names · $kind"
+        }.joinToString("\n"))
         if (spec.dependencies.isNotEmpty()) {
             SolText("直接依赖", SolTextRole.ActionLarge, Modifier.semantics { heading() })
             SolActionStrip(wrap = true) {
@@ -329,7 +361,7 @@ private fun ComponentDetail(
         if (spec.variants.isNotEmpty()) DesignRule("样式与状态", spec.variants.joinToString(" · "))
         if (spec.sizes.isNotEmpty()) DesignRule("尺寸", spec.sizes.joinToString(" · "))
         if (spec.slots.isNotEmpty()) DesignRule("内容插槽", spec.slots.joinToString(" · "))
-        DesignRule("插件节点", spec.sduiNodeTypes.joinToString(" · ").ifEmpty { "仅原生界面可用" })
+        DesignRule("插件节点", spec.sduiNodeTypes.joinToString(" · ").ifEmpty { "未开放插件节点" })
     }
 }
 

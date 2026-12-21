@@ -2,7 +2,7 @@
 // 为并行工单提供独立 git worktree 隔离、增量 Diff 统计、一键合并或安全丢弃，以及工单状态持久化。
 import fs from "node:fs/promises";
 import os from "node:os";
-import {checkGitFile} from "./super-maintenance.mjs";
+import {checkGitFile, checkGitRegression} from "./super-maintenance.mjs";
 import {checkIntegration} from "./worktree-verification.mjs";
 import path from "node:path";
 import {execFile} from "node:child_process";
@@ -86,7 +86,7 @@ async function verifyManagedWorktree({repoRoot, worktreePath, branch}, allowMiss
   const root = await fs.realpath(repoRoot);
   const top = await fs.realpath((await checkedGit(["rev-parse", "--show-toplevel"], root)).trim());
   const id = path.basename(worktreePath);
-  if (root !== top || !SAFE_TICKET.test(id) || branch !== `solbraid/ticket-${id}` || path.resolve(worktreePath) !== managedPath(root, id)) {
+  if (root !== top || !SAFE_TICKET.test(id) || branch !== `galiais/ticket-${id}` || path.resolve(worktreePath) !== managedPath(root, id)) {
     throw new Error("工单目录或分支不属于该仓库，已停止操作");
   }
   if (!(await exists(worktreePath))) {
@@ -235,7 +235,7 @@ export async function prepareWorktree({repoCwd, ticketId}) {
     const baseCommit = head.stdout.trim();
     const curBranch = (await checkedGit(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot)).trim();
     const worktreePath = managedPath(repoRoot, id);
-    const branch = `solbraid/ticket-${id}`;
+    const branch = `galiais/ticket-${id}`;
     await fs.mkdir(path.dirname(worktreePath), {recursive: true});
     const managedRoot = await fs.realpath(WORKTREES_ROOT);
     if (await fs.realpath(path.dirname(worktreePath)) !== path.join(managedRoot, path.basename(path.dirname(worktreePath)))) {
@@ -343,8 +343,9 @@ const digest = data => createHash("sha256").update(JSON.stringify(data)).digest(
 const headOf = async cwd => (await checkedGit(["rev-parse", "HEAD"], cwd)).trim();
 const scopeOf = ({repoRoot, worktreePath, branch, baseBranch, baseCommit}) =>
   ({repoRoot, worktreePath, branch, baseBranch, baseCommit});
-const optionsOf = ({branch, squash = true, commitMessage, testFile = "", ruleFile = ""}) =>
-  ({squash: squash === true, commitMessage: String(commitMessage || "PurrCat: " + branch).slice(0, 120), testFile, ruleFile});
+const optionsOf = ({branch, squash = true, commitMessage, testFile = "", ruleFile = "", regression}) =>
+  ({squash: squash === true, commitMessage: String(commitMessage || "PurrCat: " + branch).slice(0, 120), testFile, ruleFile,
+    ...(regression != null ? {regression} : {})});
 const deliveryFile = p => path.join(DELIVERY_ROOT, digest([p.repoRoot, p.worktreePath]) + ".json");
 
 async function readJson(file) {
@@ -386,7 +387,7 @@ async function snapshot(p, temp) {
 }
 
 async function commitTree(cwd, tree, parents, message) {
-  const identity = ["-c", "user.name=PurrCat Agent", "-c", "user.email=agent@solbraid.local"];
+  const identity = ["-c", "user.name=PurrCat Agent", "-c", "user.email=agent@galiais.local"];
   const configured = await git(["var", "GIT_AUTHOR_IDENT"], cwd);
   return (await checkedGit([...(configured.ok ? [] : identity), "commit-tree", tree,
     ...parents.flatMap(parent => ["-p", parent]), "-m", message], cwd, 20_000)).trim();
@@ -457,15 +458,23 @@ export async function verifyWorktree(p) {
     if (!integrated.ok) throw new Error(integrated.message);
     matchVersion(p, current, integrated.integrationTree);
     const options = optionsOf(p);
+    if (options.regression && (!options.ruleFile || !Number.isSafeInteger(options.regression.tests) ||
+        options.regression.tests < 1 || !/^[0-9a-f]{64}$/.test(options.regression.cases))) throw new Error("缺少原测试用例");
     let result;
     if (options.ruleFile) {
       if (options.testFile) throw new Error("维护规则与项目测试需分别验收");
       if (!options.squash) throw new Error("维护工单只能交付已验收的文件快照");
       const paths = await checkedGit(["diff", "--no-renames", "--name-only", "-z", current.targetHead, integrated.integrationTree, "--"], p.repoRoot, 15_000);
       if (paths !== options.ruleFile + "\0") throw new Error("修复范围不符合授权，不能交付");
-      const check = await checkGitFile(p.repoRoot, integrated.integrationTree, options.ruleFile);
-      result = {...check, ruleFile: options.ruleFile, toolchain: "Git · 文本检查 v1",
-        tests: 1, passed: check.ok ? 1 : 0, failed: check.ok ? 0 : 1, exitCode: check.ok ? 0 : 1};
+      if (options.regression) {
+        const check = await checkGitRegression(p.repoRoot, integrated.integrationTree, options.ruleFile, options.regression);
+        if (check.code === 'inconclusive') throw new Error(check.message);
+        result = {...check, ruleFile:options.ruleFile};
+      } else {
+        const check = await checkGitFile(p.repoRoot, integrated.integrationTree, options.ruleFile);
+        result = {...check, ruleFile: options.ruleFile, toolchain: "Git · 文本检查 v1",
+          tests: 1, passed: check.ok ? 1 : 0, failed: check.ok ? 0 : 1, exitCode: check.ok ? 0 : 1};
+      }
     } else {
       result = await checkIntegration({...integrated, repoRoot: p.repoRoot, testFile: options.testFile, temp, checkedGit});
     }

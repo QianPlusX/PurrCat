@@ -263,7 +263,7 @@ class NativeSftpClient(
             }
             if (expectedRevision.isNotBlank()) verifyRevision(expectedRevision, revision)
         }
-        val tmpPath = literalPath(remotePath.substringBeforeLast('/', ".") + "/.solbraid-edit-" + UUID.randomUUID() + ".part")
+        val tmpPath = literalPath(remotePath.substringBeforeLast('/', ".") + "/.galiais-edit-" + UUID.randomUUID() + ".part")
         checkTarget()
         var stagedOk = false
         try {
@@ -370,7 +370,7 @@ class NativeSftpClient(
             }
             override fun end() { if (!cancelled.get()) onProgress(100) }
         }
-        val part = literalPath(remoteDir.trimEnd('/') + "/.solbraid-ul-" + UUID.randomUUID() + ".part")
+        val part = literalPath(remoteDir.trimEnd('/') + "/.galiais-ul-" + UUID.randomUUID() + ".part")
         val target = literalPath(dest)
         val mode = try {
             val attrs = sftp.lstat(target)
@@ -437,7 +437,7 @@ internal fun commitDownload(
 ): File {
     val parent = requireNotNull(destination.absoluteFile.parentFile)
     check(parent.isDirectory || parent.mkdirs()) { "无法创建下载目录" }
-    val part = File.createTempFile(".solbraid-dl-", ".part", parent)
+    val part = File.createTempFile(".galiais-dl-", ".part", parent)
     try {
         if (cancelled.get()) throw CancellationException("用户已取消下载")
         download(part)

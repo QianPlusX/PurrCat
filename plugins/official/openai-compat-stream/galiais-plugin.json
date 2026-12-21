@@ -1,0 +1,25 @@
+{
+  "manifestVersion": "1.0.0",
+  "apiVersion": "^1.0.0",
+  "id": "official.openai-compat-stream",
+  "name": "OpenAI 流式协议转换器",
+  "version": "1.0.0",
+  "description": "示范原生 SSE 逐帧透传转换（fromUpstreamChunk）与自定义请求头注入，支持思考链与缓存 Token 透传。",
+  "author": "PurrCat Official",
+  "kind": "local",
+  "executionTier": "process-isolated",
+  "entrypoint": "index.mjs",
+  "capabilities": {
+    "required": ["provider.translator", "settings.schema"]
+  },
+  "settingsSchema": {
+    "type": "object",
+    "properties": {
+      "clientTag": {
+        "type": "string",
+        "title": "自定义客户端标识头 (X-PurrCat-Client)",
+        "default": "purrcat-v2"
+      }
+    }
+  }
+}

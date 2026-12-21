@@ -191,7 +191,6 @@ object RuntimeKeepAliveManager {
             "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow && " +
             "cmd appops set $packageName WAKE_LOCK allow\""
 
-    private const val HOST_DIR = "/data/local/solbraid-keepalive"
 
     internal fun trustedHostScriptCommand(
         context: Context,
@@ -200,19 +199,24 @@ object RuntimeKeepAliveManager {
         extraEnv: Map<String, String> = emptyMap(),
     ): String {
         require(entry in setOf(SCRIPT_NAME, "run-linux.sh", "self-update-watchdog.sh"))
+        val uid = context.applicationInfo.uid
+        val pkg = context.packageName
+        require(pkg in setOf("com.galiais.agent", "com.galiais.agent.design", "com.galiais.agent.acceptance"))
+        val suffix = if (uid / 100000 == 0 && pkg == "com.galiais.agent") "" else "-$pkg-$uid"
+        val hostDir = "/data/local/galiais-keepalive$suffix"
         val envExports = buildString {
             for ((k, v) in extraEnv) {
                 require(Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(k)) { "非法环境变量名：$k" }
                 append("export ").append(k).append('=').append(shQuote(v)).append('\n')
             }
         }
-        val entries = if (entry == SCRIPT_NAME) listOf(SCRIPT_NAME, "run-linux.sh") else listOf(entry)
+        val entries = listOf("host-identity.sh") + if (entry == SCRIPT_NAME) listOf(SCRIPT_NAME, "run-linux.sh") else listOf(entry)
         val isReadOnlyStatus = entry == SCRIPT_NAME && arguments.firstOrNull() == "--status"
         val migrate = if (entry == SCRIPT_NAME) {
             if (isReadOnlyStatus) {
-                "/system/bin/sh $HOST_DIR/$SCRIPT_NAME --migrate-boot-entries >/dev/null 2>&1 || true"
+                "/system/bin/sh $hostDir/$SCRIPT_NAME --migrate-boot-entries >/dev/null 2>&1 || true"
             } else {
-                "/system/bin/sh $HOST_DIR/$SCRIPT_NAME --migrate-boot-entries"
+                "/system/bin/sh $hostDir/$SCRIPT_NAME --migrate-boot-entries"
             }
         } else ""
         val apk = shQuote(context.applicationInfo.sourceDir)
@@ -222,9 +226,9 @@ object RuntimeKeepAliveManager {
                 val bytes = context.assets.open("$RUNTIME_ASSETS/$name").use { it.readBytes() }
                 val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
                     .joinToString("") { "%02x".format(it) }
-                appendLine("install_entry '$name' '$digest' <<'__SOLBRAID_ASSET_B64__'")
+                appendLine("install_entry '$name' '$digest' <<'__GALIAIS_ASSET_B64__'")
                 appendLine(b64Encoder.encodeToString(bytes))
-                appendLine("__SOLBRAID_ASSET_B64__")
+                appendLine("__GALIAIS_ASSET_B64__")
             }
         }
         return """
@@ -232,9 +236,10 @@ object RuntimeKeepAliveManager {
             set -eu
             export PATH=/system/bin
             ${androidHostEnvPrefix()}
-            export SOLBRAID_APP_FILES=${shQuote(context.filesDir.absolutePath)}
             $envExports
-            dir=$HOST_DIR
+            export GALIAIS_APP_FILES=${shQuote(context.filesDir.absolutePath)}
+            export GALIAIS_HOST_UID=$uid GALIAIS_HOST_PACKAGE=$pkg
+            dir=$hostDir
             test ! -L /data/local && test "${'$'}(stat -c %u /data/local)" = 0 || { echo "不可信的 /data/local 目录" >&2; exit 126; }
             _dl_gid=${'$'}(stat -c %g /data/local 2>/dev/null || echo 0)
             mode=${'$'}(stat -c %a /data/local)
@@ -286,7 +291,34 @@ object RuntimeKeepAliveManager {
             }
             $deploy
             $migrate
-            exec /system/bin/sh "$HOST_DIR/$entry" ${arguments.joinToString(" ", transform = ::shQuote)}
+            exec /system/bin/sh "$hostDir/$entry" ${arguments.joinToString(" ", transform = ::shQuote)}
+            )
+        """.trimIndent()
+    }
+
+    /** 应急只读/回滚通道：直接执行上次成功备份时冻结在 /data/adb 下的可信恢复副本，防止新 APK 破坏自身看门狗脚本导致无法回滚。 */
+    internal fun emergencyWatchdogCommand(
+        context: Context,
+        arguments: List<String>,
+    ): String {
+        val uid = context.applicationInfo.uid
+        val pkg = context.packageName
+        require(pkg in setOf("com.galiais.agent", "com.galiais.agent.design", "com.galiais.agent.acceptance"))
+        val suffix = if (uid / 100000 == 0 && pkg == "com.galiais.agent") "" else "-$pkg-$uid"
+        val recDir = "/data/adb/galiais-self-update$suffix/recovery"
+        return """
+            (
+            set -eu
+            export PATH=/system/bin
+            ${androidHostEnvPrefix()}
+            export GALIAIS_APP_FILES=${shQuote(context.filesDir.absolutePath)}
+            export GALIAIS_HOST_UID=$uid GALIAIS_HOST_PACKAGE=$pkg
+            rec=$recDir
+            test ! -L /data/adb && test "${'$'}(stat -c %u /data/adb)" = 0 || { echo "不可信的 /data/adb 目录" >&2; exit 126; }
+            test -d "${'$'}rec" && test ! -L "${'$'}rec" && test "${'$'}(stat -c %u "${'$'}rec")" = 0 || { echo "未找到可信应急恢复脚本" >&2; exit 126; }
+            test -f "${'$'}rec/self-update-watchdog.sh" && test ! -L "${'$'}rec/self-update-watchdog.sh" && test "${'$'}(stat -c %u "${'$'}rec/self-update-watchdog.sh")" = 0 || { echo "应急回滚脚本无效" >&2; exit 126; }
+            test -f "${'$'}rec/host-identity.sh" && test ! -L "${'$'}rec/host-identity.sh" && test "${'$'}(stat -c %u "${'$'}rec/host-identity.sh")" = 0 || { echo "应急身份脚本无效" >&2; exit 126; }
+            exec /system/bin/sh "${'$'}rec/self-update-watchdog.sh" ${arguments.joinToString(" ", transform = ::shQuote)}
             )
         """.trimIndent()
     }
@@ -611,6 +643,9 @@ class RuntimeBootReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) refreshPinnedYarnShortcut(context)
+        runCatching {
+            com.galiais.agent.engine.mobile.GaliaisNotificationListenerService.requestRebindIfEnabled(context, force = true)
+        }
         val app = context.applicationContext as? GaliaisApplication ?: return
         val settings = app.settings.state.value
         val mode = settings.runtimeMode ?: return
@@ -628,7 +663,7 @@ class RuntimeBootReceiver : BroadcastReceiver() {
         }
 
         val pending = goAsync()
-        kotlin.concurrent.thread(isDaemon = true, name = "solbraid-boot-recover") {
+        kotlin.concurrent.thread(isDaemon = true, name = "galiais-boot-recover") {
             try {
                 // 不在 BroadcastReceiver（10s ANR 上限）内阻塞等待 Root shell；
                 // 系统级 Root 加固已由 VmRuntimeService.scheduleAsyncRootHardening() 或开机 service.d 脚本异步执行。

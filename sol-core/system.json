@@ -1,0 +1,57 @@
+{
+  "phases": {
+    "connecting": ["连接中", "wait"],
+    "preparing": ["准备中", "wait"],
+    "downloading": ["下载中", "wait"],
+    "starting-vm": ["启动中", "wait"],
+    "starting-engine": ["连接引擎", "wait"],
+    "ready": ["运行中", "stop"],
+    "standby": ["待命中", "start"],
+    "stopping": ["停止中", "wait"],
+    "stopped": ["已停止", "start"],
+    "error": ["运行异常", "start"],
+    "backing-up": ["备份中", "wait"],
+    "maintenance": ["维护中", "wait"],
+    "paused": ["已暂停", "wait"],
+    "unknown": ["状态未知", "wait"]
+  },
+  "operations": {
+    "backup": ["backing-up", "备份中"],
+    "restore": ["backing-up", "恢复中"],
+    "reset": ["maintenance", "重置中"],
+    "delete": ["maintenance", "删除环境中"]
+  },
+  "capabilities": {
+    "window": {"fallback":"in-app"},
+    "clipboard": {"fallback":"manual","requiresUnlock":true},
+    "drop": {"fallback":"manual","requiresUnlock":true},
+    "notification": {"fallback":"in-app"},
+    "tray": {"fallback":"in-app","platforms":["windows","macos","linux"]},
+    "tile": {"fallback":"in-app","requiresUnlock":true,"platforms":["android"]},
+    "island": {"fallback":"in-app","platforms":["android"]},
+    "shortcut": {"fallback":"in-app","requiresUnlock":true},
+    "approval": {"fallback":"review","requiresUnlock":true},
+    "shader": {"fallback":"static"},
+    "haptic": {"fallback":"static"},
+    "sound": {"fallback":"static"}
+  },
+  "surfaces": [
+    {"id":"window","title":"窗口与焦点","scope":"S0","layer":"window","fallback":"使用系统标题栏，保留未保存的工作"},
+    {"id":"clipboard","title":"剪贴板","scope":"S0","layer":"window","fallback":"选中文本并提示手动复制"},
+    {"id":"drop","title":"拖放","scope":"S0","layer":"window","fallback":"通过文件选择器重新授权"},
+    {"id":"notification","title":"系统通知","scope":"S1","layer":"panel","fallback":"在应用内显示未读状态"},
+    {"id":"tray","title":"托盘与菜单栏","scope":"S1","layer":"panel","fallback":"保留主窗口或终端入口"},
+    {"id":"tile","title":"快捷磁贴","scope":"S1","layer":"panel","fallback":"打开应用内运行状态"},
+    {"id":"island","title":"灵动岛","scope":"S1","layer":"panel","fallback":"显示普通通知或应用内状态"},
+    {"id":"shortcut","title":"快捷键","scope":"S1","layer":"window","fallback":"保留菜单和命令面板"},
+    {"id":"approval","title":"审批","scope":"S1","layer":"modal","fallback":"解锁后回到原任务重新确认"},
+    {"id":"desktop","title":"桌面","scope":"S2","layer":"desktop","fallback":"单工作区和不透明背景"},
+    {"id":"launcher","title":"启动器","scope":"S2","layer":"panel","fallback":"列表和键盘搜索"},
+    {"id":"taskbar","title":"任务栏","scope":"S2","layer":"dock","fallback":"窗口列表"},
+    {"id":"status","title":"状态栏","scope":"S2","layer":"dock","fallback":"文字状态"},
+    {"id":"control","title":"控制中心","scope":"S2","layer":"panel","fallback":"打开系统设置"},
+    {"id":"inbox","title":"通知中心","scope":"S2","layer":"panel","fallback":"保留未读条目"},
+    {"id":"settings","title":"系统设置","scope":"S2","layer":"window","fallback":"单栏列表"},
+    {"id":"lock","title":"锁屏","scope":"S2","layer":"lock","fallback":"隐藏内容并拒绝调用"}
+  ]
+}

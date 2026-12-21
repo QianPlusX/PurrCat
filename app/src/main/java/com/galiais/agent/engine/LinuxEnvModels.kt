@@ -181,6 +181,10 @@ data class LinuxRuntimeTuning(
     val prootNoSeccomp: Boolean = false,
     val prootExtraArgs: List<String> = emptyList(),
     val envPassthroughWhitelist: List<String> = emptyList(),
+    /** 时区策略："host"（默认对齐本机时间）| "custom"（自定义 IANA 时区） */
+    val timezoneMode: String = LINUX_TIMEZONE_MODE_HOST,
+    /** 自定义 IANA 时区标识，例如 Asia/Shanghai、UTC、America/New_York */
+    val timezone: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("defaultUser", requireLinuxLogin(defaultUser))
@@ -205,6 +209,8 @@ data class LinuxRuntimeTuning(
         put("prootNoSeccomp", prootNoSeccomp)
         put("prootExtraArgs", JSONArray().apply { prootExtraArgs.forEach { put(it) } })
         put("envPassthroughWhitelist", JSONArray().apply { envPassthroughWhitelist.forEach { put(it) } })
+        put("timezoneMode", if (timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM) LINUX_TIMEZONE_MODE_CUSTOM else LINUX_TIMEZONE_MODE_HOST)
+        put("timezone", canonicalizeLinuxTimezoneId(timezone).takeIf(::isValidLinuxTimezoneId).orEmpty())
     }
 
     companion object {
@@ -237,6 +243,10 @@ data class LinuxRuntimeTuning(
                 prootNoSeccomp = obj.optBoolean("prootNoSeccomp", false),
                 prootExtraArgs = strList("prootExtraArgs"),
                 envPassthroughWhitelist = strList("envPassthroughWhitelist"),
+                timezoneMode = obj.optString("timezoneMode", LINUX_TIMEZONE_MODE_HOST)
+                    .takeIf { it == LINUX_TIMEZONE_MODE_CUSTOM && isKnownLinuxTimezoneId(obj.optString("timezone")) }
+                    ?: LINUX_TIMEZONE_MODE_HOST,
+                timezone = canonicalizeLinuxTimezoneId(obj.optString("timezone")).takeIf(::isKnownLinuxTimezoneId).orEmpty(),
             )
         }
     }
@@ -369,7 +379,7 @@ data class LinuxBackupPolicy(
 }
 
 /**
- * 一等公民：独立多 Linux 发行版环境完整配置模型。
+ * Linux 环境配置。
  * 短 ID 约束（"default" 或 4-12 位小写字母数字）确保 Android 侧 Unix socket 路径严格小于 108 字节上限。
  */
 @Immutable
@@ -402,9 +412,14 @@ data class LinuxEnvConfig(
 
     fun normalized(): LinuxEnvConfig {
         requireLinuxLogin(tuning.defaultUser)
-        val cleanId = sanitizeEnvId(id)
+        val cleanId = requireEnvId(id)
         val cleanDistro = distroId.trim().lowercase().ifEmpty { "ubuntu" }
         val musl = isMusl || cleanDistro == "alpine"
+        val cleanTzMode = if (tuning.timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM) LINUX_TIMEZONE_MODE_CUSTOM else LINUX_TIMEZONE_MODE_HOST
+        val cleanTz = canonicalizeLinuxTimezoneId(tuning.timezone)
+        if (cleanTzMode == LINUX_TIMEZONE_MODE_CUSTOM) {
+            require(isKnownLinuxTimezoneId(cleanTz)) { "时区无效，请使用标准 IANA 时区（如 Asia/Shanghai 或 UTC）" }
+        }
         return copy(
             id = cleanId,
             name = name.trim().ifEmpty { distroLabel.ifBlank { "Linux 环境" } }.take(48),
@@ -415,6 +430,10 @@ data class LinuxEnvConfig(
             sourceKind = sourceKind.takeIf { it in setOf("builtin", "oci", "tar", "clone") } ?: "builtin",
             isMusl = musl,
             idleSleepMinutes = idleSleepMinutes.coerceIn(0, 1440),
+            tuning = tuning.copy(
+                timezoneMode = cleanTzMode,
+                timezone = if (cleanTzMode == LINUX_TIMEZONE_MODE_CUSTOM) cleanTz else cleanTz.takeIf(::isValidLinuxTimezoneId).orEmpty(),
+            ),
         )
     }
 
@@ -441,10 +460,40 @@ data class LinuxEnvConfig(
         put("createdAt", createdAt)
     }
 
-    /** 导出不含任何敏感凭据的可复现环境配方 JSON，供分享或一键重建同款发行版环境。 */
+    // 分享与导入使用同一白名单，旧配方也不能授权访问宿主目录或运行命令。
+    private fun portableRecipe(): LinuxEnvConfig = copy(
+        isDefault = false, autoStart = false, mounts = emptyList(),
+        sourceRef = when (sourceKind) {
+            "oci" -> sourceRef.takeIf { OCI_REF.matches(it) }.orEmpty()
+            "builtin" -> "$distroId:$distroVersion"
+            else -> ""
+        },
+        devices = LinuxDevicePassthrough(),
+        network = LinuxNetworkConfig(),
+        backup = LinuxBackupPolicy(),
+        tuning = LinuxRuntimeTuning(
+            shmSizeMb = tuning.shmSizeMb,
+            cpuQuotaPercent = tuning.cpuQuotaPercent,
+            memoryMaxMb = tuning.memoryMaxMb,
+            ulimitNoFile = tuning.ulimitNoFile,
+            timezoneMode = if (tuning.timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM && isKnownLinuxTimezoneId(tuning.timezone)) {
+                LINUX_TIMEZONE_MODE_CUSTOM
+            } else {
+                LINUX_TIMEZONE_MODE_HOST
+            },
+            timezone = canonicalizeLinuxTimezoneId(tuning.timezone).takeIf(::isKnownLinuxTimezoneId).orEmpty(),
+        ),
+        distroOps = LinuxDistroOpsConfig(
+            mirrorPreset = distroOps.mirrorPreset.takeIf { it in setOf("official", "tuna", "ustc", "aliyun") } ?: "official",
+            envVars = distroOps.envVars.filter { (key, value) ->
+                key in setOf("LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "TERM") && LOCALE_VALUE.matches(value)
+            },
+        ),
+    )
+
     fun toRecipeJson(): String = JSONObject().apply {
-        put("schema", "solbraid.linux.recipe.v1")
-        put("env", toJson(redactSecrets = true).apply {
+        put("schema", "galiais.linux.recipe.v1")
+        put("env", portableRecipe().toJson(redactSecrets = true).apply {
             remove("id")
             remove("createdAt")
             put("isDefault", false)
@@ -452,7 +501,14 @@ data class LinuxEnvConfig(
     }.toString(2)
 
     companion object {
+        private val OCI_REF = Regex("[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,250}(@sha256:[0-9a-f]{64})?")
+        private val LOCALE_VALUE = Regex("[a-zA-Z0-9_.+:/-]{1,96}")
+
         fun newShortEnvId(): String = "lx" + UUID.randomUUID().toString().replace("-", "").take(6)
+
+        internal fun requireEnvId(id: String) = id.also {
+            require(SAFE_LINUX_ENV_ID_RE.matches(it)) { "环境编号无效" }
+        }
 
         fun sanitizeEnvId(raw: String): String {
             val s = raw.trim().lowercase()
@@ -463,7 +519,7 @@ data class LinuxEnvConfig(
 
         fun defaultPrimary(backend: String = RUNTIME_MODE_ROOT): LinuxEnvConfig = LinuxEnvConfig(
             id = DEFAULT_LINUX_ENV_ID,
-            name = "默认主环境",
+            name = "主环境",
             distroId = "ubuntu",
             distroVersion = "24.04",
             distroLabel = "Ubuntu 24.04 LTS",
@@ -476,12 +532,13 @@ data class LinuxEnvConfig(
 
         fun fromJson(obj: JSONObject?): LinuxEnvConfig? {
             if (obj == null) return null
+            if (!SAFE_LINUX_ENV_ID_RE.matches(obj.optString("id"))) return null
             val mounts = buildList {
                 val arr = obj.optJSONArray("mounts")
                 if (arr != null) for (i in 0 until arr.length()) LinuxBindMount.fromJson(arr.optJSONObject(i))?.let(::add)
             }
             return LinuxEnvConfig(
-                id = obj.optString("id").ifBlank { newShortEnvId() },
+                id = obj.getString("id"),
                 name = obj.optString("name"),
                 distroId = obj.optString("distroId", "ubuntu"),
                 distroVersion = obj.optString("distroVersion", "24.04"),
@@ -506,9 +563,13 @@ data class LinuxEnvConfig(
 
         fun fromRecipeJson(raw: String): LinuxEnvConfig {
             val root = JSONObject(raw.trim())
-            val envObj = root.optJSONObject("env") ?: root
-            val parsed = fromJson(envObj) ?: error("无效的 Linux 环境配方 JSON")
-            return parsed.copy(id = newShortEnvId(), isDefault = false, createdAt = System.currentTimeMillis())
+            require(root.getString("schema") in setOf("galiais.linux.recipe.v1", "$PREVIOUS_NAMESPACE.linux.recipe.v1")) { "不支持此配方版本" }
+            val obj = root.getJSONObject("env")
+            require(obj.optString("sourceKind") in setOf("builtin", "oci", "clone", "tar")) { "不支持此镜像来源" }
+            require(obj.optString("backend") in setOf(RUNTIME_MODE_ROOT, RUNTIME_MODE_PROOT)) { "运行模式无效" }
+            require(Regex("[A-Za-z0-9._-]{1,32}").matches(obj.getString("distroVersion"))) { "发行版版本无效" }
+            val parsed = fromJson(obj.put("id", newShortEnvId())) ?: error("环境配方无效")
+            return parsed.portableRecipe().copy(createdAt = System.currentTimeMillis())
         }
     }
 }
@@ -520,6 +581,12 @@ data class LinuxEnvRuntimeState(
     /** "stopped" | "starting" | "running" | "sleeping" | "installing" | "error" */
     val phase: String = "stopped",
     val installed: Boolean = false,
+    val checked: Boolean = false,
+    val measuring: Boolean = false,
+    val measuredAt: Long? = null,
+    val snapshotRevision: Long = 0,
+    val partial: Boolean = false,
+    val storageError: String = "",
     val diskBytes: Long = 0L,
     val cacheBytes: Long = 0L,
     val workspaceBytes: Long = 0L,

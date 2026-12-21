@@ -48,8 +48,8 @@ internal class ApprovalCuePlayer(context: Context) {
                     }
                 }
             }
-            approvalSoundId = sp.load(appContext, R.raw.solbraid_approval_chime, 1)
-            questionSoundId = sp.load(appContext, R.raw.solbraid_question_chime, 1)
+            approvalSoundId = sp.load(appContext, R.raw.galiais_approval_chime, 1)
+            questionSoundId = sp.load(appContext, R.raw.galiais_question_chime, 1)
             pool = sp
             sp
         }.getOrNull()

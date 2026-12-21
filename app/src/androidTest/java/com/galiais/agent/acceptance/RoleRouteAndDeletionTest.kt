@@ -297,6 +297,45 @@ class RoleRouteAndDeletionTest {
         }
     }
 
+    @Test fun siblingConfirmDialogRendersAboveSheetAndBackDismissesOnlyConfirm() {
+        val confirmVisible = mutableStateOf(false)
+        lateinit var back: OnBackPressedDispatcher
+        var cancels = 0
+        var confirmed = 0
+        show({
+            GaliaisTheme(dark = false) {
+                InWindowPopoverHost(Modifier.fillMaxSize()) {
+                    GaliaisSheet(onDismissRequest = { error("Unexpected sheet dismissal") }) {
+                        back = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
+                        CompactActionButton("清空回收站", onClick = { confirmVisible.value = true })
+                    }
+                    if (confirmVisible.value) {
+                        GaliaisConfirmDialog(
+                            title = "永久清空回收站？",
+                            message = "将永久删除回收站中的 3 项，操作无法撤销。",
+                            confirmText = "永久清空",
+                            danger = true,
+                            onConfirm = { confirmed++; confirmVisible.value = false },
+                            onDismiss = { cancels++; confirmVisible.value = false },
+                        )
+                    }
+                }
+            }
+        }) {
+            tap("清空回收站")
+            compose.onNodeWithText("永久清空").assertIsDisplayed()
+            compose.runOnIdle { back.onBackPressed() }
+            compose.onNodeWithText("永久清空").assertDoesNotExist()
+            compose.onNodeWithText("清空回收站").assertIsDisplayed()
+            check(cancels == 1 && confirmed == 0)
+            tap("清空回收站")
+            tap("永久清空")
+            compose.onNodeWithText("永久清空").assertDoesNotExist()
+            compose.onNodeWithText("清空回收站").assertIsDisplayed()
+            check(cancels == 1 && confirmed == 1)
+        }
+    }
+
     @Test fun reducedMotionClosesWithoutLeavingAScrim() {
         val visible = mutableStateOf(true)
         show({

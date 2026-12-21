@@ -70,6 +70,7 @@ import com.galiais.agent.engine.fs.batchRename
 import com.galiais.agent.engine.fs.formatFileSize
 import com.galiais.agent.engine.fs.saveFileToDownloads
 import com.galiais.agent.ui.CrispCard
+import com.galiais.agent.ui.HeaderProgressSlot
 import com.galiais.agent.ui.ds.SolLinearProgress
 import com.galiais.agent.ui.AnimatedTabContent
 import com.galiais.agent.ui.D
@@ -519,7 +520,6 @@ fun FileBookmarksAndTrashSheet(
                 }
             }
         }
-        // 确认框必须与抽屉在同一窗口渲染，否则会被抽屉窗口遮住。
         if (confirmEmptyTrash) {
             GaliaisConfirmDialog(
                 title = "永久清空回收站？",
@@ -571,7 +571,7 @@ fun DiskUsageAnalyzerSheet(
         ) {
             Text("磁盘空间分析 · ${path.substringAfterLast('/').ifEmpty { "/" }}", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
             Text("共占用约 ${formatFileSize(items.sumOf { it.bytes })}，按大小降序排列", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
+            HeaderProgressSlot(loading)
             error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
             items.take(40).forEach { entry ->
                 val ratio = (entry.bytes.toFloat() / total.toFloat()).coerceIn(0.01f, 1f)
@@ -711,7 +711,7 @@ fun TwoFileDiffSheet(
                 }
             }
             Text("- ${first.name}   /   + ${second.name}", style = SolTextRole.Code.style(), color = G.inkMuted)
-            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
+            HeaderProgressSlot(loading)
             error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
             LinePairDiffBox(
                 lines = diffLines,
@@ -813,29 +813,6 @@ fun ExportFileSheet(
                     },
                 )
             }
-        }
-    }
-}
-
-/** 7. 外部上传方式选择弹窗（多文件、整文件夹、ZIP 解压导入、挂载外部 SAF 目录）。 */
-@Composable
-fun UploadOptionsSheet(
-    targetDir: String,
-    onPickMultiFiles: () -> Unit,
-    onPickZipExtract: () -> Unit,
-    onPickFolderTree: () -> Unit,
-    onMountSafTree: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    GaliaisSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 18.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("从外部上传到当前目录", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
-            Text("保存到 $targetDir", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            PrimaryPillButton("上传文件", modifier = Modifier.fillMaxWidth(), onClick = { onDismiss(); onPickMultiFiles() })
-            SecondaryPillButton("上传文件夹并保留目录结构", modifier = Modifier.fillMaxWidth(), onClick = { onDismiss(); onPickFolderTree() })
-            SecondaryPillButton("选择 ZIP 并自动解压导入", modifier = Modifier.fillMaxWidth(), onClick = { onDismiss(); onPickZipExtract() })
-            Hairline()
-            SecondaryPillButton("将手机文件夹添加到书签", modifier = Modifier.fillMaxWidth(), onClick = { onDismiss(); onMountSafTree() })
         }
     }
 }

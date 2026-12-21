@@ -457,7 +457,7 @@ export function createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, p
         serializer = new SerializeAddon();
         terminal.loadAddon(serializer);
       }
-      tempDir = await fs.mkdtemp("/tmp/solbraid-pty-");
+      tempDir = await fs.mkdtemp("/tmp/galiais-pty-");
       if (nativeCli && (sshHostId || sshAlias || !prepareNativeCli)) throw new Error("原生 CLI 需要本地终端");
       const cli = nativeCli ? await prepareNativeCli(target, nativeCli) : null;
       const shellEnv = cli ? cli.env : (preparePtyEnv ? await preparePtyEnv(target) : baseEnv(null, null));
@@ -500,7 +500,7 @@ createInterface({input: fs.createReadStream(null, {fd: 3})}).on("line", line => 
   sendResize();
 });
 // The trailing tab requests frames. Older bridges trim AUTH and respond with plain OK.
-s.on("connect", () => s.write("AUTH " + process.env.SOLBRAID_ENV_BRIDGE_TOKEN + "\\t\\n"));
+s.on("connect", () => s.write("AUTH " + process.env.GALIAIS_ENV_BRIDGE_TOKEN + "\\t\\n"));
 s.on("data", c => {
   if (!authed) {
     buf = Buffer.concat([buf, c]);
@@ -526,7 +526,7 @@ s.on("close", () => process.exit(0));
 s.on("error", e => { process.stderr.write(e.message + "\\n"); process.exit(1); });
 `;
         await fs.writeFile(clientFile, clientCode, {mode: 0o600});
-        env.SOLBRAID_ENV_BRIDGE_TOKEN = String(linuxBridgeToken);
+        env.GALIAIS_ENV_BRIDGE_TOKEN = String(linuxBridgeToken);
         argv = [process.execPath, clientFile];
         commandStr = `${quote(process.execPath)} ${quote(clientFile)}`;
       } else if (cli) {
@@ -537,7 +537,7 @@ s.on("error", e => { process.stderr.write(e.message + "\\n"); process.exit(1); }
         const userRc = path.join(home, ".bashrc");
         const rcBody = [
           `[ -f ${quote(userRc)} ] && . ${quote(userRc)}`,
-          `[ "\${_SOLBRAID_PROFILE_PID:-}" != "$$" ] && [ -f ${quote(profileFile)} ] && . ${quote(profileFile)}`,
+          `[ "\${_GALIAIS_PROFILE_PID:-}" != "$$" ] && [ -f ${quote(profileFile)} ] && . ${quote(profileFile)}`,
           `shopt -s checkwinsize 2>/dev/null || true`,
           `[ -z "\${PS1:-}" ] && export PS1='\\u@\\h:\\w\\$ '`,
         ].join("\n") + "\n";

@@ -1,5 +1,8 @@
 package com.galiais.agent.ui.ds
 
+import com.galiais.sol.SolTokens as Tokens
+import com.galiais.sol.SolViewport
+import com.galiais.sol.solViewport
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
@@ -37,10 +40,10 @@ enum class SolSize(
     val iconSize: Dp,
     val contentGap: Dp,
 ) {
-    Xs(minHeight = 26.dp, horizontalPadding = 8.dp, verticalPadding = 3.dp, iconSize = 12.dp, contentGap = 4.dp),
-    Sm(minHeight = 30.dp, horizontalPadding = 10.dp, verticalPadding = 4.5.dp, iconSize = 13.5.dp, contentGap = 5.dp),
-    Md(minHeight = 36.dp, horizontalPadding = 13.dp, verticalPadding = 6.5.dp, iconSize = 15.dp, contentGap = 6.dp),
-    Lg(minHeight = 42.dp, horizontalPadding = 16.dp, verticalPadding = 9.dp, iconSize = 17.dp, contentGap = 7.dp),
+    Xs(minHeight = Tokens.TOUCH_XS.dp, horizontalPadding = 8.dp, verticalPadding = 3.dp, iconSize = 12.dp, contentGap = 4.dp),
+    Sm(minHeight = Tokens.TOUCH_SM.dp, horizontalPadding = 10.dp, verticalPadding = 4.5.dp, iconSize = 13.5.dp, contentGap = 5.dp),
+    Md(minHeight = Tokens.TOUCH_MD.dp, horizontalPadding = 13.dp, verticalPadding = 6.5.dp, iconSize = 15.dp, contentGap = 6.dp),
+    Lg(minHeight = Tokens.TOUCH_LG.dp, horizontalPadding = 16.dp, verticalPadding = 9.dp, iconSize = 17.dp, contentGap = 7.dp),
 }
 
 /** 按钮/交互芯片变体矩阵（对标 shadcn/ui CVA 变体体系）。 */
@@ -66,34 +69,36 @@ internal fun GaliaisColors.solFieldIdleFill(): Color =
 
 /** 统一间距标尺（组件内配合 `D.space(...)` 联动用户密度配置）。 */
 object SolSpacing {
-    val Xxs: Dp = 4.dp
-    val Xs: Dp = 6.dp
-    val Sm: Dp = 8.dp
-    val Md: Dp = 12.dp
-    val Lg: Dp = 16.dp
-    val Xl: Dp = 24.dp
+    val Xxs: Dp = Tokens.SPACE_XXS.dp
+    val Xs: Dp = Tokens.SPACE_XS.dp
+    val Sm: Dp = Tokens.SPACE_SM.dp
+    val Md: Dp = Tokens.SPACE_MD.dp
+    val Lg: Dp = Tokens.SPACE_LG.dp
+    val Xl: Dp = Tokens.SPACE_XL.dp
 }
 
 object SolFeedbackSpec {
-    const val CopyConfirmationMs = 1_500L
+    const val CopyConfirmationMs = Tokens.MOTION_COPY.toLong()
 }
 
 object SolLayoutSpec {
     val PageGutter = SolSpacing.Lg
     val RowGap = 10.dp
     val RowPadding = 14.dp
-    val DetailMaxWidth = 720.dp
-    val WideBreakpoint = 600.dp
-    val ExpandedBreakpoint = 840.dp
+    val DetailMaxWidth = Tokens.WIDTH_DETAIL.dp
+    val WideBreakpoint = Tokens.WIDTH_WIDE.dp
+    val ExpandedBreakpoint = Tokens.WIDTH_EXPANDED.dp
     const val LargeFontScale = 1.3f
 
-    fun catalogColumns(width: Dp, fontScale: Float): Int {
-        val effectiveWidth = width / fontScale.coerceAtLeast(1f)
-        return when {
-            effectiveWidth >= ExpandedBreakpoint -> 3
-            effectiveWidth >= WideBreakpoint -> 2
-            else -> 1
-        }
+    val DesktopBreakpoint = Tokens.WIDTH_DESKTOP.dp
+    val UltraBreakpoint = Tokens.WIDTH_ULTRA.dp
+
+    fun catalogColumns(width: Dp, fontScale: Float): Int = when (solViewport(width.value, fontScale)) {
+        SolViewport.COMPACT -> 1
+        SolViewport.WIDE -> 2
+        SolViewport.EXPANDED -> 3
+        SolViewport.DESKTOP -> 4
+        SolViewport.ULTRA -> 5
     }
 }
 
@@ -102,14 +107,14 @@ object SolLayoutSpec {
  * 避免用 48dp 硬撑破坏紧凑布局与视觉层次）。
  */
 object SolTouchTargets {
-    val MicroHeight: Dp = 26.dp
-    val CompactMinHeight: Dp = 30.dp
-    val StandardMinHeight: Dp = 36.dp
-    val PrimaryMinHeight: Dp = 42.dp
+    val MicroHeight: Dp = Tokens.TOUCH_XS.dp
+    val CompactMinHeight: Dp = Tokens.TOUCH_SM.dp
+    val StandardMinHeight: Dp = Tokens.TOUCH_MD.dp
+    val PrimaryMinHeight: Dp = Tokens.TOUCH_LG.dp
     val MicroIconButtonSize: Dp = 28.dp
     val SmallIconButtonSize: Dp = 32.dp
     val IconButtonSize: Dp = 36.dp
-    val Accessible: Dp = 48.dp
+    val Accessible: Dp = Tokens.TOUCH_TARGET.dp
 }
 
 /** 全站基础交互控件单一规范标尺（确保输入 / 开关 / 复选 / 单选 / 滑块 / 浮层菜单 / 分段栏 / 选项网格零分裂）。 */
@@ -215,12 +220,12 @@ fun resolveSolPopoverSurfaceTokens(colors: GaliaisColors): SolPopoverSurfaceToke
 
 /** 统一动效标尺与曲线（吸收 beUI 四问框架与 `<300ms` 默认交互时长约束）。 */
 object SolMotionTokens {
-    const val PRESS_MS: Int = 110
-    const val MICRO_MS: Int = 150
-    const val TAB_CONTENT_MS: Int = 210
-    const val POPOVER_MS: Int = 180
-    const val EXPAND_MS: Int = 210
-    const val NAV_MS: Int = 260
+    const val PRESS_MS: Int = Tokens.MOTION_PRESS
+    const val MICRO_MS: Int = Tokens.MOTION_MICRO
+    const val TAB_CONTENT_MS: Int = Tokens.MOTION_TAB
+    const val POPOVER_MS: Int = Tokens.MOTION_POPOVER
+    const val EXPAND_MS: Int = Tokens.MOTION_EXPAND
+    const val NAV_MS: Int = Tokens.MOTION_NAV
 
     val EaseOut: CubicBezierEasing = GaliaisMotion.SnappyEaseOut
     val EaseInOut: CubicBezierEasing = CubicBezierEasing(0.4f, 0.0f, 0.2f, 1.0f)

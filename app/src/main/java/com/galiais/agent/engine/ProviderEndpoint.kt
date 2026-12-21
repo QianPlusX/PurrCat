@@ -162,10 +162,11 @@ fun CustomProvider.normalizedEndpoints(previous: CustomProvider? = null): Custom
         else -> normalizeProviderEndpoint(address, kind)
     }
     return copy(
-        baseUrl = if (customProtocolId.startsWith("plugin:") || unchanged(baseUrl, previous?.baseUrl)) validateProviderBaseUrl(baseUrl) else normalizeProviderEndpoint(baseUrl, protocol),
+        baseUrl = if (customProtocolId.startsWith("plugin:") || customProtocolId.startsWith(CUSTOM_PROTOCOL_PREFIX) || unchanged(baseUrl, previous?.baseUrl)) validateProviderBaseUrl(baseUrl) else normalizeProviderEndpoint(baseUrl, protocol),
         chatUrl = optional(chatUrl, ProviderProtocol.OPENAI_CHAT, previous?.chatUrl),
         responsesUrl = optional(responsesUrl, ProviderProtocol.OPENAI_RESPONSES, previous?.responsesUrl),
         anthropicUrl = optional(anthropicUrl, ProviderProtocol.ANTHROPIC_MESSAGES, previous?.anthropicUrl),
         geminiUrl = optional(geminiUrl, ProviderProtocol.GOOGLE_GEMINI, previous?.geminiUrl),
+        customProtocolEndpoints = customProtocolEndpoints.mapValues { (_, v) -> validateProviderBaseUrl(v) },
     )
 }

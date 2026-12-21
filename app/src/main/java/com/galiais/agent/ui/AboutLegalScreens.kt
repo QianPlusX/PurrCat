@@ -36,8 +36,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-internal const val SOLBRAID_REPO_URL = "https://github.com/GALIAIS/PurrCat"
-private const val SOLBRAID_LICENSE_URL = "$SOLBRAID_REPO_URL/blob/main/LICENSE"
+internal const val GALIAIS_REPO_URL = "https://github.com/GALIAIS/PurrCat"
+private const val GALIAIS_LICENSE_URL = "$GALIAIS_REPO_URL/blob/main/LICENSE"
 
 internal fun openExternalBrowserUrl(context: Context, url: String) {
     try {
@@ -235,7 +235,7 @@ fun OpenSourceLicensesScreen(snackbar: SnackbarHostState? = null, onBack: () -> 
                     style = SolTextRole.Code.style(),
                     color = G.inkMuted,
                 )
-                SecondaryPillButton("查看许可证全文", onClick = { openExternalBrowserUrl(context, SOLBRAID_LICENSE_URL) })
+                SecondaryPillButton("查看许可证全文", onClick = { openExternalBrowserUrl(context, GALIAIS_LICENSE_URL) })
             }
         }
 

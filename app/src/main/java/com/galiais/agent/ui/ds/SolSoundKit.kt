@@ -20,9 +20,9 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Solbraid 扩展包 C（Part 2）：超轻量合成语义微音效系统（吸收 beUI `Sound Kit`）。
+ * Galiais 扩展包 C（Part 2）：超轻量合成语义微音效系统（吸收 beUI `Sound Kit`）。
  * - 零外部音频资源体积膨胀：全部微音通过正弦频率扫描 + 平滑淡入淡出包络实时合成（18–65ms）；
- * - 严格尊重用户静音偏好：[LocalSolSoundEnabled] 默认 `false`（opt-in 开关），开启后配合 `SolbraidHaptics` 异步短播。
+ * - 严格尊重用户静音偏好：[LocalSolSoundEnabled] 默认 `false`（opt-in 开关），开启后配合 `GaliaisHaptics` 异步短播。
  */
 
 enum class SolSoundCue(
@@ -122,16 +122,19 @@ private object SolSoundPlaybackEngine {
 }
 
 @Stable
-class SolSoundKit(private val enabledProvider: () -> Boolean) {
+class SolSoundKit(private val host: SolPlatformAdapter? = null, private val enabledProvider: () -> Boolean) {
     fun play(cue: SolSoundCue) {
         if (!enabledProvider()) return
-        SolSoundPlaybackEngine.enqueue(cue)
+        val adapter = host
+        if (adapter == null) SolSoundPlaybackEngine.enqueue(cue) else runCatching { adapter.sound(cue) }
     }
 }
 
 @Composable
 fun rememberSolSoundKit(): SolSoundKit {
     val enabled = rememberUpdatedState(LocalSolSoundEnabled.current)
+    val host = LocalSolPlatform.current
+    if (host != null) return remember(host) { SolSoundKit(host) { enabled.value } }
     val context = LocalContext.current.applicationContext
     return remember(context) {
         SolSoundKit {

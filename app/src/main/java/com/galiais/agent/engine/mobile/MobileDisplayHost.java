@@ -23,8 +23,9 @@ import java.io.InputStream;
 public final class MobileDisplayHost {
     private static final int WIDTH = 720, HEIGHT = 1280;
     // Android 14 起提供这些独立焦点标志，创建后还需核实系统实际授予的标志。
-    private static final int ISOLATED_FLAGS = (1 << 10) | (1 << 14) | (1 << 16);
-    private static final int REQUIRED_DISPLAY_FLAGS = (1 << 7) | (1 << 11) | (1 << 12);
+    public static final int ISOLATED_FLAGS = (1 << 10) | (1 << 14) | (1 << 16);
+    public static final int REQUIRED_DISPLAY_FLAGS = (1 << 7) | (1 << 11) | (1 << 12);
+    private static final int DISPLAY_IME_POLICY_HIDE = 2;
 
     public static void main(String[] args) throws Exception {
         if (args.length != 1 || !(Process.myUid() == 0 || Process.myUid() == 2000)) throw new IllegalStateException("需要 Root 或 Shizuku");
@@ -48,6 +49,20 @@ public final class MobileDisplayHost {
         int flags = ISOLATED_FLAGS | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
                 | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY | (1 << 8);
         return manager.createVirtualDisplay(BuildConfig.APP_NAME, WIDTH, HEIGHT, 240, reader.getSurface(), flags);
+    }
+
+    // Own focus does not isolate the IME. Android otherwise routes editor requests to display 0.
+    // These system APIs are accessible to the shell/root display host, not the UI process.
+    public static void isolateIme(int displayId) throws ReflectiveOperationException {
+        if (displayId <= 0) throw new IllegalStateException("系统未分配独立副屏");
+        Object wm = Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService").invoke(null);
+        Class<?> api = Class.forName("android.view.IWindowManager");
+        api.getMethod("setDisplayImePolicy", int.class, int.class)
+                .invoke(wm, displayId, DISPLAY_IME_POLICY_HIDE);
+        int policy = (int) api.getMethod("getDisplayImePolicy", int.class).invoke(wm, displayId);
+        if (policy != DISPLAY_IME_POLICY_HIDE)
+            throw new IllegalStateException("系统未隔离副屏输入法");
     }
 
     private static void serve(InputStream input, DataOutputStream output) throws Exception {
@@ -75,7 +90,9 @@ public final class MobileDisplayHost {
             try {
                 if ((display.getDisplay().getFlags() & REQUIRED_DISPLAY_FLAGS) != REQUIRED_DISPLAY_FLAGS)
                     throw new IllegalStateException("系统未提供独立输入焦点");
-                output.writeInt(display.getDisplay().getDisplayId());
+                int displayId = display.getDisplay().getDisplayId();
+                isolateIme(displayId);
+                output.writeInt(displayId);
                 output.flush();
                 while (input.read() == 'S') {
                     Bitmap screenshot;

@@ -7,6 +7,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlanProgressTest {
+    @Test fun generatedTitlesAreHiddenWithoutDroppingRealPlanNotes() {
+        for (title in listOf(null, "", "执行步骤", " Antigravity 执行步骤 ", "Claude Code 执行步骤", "Pi 执行步骤")) {
+            assertNull(com.galiais.agent.ui.visiblePlanExplanation(title))
+        }
+        for (note in listOf("请先核对执行步骤", "Antigravity 执行步骤有变", "优先修复旧会话")) {
+            assertEquals(note, com.galiais.agent.ui.visiblePlanExplanation(note))
+        }
+    }
+
     @Test fun providerSnapshotsKeepOrderAndNormalizeAllDisplayedStates() {
         for (label in listOf("step", "content", "title")) {
             val entries = JSONArray().put(JSONObject().put(label, "Inspect").put("status", "finished"))

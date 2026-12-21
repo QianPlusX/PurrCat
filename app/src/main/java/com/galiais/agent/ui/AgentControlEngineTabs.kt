@@ -18,6 +18,8 @@ internal fun LazyListScope.injectionsControlTabItems(
         "codex" -> codexInjectionsItems(draft.codex) { onChange(draft.copy(codex = it)) }
         "claude" -> claudeInjectionsItems(draft.claude) { onChange(draft.copy(claude = it)) }
         "antigravity" -> agyInjectionsItems(draft.agy) { onChange(draft.copy(agy = it)) }
+        "opencode2" -> item(key = "opencode-inj") { OpenCodeInjectionsSection() }
+        "omp" -> item(key = "omp-inj") { OmpInjectionsSection() }
         else -> item(key = "pi-inj") { PiInjectionsSection() }
     }
 }
@@ -209,7 +211,7 @@ private fun LazyListScope.agyInjectionsItems(
         CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Antigravity CLI / ACP 原生开关", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
-            Text("直接控制 agy 二进制内置定制化、斜杠命令、遥测、LaTeX、ripgrep 与 ACP _meta 扩展字段。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            Text("控制 agy 内置开关、遥测、LaTeX、ripgrep 与 ACP _meta 字段", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             TriStateControlRow("加载默认配置和技能", "关闭后跳过 agy 内置技能和自定义配置", draft.includeDefaultCustomizations) { onChange(draft.copy(includeDefaultCustomizations = it)) }
             Hairline()
             TriStateControlRow("禁用斜杠命令提示", "在 Stream-JSON 模式下省略斜杠命令说明", draft.disableSlashCommands) { onChange(draft.copy(disableSlashCommands = it)) }
@@ -252,8 +254,35 @@ private fun PiInjectionsSection() {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Pi 原生配置", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
             Text(
-                "可在「配置文件与高级设置」中编辑 Pi 的 SYSTEM.md、APPEND_SYSTEM.md、settings.json、models.json 和扩展脚本。" +
-                    "Pi 也支持提示词改写、工具限制、请求参数和启动环境变量。",
+                "在「配置文件与高级设置」编辑 SYSTEM.md、settings.json、models.json 与扩展；支持提示词、工具白名单、请求参数与环境变量。",
+                style = SolTheme.typography.bodySmall,
+                color = G.inkMuted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OpenCodeInjectionsSection() {
+    CrispCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("OpenCode 原生配置", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+            Text(
+                "在「配置文件」编辑 opencode.json、AGENTS.md 与插件；补充指令注入会话规则文件，自定义服务商支持请求改写。",
+                style = SolTheme.typography.bodySmall,
+                color = G.inkMuted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OmpInjectionsSection() {
+    CrispCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("OMP (Oh-My-Pi) 原生配置", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+            Text(
+                "在「配置文件」编辑 config.yml、models.yml、mcp.json 与扩展；补充指令通过 --append-system-prompt 注入。",
                 style = SolTheme.typography.bodySmall,
                 color = G.inkMuted,
             )
@@ -272,7 +301,7 @@ internal fun LazyListScope.toolsControlTabItems(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("内置与 MCP 工具管控策略", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
             Text(
-                "可按工具名允许或屏蔽调用，也可禁用全部工具。支持 mcp__foo__* 和 *_search 等通配符。",
+                "按工具名允许、屏蔽或全禁用；支持 mcp__foo__* 等通配符",
                 style = SolTheme.typography.bodySmall,
                 color = G.inkMuted,
             )
@@ -328,7 +357,7 @@ internal fun LazyListScope.toolsControlTabItems(
             Hairline()
             SettingsToggleRow(
                 title = "禁用 $APP_NAME 动态跨 Agent 委派工具",
-                subtitle = "移除内置 galiais 委派 MCP / Codex dynamicTools，保持模型工具面纯净",
+                subtitle = "移除内置委派工具，仅保留模型原有工具集",
                 checked = draft.disableDynamicDelegationTools,
                 onCheckedChange = { onChange(draft.copy(disableDynamicDelegationTools = it)) },
             )
@@ -358,19 +387,19 @@ internal fun LazyListScope.wireControlTabItems(
             Text("请求转发与改写", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
             if (baseEngine == "antigravity") {
                 Text(
-                    "开启请求改写后，Antigravity 官方账号通过本地路由修改请求头和请求体。自定义服务商使用本地网关。",
+                    "开启后官方账号经本地路由改写请求头与请求体；自定义服务商走本地网关",
                     style = SolTheme.typography.bodySmall,
                     color = G.inkMuted,
                 )
             } else if (baseEngine == "codex" || baseEngine == "claude") {
                 SettingsToggleRow(
                     title = "官方账号也启用本地透明拦截",
-                    subtitle = "自定义服务商默认支持请求改写。开启后，官方账号也通过本机网关发送请求，可改写提示词、过滤工具、调整采样参数和记录请求。认证头仍发往官方服务。",
+                    subtitle = "开启后官方账号也经本机网关转发，支持提示词、工具与采样改写；认证头仍直发官方",
                     checked = draft.enableForOfficial,
                     onCheckedChange = { onChange(draft.copy(enableForOfficial = it)) },
                 )
             } else {
-                Text("自定义服务商流量经由本地网关自动应用下方采样与请求体覆写。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                Text("自定义服务商自动经本地网关应用下方覆写", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
         }
     }
@@ -420,7 +449,7 @@ internal fun LazyListScope.wireControlTabItems(
                 label = "设置请求头，每行填写 Name: Value",
                 value = draft.extraHeadersText,
                 onValueChange = { onChange(draft.copy(extraHeadersText = it)) },
-                placeholder = "x-custom-trace: solbraid",
+                placeholder = "x-custom-trace: galiais",
                 minLines = 2,
                 mono = true,
             )
@@ -464,10 +493,10 @@ internal fun LazyListScope.runtimeControlTabItems(
             Text("CLI 启动参数与进程环境变量接管", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
             Text(
                 when (baseEngine) {
-                    "codex" -> "设置 Codex 启动参数和环境变量，支持 -c key=val。修改后请重载。"
-                    "claude" -> "启动参数传给 Claude SDK，环境变量在会话初始化时应用。"
-                    "antigravity" -> "追加到 agy acp / stream-json 命令行并接管环境变量；修改后点击「重载生效」。"
-                    else -> "追加到 Agent 进程启动参数并接管环境变量；修改后点击「重载生效」。"
+                    "codex" -> "设置启动参数（支持 -c key=val）与环境变量，修改后需重载"
+                    "claude" -> "参数传给 Claude SDK，环境变量在会话初始化生效"
+                    "antigravity" -> "追加到 agy 启动参数并注入环境变量，修改后需重载"
+                    else -> "追加进程启动参数并注入环境变量，修改后需重载"
                 },
                 style = SolTheme.typography.bodySmall,
                 color = G.inkMuted,

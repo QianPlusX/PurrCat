@@ -1,14 +1,14 @@
-// Solbraid 零轮询 ADB USB 手机自动识别器（事件驱动 host:track-devices，零第三方依赖）
-// 插上运行 Solbraid 的手机后：自动建立 adb reverse tcp:<port> -> tcp:<port>，并广播唤醒手机端立即识别。
+// Galiais 零轮询 ADB USB 手机自动识别器（事件驱动 host:track-devices，零第三方依赖）
+// 插上运行 Galiais 的手机后：自动建立 adb reverse tcp:<port> -> tcp:<port>，并广播唤醒手机端立即识别。
 import fs from "node:fs";
 import os from "node:os";
 import net from "node:net";
 import path from "node:path";
 import {execFile} from "node:child_process";
 
-const SOLBRAID_PKG = "com.galiais.agent";
-const SOLBRAID_USB_ACTION = "com.galiais.agent.ACTION_PC_USB_ATTACHED";
-const SOLBRAID_USB_RECEIVER = "com.galiais.agent/.engine.UsbPcBridgeReceiver";
+const GALIAIS_PKG = "com.galiais.agent";
+const GALIAIS_USB_ACTION = "com.galiais.agent.ACTION_PC_USB_ATTACHED";
+const GALIAIS_USB_RECEIVER = "com.galiais.agent/.engine.UsbPcBridgeReceiver";
 
 export function parseAdbTrackPayload(payload) {
   const map = new Map();
@@ -192,12 +192,12 @@ export function createUsbPhoneWatcher({port, adbHost = "127.0.0.1", adbPort = 50
     if (!active() || !port) return;
     const model = await runShell(serial, "getprop ro.product.model", active);
     if (!active()) return;
-    const pmOut = await runShell(serial, "pm path " + SOLBRAID_PKG, active);
+    const pmOut = await runShell(serial, "pm path " + GALIAIS_PKG, active);
     if (!active()) return;
     const installed = pmOut.includes("package:");
     let running = false;
     if (installed) {
-      const pid = await runShell(serial, "pidof " + SOLBRAID_PKG, active);
+      const pid = await runShell(serial, "pidof " + GALIAIS_PKG, active);
       if (!active()) return;
       running = Boolean(pid);
     }
@@ -211,11 +211,11 @@ export function createUsbPhoneWatcher({port, adbHost = "127.0.0.1", adbPort = 50
       if (!active()) return;
     }
     if (running) {
-      await runShell(serial, "am broadcast -a " + SOLBRAID_USB_ACTION + " -n " + SOLBRAID_USB_RECEIVER + " >/dev/null 2>&1", active);
+      await runShell(serial, "am broadcast -a " + GALIAIS_USB_ACTION + " -n " + GALIAIS_USB_RECEIVER + " >/dev/null 2>&1", active);
       if (!active()) return;
     }
     const notify = !dev.reversed && (installed || running);
-    Object.assign(dev, {model, solbraidInstalled: installed, solbraidRunning: running, reversed: true, lastSyncedAt: Date.now()});
+    Object.assign(dev, {model, galiaisInstalled: installed, galiaisRunning: running, reversed: true, lastSyncedAt: Date.now()});
     if (notify) onDetected({...dev});
   }
 
@@ -239,8 +239,8 @@ export function createUsbPhoneWatcher({port, adbHost = "127.0.0.1", adbPort = 50
           serial,
           state,
           model: "",
-          solbraidInstalled: false,
-          solbraidRunning: false,
+          galiaisInstalled: false,
+          galiaisRunning: false,
           reversed: false,
           connectedAt: now,
           lastSyncedAt: 0,

@@ -8,8 +8,10 @@ import {promisify} from "node:util";
 import {fileURLToPath} from "node:url";
 
 const execFileAsync = promisify(execFile);
-import {PluginKernel, startPluginControlServer} from "../runtime/plugin-kernel.mjs";
-import {callHostControl} from "../runtime/solbraid-ctl-client.mjs";
+import {PluginKernel} from "../runtime/plugin-kernel.mjs";
+import {startPluginControlServer} from "../runtime/host-control-server.mjs";
+import {legacyName} from "../runtime/agent-migration.mjs";
+import {ACTION_TIMEOUT_MS, MOBILE_HOST_REPLY_MS, callHostControl} from "../runtime/galiais-ctl-client.mjs";
 import {
   buildSessionLink,
   parseSessionRef,
@@ -44,15 +46,15 @@ function testPackagingAndShellWrappers() {
     const full = path.join(ROOT, "runtime", script);
     execFileSync("sh", ["-n", full], {stdio: "pipe"});
     const src = fs.readFileSync(full, "utf8");
-    assert.ok(src.includes("solbraid-cli.mjs"), `${script} must install solbraid CLI wrapper`);
+    assert.ok(src.includes("galiais-cli.mjs"), `${script} must install galiais CLI wrapper`);
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "runtime", "components.json"), "utf8"));
-  assert.ok(manifest.runtimeFiles.includes("solbraid-ctl-client.mjs"), "components.json must register solbraid-ctl-client.mjs");
-  assert.ok(manifest.runtimeFiles.includes("solbraid-cli.mjs"), "components.json must register solbraid-cli.mjs");
+  assert.ok(manifest.runtimeFiles.includes("galiais-ctl-client.mjs"), "components.json must register galiais-ctl-client.mjs");
+  assert.ok(manifest.runtimeFiles.includes("galiais-cli.mjs"), "components.json must register galiais-cli.mjs");
 }
 
 async function testUnifiedControlBusCliAndInProcessHandlers() {
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-native-ctl-"));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-native-ctl-"));
   const runDir = path.join(tmpHome, ".galiais", "run");
   fs.mkdirSync(runDir, {recursive: true, mode: 0o700});
   const sockPath = path.join(runDir, "plugin-ctl.sock");
@@ -130,23 +132,27 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
 
   // Fake screenshot payload (1x1 transparent PNG base64)
   const tinyPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  const mobileCalls = [];
   const srv = await startPluginControlServer(kernel, {
     socketPath: sockPath,
     tokenFile,
     onDelegate,
     onHealth: async () => ({builtinMcpMode: "native", runningDelegations: 0}),
-    onMobileUse: async (action) => {
+    onMobileUse: async (action, params) => {
+      mobileCalls.push({action, params});
+      if (action === "host") return {ok: false, scope: "android", exitCode: 1};
+      if (action === "status") return {ready: true, runtimeMode: "proot", hostShell: {ready: false, uid: null}};
       if (action === "screenshot") return {width: 1, height: 1, _mcpImageBase64: tinyPngB64, _mcpMimeType: "image/png"};
       return {ready: true, backend: "root"};
     },
   });
 
-  const cliScript = path.join(ROOT, "runtime", "solbraid-cli.mjs");
+  const cliScript = path.join(ROOT, "runtime", "galiais-cli.mjs");
   const cliEnv = {
     ...process.env,
     HOME: tmpHome,
-    SOLBRAID_PLUGIN_CTL_SOCKET: sockPath,
-    SOLBRAID_PLUGIN_CTL_TOKEN_FILE: tokenFile,
+    GALIAIS_PLUGIN_CTL_SOCKET: sockPath,
+    GALIAIS_PLUGIN_CTL_TOKEN_FILE: tokenFile,
   };
   const runCli = async (args, extraEnv = {}) => {
     const {stdout} = await execFileAsync(process.execPath, [cliScript, ...args], {
@@ -157,10 +163,21 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
   };
 
   try {
+    await execFileAsync(process.execPath, ["--input-type=module", "-e",
+      "import {syncExtensions} from './extension-sync.mjs'; await syncExtensions({registry:{}});"],
+      {env: cliEnv, cwd: path.dirname(cliScript)});
+    const skill = fs.readFileSync(path.join(tmpHome, ".galiais/extensions/builtin-skills/native-ctl/SKILL.md"), "utf8");
+    const help = (await execFileAsync(process.execPath, [cliScript, "--help"], {env: cliEnv})).stdout;
+    for (const doc of [skill, help]) {
+      for (const entry of ["mobileStatus", "mobileHost", "hostShell", "galiais mobile host --json", "Root", "Shizuku", "Linux"]) {
+        assert.ok(doc.includes(entry), "missing host entry: " + entry);
+      }
+    }
+
     // 1. Native CLI health check
     const health = await runCli(["health"]);
     assert.equal(health.ok, true);
-    assert.equal(health.protocol, "solbraid-ctl-v2");
+    assert.equal(health.protocol, "galiais-ctl-v2");
     assert.equal(health.delegationSupported, true);
     assert.equal(health.builtinMcpMode, "native");
 
@@ -172,7 +189,7 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
 
     // 3. Remote session localOnly security enforcement
     const remoteBlocked = await callHostControl("mobileScreenshot", {}, {
-      env: {...cliEnv, SOLBRAID_REMOTE_SESSION: "1"},
+      env: {...cliEnv, GALIAIS_REMOTE_SESSION: "1"},
     });
     assert.equal(remoteBlocked.ok, false);
     assert.ok(remoteBlocked.error.includes("localOnly"));
@@ -204,18 +221,18 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
     // 6. Delegate disabled env guard: blocks creating/mutating delegations, but allows cross-session read-only list/status/wait
     let blockedExit = false;
     try {
-      await runCli(["delegate", "run", "--task", "forbidden"], {SOLBRAID_DELEGATE_DISABLED: "1"});
+      await runCli(["delegate", "run", "--task", "forbidden"], {GALIAIS_DELEGATE_DISABLED: "1"});
     } catch {
       blockedExit = true;
     }
-    assert.equal(blockedExit, true, "SOLBRAID_DELEGATE_DISABLED=1 must reject delegate run");
+    assert.equal(blockedExit, true, "GALIAIS_DELEGATE_DISABLED=1 must reject delegate run");
 
-    const disabledList = await runCli(["delegate", "list"], {SOLBRAID_DELEGATE_DISABLED: "1"});
-    assert.ok(Array.isArray(disabledList.jobs) && disabledList.jobs.length >= 2, "SOLBRAID_DELEGATE_DISABLED=1 must still allow delegate list");
-    const disabledStatus = await runCli(["delegate", "status", "--job", started.jobId], {SOLBRAID_DELEGATE_DISABLED: "1"});
-    assert.equal(disabledStatus.jobId, started.jobId, "SOLBRAID_DELEGATE_DISABLED=1 must still allow delegate status");
-    const disabledWait = await runCli(["delegate", "wait", "--job", started.jobId, "--timeout", "2"], {SOLBRAID_DELEGATE_DISABLED: "1"});
-    assert.equal(disabledWait.status, "completed", "SOLBRAID_DELEGATE_DISABLED=1 must still allow delegate wait");
+    const disabledList = await runCli(["delegate", "list"], {GALIAIS_DELEGATE_DISABLED: "1"});
+    assert.ok(Array.isArray(disabledList.jobs) && disabledList.jobs.length >= 2, "GALIAIS_DELEGATE_DISABLED=1 must still allow delegate list");
+    const disabledStatus = await runCli(["delegate", "status", "--job", started.jobId], {GALIAIS_DELEGATE_DISABLED: "1"});
+    assert.equal(disabledStatus.jobId, started.jobId, "GALIAIS_DELEGATE_DISABLED=1 must still allow delegate status");
+    const disabledWait = await runCli(["delegate", "wait", "--job", started.jobId, "--timeout", "2"], {GALIAIS_DELEGATE_DISABLED: "1"});
+    assert.equal(disabledWait.status, "completed", "GALIAIS_DELEGATE_DISABLED=1 must still allow delegate wait");
 
     // 7. In-process delegate MCP handler (used by Claude SDK type:"sdk", zero subprocesses!)
     const delHandler = createDelegateMcpHandler({
@@ -253,20 +270,75 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
     // 8. In-process plugin-mcp handler (compact mode & screenshot inlineImage=false)
     const compactHandler = createPluginControlMcpHandler({compact: true, env: cliEnv});
     const compactList = await compactHandler({jsonrpc: "2.0", id: 10, method: "tools/list", params: {}});
-    assert.deepEqual(compactList.result.tools.map(t => t.name).sort(), ["solbraid_ctl", "solbraid_host_health"]);
+    assert.deepEqual(compactList.result.tools.map(t => t.name).sort(), ["galiais_ctl", "galiais_host_health"]);
+    const invoke = (name, args, handler = compactHandler) => handler({
+      jsonrpc: "2.0", id: 12, method: "tools/call", params: {name, arguments: args},
+    });
+    assert.ok(MOBILE_HOST_REPLY_MS > 120_000 + 90_000);
+    assert.ok(ACTION_TIMEOUT_MS.mobileHost > MOBILE_HOST_REPLY_MS);
+    const previous = legacyName + "_ctl";
+    const healthCall = await invoke(previous, {action: "hostHealth"});
+    assert.equal(healthCall.result?.isError, false, JSON.stringify(healthCall));
+    assert.equal(JSON.parse(healthCall.result.content[0].text).protocol, health.protocol);
+    const state = await invoke(legacyName + "_mobile_status", {});
+    const status = JSON.parse(state.result.content[0].text);
+    assert.equal(status.hostShell.ready, false);
+    assert.equal(status.linuxRuntime.mode, "proot");
+    assert.equal(status.linuxRuntime.hubUid, process.getuid());
+    assert.equal(status.hostShell.uid, null);
+    const count = mobileCalls.length;
+    for (const name of [previous, "galiais_ctl"]) {
+      const call = await invoke(name, {action: "mobileHost", params: {operation: "shell", command: "id"}});
+      assert.equal(call.result.isError, true);
+      assert.equal(JSON.parse(call.result.content[0].text).exitCode, 1);
+      assert.match((await invoke(name, {action: "mobileHost", params: []})).error.message, /params/);
+      assert.match((await invoke(name, {})).error.message, /mobileStatus/);
+      for (const prefix of ["GALIAIS", legacyName.toUpperCase()]) {
+        const remote = createPluginControlMcpHandler({env: {...cliEnv, [prefix + "_REMOTE_SESSION"]: "1"}});
+        for (const args of [{action: "mobileHost"}, {action: "jobStart", params: {action: "mobileHost"}}]) {
+          const denied = await invoke(name, args, remote);
+          assert.match(denied.result.content[0].text, /localOnly/);
+        }
+      }
+    }
+    for (const name of ["constructor", "__proto__", previous + "x", "other_ctl"]) {
+      assert.match((await invoke(name, {})).error.message, /galiais_ctl/);
+    }
+    for (const action of ["mobileShell", "mobile_host", "mobileHst", "hostShell", "mobile.host", "androidRootShell"]) {
+      const invalid = await invoke(previous, {action});
+      assert.equal(invalid.result.isError, true);
+      assert.match(invalid.result.content[0].text, /mobileHost/);
+      assert.match(invalid.result.content[0].text, /galiais mobile host/);
+    }
+    assert.deepEqual(mobileCalls.slice(count), Array(2).fill({action: "host", params: {operation: "shell", command: "id"}}));
+    for (const args of [["mobile", "host"], ["call", "mobileHost"]]) {
+      await assert.rejects(runCli([...args, "--json", '{"operation":"shell","command":"id"}']),
+        e => e.code === 1 && JSON.parse(e.stdout).exitCode === 1);
+    }
+    const failedJob = await runCli(["job", "start", "mobileHost", "--json", '{"operation":"shell","command":"id"}']);
+    const failed = await runCli(["job", "wait", failedJob.jobId, "--timeout", "5"]);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.ok, false);
+    assert.equal(failed.data.exitCode, 1);
+    const actionsList = (await runCli(["actions"])).actions;
+    for (const expectedAction of ["mobileHost", "mobileObserve", "mobileBatch", "mobileSms", "mobileContacts", "mobilePhone", "mobileData"]) {
+      assert.ok(actionsList.includes(expectedAction), `galiais actions must include ${expectedAction}`);
+    }
+    await assert.rejects(runCli(["mobile", "shell"]), e => /galiais mobile host/.test(e.stdout));
+    await assert.rejects(runCli(["call", "mobileStatu"]), e => /mobileStatus/.test(e.stdout));
     const ctlCall = await compactHandler({
       jsonrpc: "2.0",
       id: 11,
       method: "tools/call",
-      params: {name: "solbraid_ctl", arguments: {action: "mobileScreenshot", inlineImage: false}},
+      params: {name: "galiais_ctl", arguments: {action: "mobileScreenshot", inlineImage: false}},
     });
     assert.equal(ctlCall.result.isError, false);
     assert.equal(ctlCall.result.content.length, 1, "inlineImage=false must return only text with imagePath");
     assert.ok(JSON.parse(ctlCall.result.content[0].text).imagePath);
 
-    // 9. Generic async job manager (solbraid job start/wait/status/list) & nested localOnly remote guard
+    // 9. Generic async job manager (galiais job start/wait/status/list) & nested localOnly remote guard
     const nestedBlocked = await callHostControl("jobStart", {action: "mobileScreenshot", params: {}}, {
-      env: {...cliEnv, SOLBRAID_REMOTE_SESSION: "1"},
+      env: {...cliEnv, GALIAIS_REMOTE_SESSION: "1"},
     });
     assert.equal(nestedBlocked.ok, false);
     assert.ok(nestedBlocked.error.includes("localOnly"));
@@ -276,7 +348,7 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
     const jobDone = await runCli(["job", "wait", "--job", jobStart.jobId, "--timeout", "5"]);
     assert.equal(jobDone.status, "completed");
     assert.equal(jobDone.ok, true);
-    assert.equal(jobDone.data.protocol, "solbraid-ctl-v2");
+    assert.equal(jobDone.data.protocol, "galiais-ctl-v2");
     const jobList = await runCli(["job", "list"]);
     assert.ok(jobList.jobs.some(j => j.jobId === jobStart.jobId));
   } finally {
@@ -287,11 +359,11 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
 }
 
 async function testSixSystemWideRefactorings() {
-  // 1. Gateway uses unified solbraid-ctl-client; self-build-apk.sh uses solbraid-cli.mjs
+  // 1. Gateway uses unified galiais-ctl-client; self-build-apk.sh uses galiais-cli.mjs
   const gwSrc = fs.readFileSync(path.join(ROOT, "runtime", "provider-gateway.mjs"), "utf8");
-  assert.ok(gwSrc.includes("./solbraid-ctl-client.mjs"), "provider-gateway.mjs must reuse solbraid-ctl-client.mjs");
+  assert.ok(gwSrc.includes("./galiais-ctl-client.mjs"), "provider-gateway.mjs must reuse galiais-ctl-client.mjs");
   const sbSrc = fs.readFileSync(path.join(ROOT, "runtime", "self-build-apk.sh"), "utf8");
-  assert.ok(sbSrc.includes("solbraid-cli.mjs"), "self-build-apk.sh must invoke solbraid-cli.mjs");
+  assert.ok(sbSrc.includes("galiais-cli.mjs"), "self-build-apk.sh must invoke galiais-cli.mjs");
   assert.ok(!sbSrc.includes("plugin-mcp.mjs"), "self-build-apk.sh must no longer invoke plugin-mcp.mjs");
 
   // 2. Zero-subprocess PATH lookup in toolchain-hub.mjs
@@ -301,7 +373,7 @@ async function testSixSystemWideRefactorings() {
   assert.equal(resolveExecutableInPath(process.execPath), process.execPath);
 
   // 3. pc-agent chunked streaming write_chunk + read_chunk roundtrip (1.2MB across 3 chunks)
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-chunk-test-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-chunk-test-"));
   try {
     const rawData = crypto.randomBytes(1200 * 1024);
     const expectedSha = crypto.createHash("sha256").update(rawData).digest("hex");
@@ -463,7 +535,7 @@ async function testNodeBrowserCdpPoolAndRichActions() {
         let result = {};
         if (msg.method === "Runtime.evaluate") {
           const expr = String(msg.params?.expression || "");
-          if (expr.includes("__solbraidRefs = refs")) {
+          if (expr.includes("__galiaisRefs = refs")) {
             result = {result: {value: {ok: true, title: "Mock Page", url: "https://example.test", count: 1, elements: [{ref: "e1", tag: "button", text: "Go", x: 120, y: 80}]}}};
           } else if (expr.includes("zeroBox")) {
             result = {result: {value: {ok: true, tag: "BUTTON", text: "Go", x: 120, y: 80, zeroBox: false}}};
@@ -519,7 +591,7 @@ async function testNodeBrowserCdpPoolAndRichActions() {
 }
 
 async function testFullAuditP0Regressions() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-p0-reg-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-p0-reg-"));
   try {
     // 1. safe-file-io: >4MB file checkpoint must NOT record existed=false (preventing permanent deletion on revert)
     const bigFile = path.join(tmpDir, "big.bin");
@@ -573,7 +645,7 @@ async function testFullAuditP0Regressions() {
     // 4. security-policy: HmacPolicyStore.read() fails closed without creating a key file
     const policyFile = path.join(tmpDir, "policy.json");
     const keyFile = path.join(tmpDir, "policy.key");
-    fs.writeFileSync(policyFile, JSON.stringify({format: "solbraid-hmac-v1", payload: "{\"allow\":true}", hmac: "0".repeat(64)}));
+    fs.writeFileSync(policyFile, JSON.stringify({format: "galiais-hmac-v1", payload: "{\"allow\":true}", hmac: "0".repeat(64)}));
     const policyStore = new HmacPolicyStore(policyFile, {keyPath: keyFile});
     const readRes = await policyStore.read();
     assert.equal(readRes.verified, false, "HmacPolicyStore.read() must fail closed when key is missing");
@@ -654,8 +726,8 @@ async function testFullAuditP0Regressions() {
       }
     }
 
-    // 7. solbraid-cli.mjs: delegate run --stdin accepts plain text; self-build --skip-tests forwards skipTests=true; delegate disable blocks job start
-    const cliPath = path.join(ROOT, "runtime", "solbraid-cli.mjs");
+    // 7. galiais-cli.mjs: delegate run --stdin accepts plain text; self-build --skip-tests forwards skipTests=true; delegate disable blocks job start
+    const cliPath = path.join(ROOT, "runtime", "galiais-cli.mjs");
     const runDir = path.join(tmpDir, "run");
     fs.mkdirSync(runDir, {recursive: true, mode: 0o700});
     const mockSock = path.join(runDir, "plugin-ctl.sock");
@@ -684,12 +756,12 @@ async function testFullAuditP0Regressions() {
       const baseCliEnv = {
         ...process.env,
         HOME: tmpDir,
-        SOLBRAID_PLUGIN_CTL_SOCKET: mockSock,
-        SOLBRAID_PLUGIN_CTL_TOKEN_FILE: tokenFile,
+        GALIAIS_PLUGIN_CTL_SOCKET: mockSock,
+        GALIAIS_PLUGIN_CTL_TOKEN_FILE: tokenFile,
       };
-      delete baseCliEnv.SOLBRAID_DELEGATE_DISABLED;
-      delete baseCliEnv.SOLBRAID_DELEGATE_TOKEN;
-      delete baseCliEnv.SOLBRAID_REMOTE_SESSION;
+      delete baseCliEnv.GALIAIS_DELEGATE_DISABLED;
+      delete baseCliEnv.GALIAIS_DELEGATE_TOKEN;
+      delete baseCliEnv.GALIAIS_REMOTE_SESSION;
 
       const runCliWithInput = (args, stdinText = null, extraEnv = {}) => new Promise((resolve, reject) => {
         const child = execFile(process.execPath, [cliPath, ...args], {
@@ -705,7 +777,7 @@ async function testFullAuditP0Regressions() {
       });
 
       await runCliWithInput(["delegate", "run", "--stdin"], "Plain text task with {braces} not JSON", {
-        SOLBRAID_DELEGATE_TOKEN: "dtok-1",
+        GALIAIS_DELEGATE_TOKEN: "dtok-1",
       });
       const delCall = seenCalls.at(-1);
       assert.equal(delCall.action, "delegateRun");
@@ -717,8 +789,11 @@ async function testFullAuditP0Regressions() {
       assert.equal(sbCall.action, "selfBuild");
       assert.equal(sbCall.params.skipTests, true, "--skip-tests must map to params.skipTests=true");
 
+      await runCliWithInput(["self-build", "build", "--target", "panel"]);
+      assert.equal(seenCalls.at(-1).params.target, "panel");
+
       await runCliWithInput(["job", "start", "--json", "{\"action\":\"delegateRun\",\"task\":\"via-job\"}"], null, {
-        SOLBRAID_DELEGATE_TOKEN: "dtok-2",
+        GALIAIS_DELEGATE_TOKEN: "dtok-2",
       });
       const jobCall = seenCalls.at(-1);
       assert.equal(jobCall.action, "jobStart");
@@ -728,21 +803,21 @@ async function testFullAuditP0Regressions() {
 
       await assert.rejects(
         () => runCliWithInput(["job", "start", "delegateRun", "--json", "{\"task\":\"blocked\"}"], null, {
-          SOLBRAID_DELEGATE_DISABLED: "1",
+          GALIAIS_DELEGATE_DISABLED: "1",
         }),
         err => /禁用|未开启|disabled/i.test(String(err.stderr || err.stdout || err.message)),
-        "SOLBRAID_DELEGATE_DISABLED=1 must block delegateRun even via job start",
+        "GALIAIS_DELEGATE_DISABLED=1 must block delegateRun even via job start",
       );
 
-      // Cross-session read-only commands must work even with SOLBRAID_DELEGATE_DISABLED=1, and --mine maps to onlyCurrentSession
-      await runCliWithInput(["delegate", "list"], null, {SOLBRAID_DELEGATE_DISABLED: "1"});
+      // Cross-session read-only commands must work even with GALIAIS_DELEGATE_DISABLED=1, and --mine maps to onlyCurrentSession
+      await runCliWithInput(["delegate", "list"], null, {GALIAIS_DELEGATE_DISABLED: "1"});
       const listAllCall = seenCalls.at(-1);
       assert.equal(listAllCall.action, "delegateList");
       assert.equal(listAllCall.params.onlyCurrentSession, undefined, "default delegate list must include all sessions");
 
       await runCliWithInput(["delegate", "list", "--mine", "--agent", "codex"], null, {
-        SOLBRAID_DELEGATE_DISABLED: "1",
-        SOLBRAID_DELEGATE_TOKEN: "dtok-mine",
+        GALIAIS_DELEGATE_DISABLED: "1",
+        GALIAIS_DELEGATE_TOKEN: "dtok-mine",
       });
       const listMineCall = seenCalls.at(-1);
       assert.equal(listMineCall.action, "delegateList");
@@ -750,7 +825,7 @@ async function testFullAuditP0Regressions() {
       assert.equal(listMineCall.params.agent, "codex");
 
       await runCliWithInput(["call", "delegateStatus", "--json", "{\"jobId\":\"del-cross\"}"], null, {
-        SOLBRAID_DELEGATE_DISABLED: "1",
+        GALIAIS_DELEGATE_DISABLED: "1",
       });
       assert.equal(seenCalls.at(-1).action, "delegateStatus");
 
@@ -778,7 +853,7 @@ async function testFullAuditP0Regressions() {
 async function testLargeSessionForkAndCrossSessionLinks() {
   // 1. Session link parsing, extraction & traversal defense
   const agyLink = buildSessionLink("antigravity", "683d13a7-04f6-4b05-ae95-921d661e9c46");
-  assert.equal(agyLink, "solbraid://session/antigravity/683d13a7-04f6-4b05-ae95-921d661e9c46");
+  assert.equal(agyLink, "galiais://session/antigravity/683d13a7-04f6-4b05-ae95-921d661e9c46");
   assert.deepEqual(parseSessionRef(`(${agyLink})。`), {
     engine: "antigravity",
     sessionId: "683d13a7-04f6-4b05-ae95-921d661e9c46",
@@ -788,10 +863,10 @@ async function testLargeSessionForkAndCrossSessionLinks() {
   assert.deepEqual(parseSessionRef("sb://s/agy/683d13a7"), {
     engine: "antigravity",
     sessionId: "683d13a7",
-    sessionLink: "solbraid://session/antigravity/683d13a7",
+    sessionLink: "galiais://session/antigravity/683d13a7",
     shortLink: "sb://s/agy/683d13a7",
   });
-  assert.equal(parseSessionRef("solbraid://session/antigravity/../secret"), null);
+  assert.equal(parseSessionRef("galiais://session/antigravity/../secret"), null);
   assert.equal(parseSessionRef("sb://s/agy/../secret"), null);
   const extracted = extractSessionLinks(`参考 ${agyLink} 与 sb://s/cx/codex-abc-123！`);
   assert.equal(extracted.length, 2);
@@ -799,7 +874,7 @@ async function testLargeSessionForkAndCrossSessionLinks() {
   assert.equal(extracted[1].sessionId, "codex-abc-123");
 
   // 2. Cross-engine list/read (Antigravity JSON + Codex JSONL + Claude JSONL) + real spawned agent-hub >10MB fork & chunked load
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-fork-link-"));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-fork-link-"));
   try {
     const agyDir = path.join(tmpHome, ".galiais", "agent-sessions", "antigravity");
     const codexDir = path.join(tmpHome, ".codex", "sessions", "2026", "12", "08");
@@ -865,7 +940,7 @@ async function testLargeSessionForkAndCrossSessionLinks() {
     const agyRow = listed.sessions.find(s => s.sessionId === bigSessionId);
     assert.equal(agyRow.title, "第一条用户消息：排查构建问题", "tail metadata scan must recover firstPromptPreview on >10MB JSON");
 
-    const codexRead = await readCrossEngineSession({home: tmpHome, ref: `solbraid://session/codex/${codexId}`});
+    const codexRead = await readCrossEngineSession({home: tmpHome, ref: `galiais://session/codex/${codexId}`});
     const agyShortRead = await readCrossEngineSession({home: tmpHome, ref: "sb://s/agy/11111111"});
     assert.equal(agyShortRead.ok, true, "short prefix link must resolve full UUID session");
     assert.equal(agyShortRead.sessionId, bigSessionId);
@@ -874,18 +949,18 @@ async function testLargeSessionForkAndCrossSessionLinks() {
     assert.equal(codexRead.ok, true);
     assert.equal(codexRead.totalMessages, 2, "Codex system wrappers must be filtered out");
     assert.equal(codexRead.messages[0].text, "请审计 Codex 耗电问题");
-    const codexWithThoughts = await readCrossEngineSession({home: tmpHome, ref: `solbraid://session/codex/${codexId}`, includeThoughts: true});
+    const codexWithThoughts = await readCrossEngineSession({home: tmpHome, ref: `galiais://session/codex/${codexId}`, includeThoughts: true});
     assert.equal(codexWithThoughts.totalMessages, 3);
 
-    const claudeRead = await readCrossEngineSession({home: tmpHome, ref: `solbraid://session/claude/${claudeId}`, includeTools: true});
+    const claudeRead = await readCrossEngineSession({home: tmpHome, ref: `galiais://session/claude/${claudeId}`, includeTools: true});
     assert.equal(claudeRead.ok, true);
     assert.equal(claudeRead.title, "Claude 架构评审");
     assert.ok(claudeRead.messages.some(m => m.role === "tool"));
     assert.ok(claudeRead.transcript.includes("架构边界清晰无泄漏"));
 
-    // Spawn real agent-hub.mjs and verify >10MB sessions/fork + unpaginated sessions/load + solbraid session CLI under SOLBRAID_DELEGATE_DISABLED=1
+    // Spawn real agent-hub.mjs and verify >10MB sessions/fork + unpaginated sessions/load + galiais session CLI under GALIAIS_DELEGATE_DISABLED=1
     const hubProc = spawn(process.execPath, [path.join(ROOT, "runtime", "agent-hub.mjs")], {
-      env: {...process.env, HOME: tmpHome},
+      env: {...process.env, HOME: tmpHome, GALIAIS_CODEX_REMOTE_ENDPOINT: "isolated-remote"},
       stdio: ["pipe", "pipe", "pipe"],
     });
     const pending = new Map();
@@ -927,6 +1002,12 @@ async function testLargeSessionForkAndCrossSessionLinks() {
 
     try {
       await hubCall("initialize", {home: tmpHome});
+      for (const engine of ["codex", "cx_sample"]) {
+        const check = await hubCall("hostControl/call", {engine, action: "hostHealth"});
+        assert.equal(check.result.ok, true);
+        await assert.rejects(hubCall("hostControl/call", {engine, action: "mobileStatus"}), /localOnly/);
+        await assert.rejects(hubCall("hostControl/call", {engine, action: "jobStart", params: {action: "mobileHost"}}), /localOnly/);
+      }
 
       // Fork the >10MB session — MUST NOT trigger "Agent Hub transport output limit exceeded"!
       const forkResp = await hubCall("sessions/fork", {agentId: "antigravity", sessionId: bigSessionId});
@@ -968,19 +1049,19 @@ async function testLargeSessionForkAndCrossSessionLinks() {
       assert.ok(loadFirst.result.transfer, "unpaginated >10MB sessions/load must return chunked transfer envelope");
       assert.ok(loadFirst.rawBytes < 2 * 1024 * 1024, "chunked load frame must stay well below 8MB MAXIMUM_FRAME");
 
-      // Read the forked >10MB session via real solbraid CLI even when SOLBRAID_DELEGATE_DISABLED=1
-      const cliPath = path.join(ROOT, "runtime", "solbraid-cli.mjs");
+      // Read the forked >10MB session via real galiais CLI even when GALIAIS_DELEGATE_DISABLED=1
+      const cliPath = path.join(ROOT, "runtime", "galiais-cli.mjs");
       const cliEnv = {
         ...process.env,
         HOME: tmpHome,
-        SOLBRAID_PLUGIN_CTL_SOCKET: path.join(tmpHome, ".galiais", "run", "plugin-ctl.sock"),
-        SOLBRAID_PLUGIN_CTL_TOKEN_FILE: path.join(tmpHome, ".galiais", "run", "plugin-ctl.token"),
-        SOLBRAID_DELEGATE_DISABLED: "1",
+        GALIAIS_PLUGIN_CTL_SOCKET: path.join(tmpHome, ".galiais", "run", "plugin-ctl.sock"),
+        GALIAIS_PLUGIN_CTL_TOKEN_FILE: path.join(tmpHome, ".galiais", "run", "plugin-ctl.token"),
+        GALIAIS_DELEGATE_DISABLED: "1",
       };
       const {stdout: listOut} = await execFileAsync(process.execPath, [cliPath, "session", "list", "--raw"], {env: cliEnv});
       const listJson = JSON.parse(listOut);
       assert.equal(listJson.ok, true);
-      assert.ok(listJson.sessions.some(s => s.sessionLink === forkedLink), "solbraid session list must expose forked sessionLink");
+      assert.ok(listJson.sessions.some(s => s.sessionLink === forkedLink), "galiais session list must expose forked sessionLink");
 
       const {stdout: readOut} = await execFileAsync(
         process.execPath,
@@ -1002,6 +1083,107 @@ async function testLargeSessionForkAndCrossSessionLinks() {
   }
 }
 
+async function testSessionTitleLockAndDriftPrevention() {
+  const {
+    adoptNativeTitleIntoRecord,
+    applyIncomingSessionTitleUpdate,
+    hasSettledSessionTitle,
+    sanitizeSessionTitle,
+    sessionTitle,
+  } = await import("../runtime/session-title-policy.mjs");
+
+  // 1. Brand-new Antigravity session accepts first AI session_info_update ONCE, then rejects all later drift
+  const agyRec = {
+    id: "agy-1",
+    agentId: "antigravity",
+    remoteSessionId: "rem-1",
+    title: null,
+    nativeTitle: null,
+    firstPromptPreview: "帮我移植 Codex App 浏览器",
+  };
+  assert.equal(hasSettledSessionTitle(agyRec), false);
+  const first = applyIncomingSessionTitleUpdate(
+    agyRec,
+    {sessionUpdate: "session_info_update", title: "移植 Codex App 浏览器"},
+    {isAgy: true},
+  );
+  assert.equal(first.changed, true);
+  assert.equal(first.title, "移植 Codex App 浏览器");
+  assert.equal(agyRec.nativeTitle, "移植 Codex App 浏览器");
+  assert.equal(hasSettledSessionTitle(agyRec), true);
+
+  // Turn 2 session_info_update (title-only) is dropped completely and never mutates record
+  const second = applyIncomingSessionTitleUpdate(
+    agyRec,
+    {sessionUpdate: "session_info_update", title: "把 Linux 环境时区对齐本机"},
+    {isAgy: true},
+  );
+  assert.equal(second.changed, false);
+  assert.equal(second.forwardUpdate, null);
+  assert.equal(sessionTitle(agyRec), "移植 Codex App 浏览器");
+
+  // Turn 3 session_info_update with preview strips title/name but preserves preview
+  const third = applyIncomingSessionTitleUpdate(
+    agyRec,
+    {sessionUpdate: "session_info_update", title: "多子代理代码审查", preview: "最新预览"},
+    {isAgy: true},
+  );
+  assert.equal(third.changed, false);
+  assert.equal(third.forwardUpdate?.title, undefined);
+  assert.equal(third.forwardUpdate?.preview, "最新预览");
+  assert.equal(sessionTitle(agyRec), "移植 Codex App 浏览器");
+
+  // sessions/syncAcp adoptNativeTitleIntoRecord must NOT overwrite already settled nativeTitle
+  assert.equal(adoptNativeTitleIntoRecord(agyRec, "rem-1", "同步覆盖的漂移标题"), false);
+  assert.equal(sessionTitle(agyRec), "移植 Codex App 浏览器");
+
+  // 2. Non-Agy Turn-1 preview title upgrades ONCE to first AI title, then locks permanently
+  const ocRec = {
+    id: "oc-1",
+    agentId: "opencode",
+    remoteSessionId: "oc-rem-1",
+    title: "帮我排查构建问题",
+    firstPromptPreview: "帮我排查构建问题",
+    titleSource: "preview",
+  };
+  assert.equal(hasSettledSessionTitle(ocRec), false);
+  const ocFirst = applyIncomingSessionTitleUpdate(
+    ocRec,
+    {sessionUpdate: "session_info_update", title: "排查构建问题"},
+    {isAgy: false},
+  );
+  assert.equal(ocFirst.changed, true);
+  assert.equal(sessionTitle(ocRec), "排查构建问题");
+  assert.equal(hasSettledSessionTitle(ocRec), true);
+  const ocSecond = applyIncomingSessionTitleUpdate(
+    ocRec,
+    {sessionUpdate: "session_title_update", title: "后续自动改名"},
+    {isAgy: false},
+  );
+  assert.equal(ocSecond.changed, false);
+  assert.equal(ocSecond.forwardUpdate, null);
+  assert.equal(sessionTitle(ocRec), "排查构建问题");
+
+  // Explicit user rename ALWAYS succeeds & stays locked
+  const renamed = applyIncomingSessionTitleUpdate(
+    ocRec,
+    {sessionUpdate: "session_title_update", title: "手动固定标题", explicit: true},
+    {isAgy: false},
+  );
+  assert.equal(renamed.changed, true);
+  assert.equal(ocRec.titleLocked, true);
+  assert.equal(sessionTitle(ocRec), "手动固定标题");
+
+  // Sanitization strips ambient browser context & bridge prefix
+  assert.equal(sanitizeSessionTitle("真正标题\n<in-app-browser-context>url: x</in-app-browser-context>"), "真正标题");
+  assert.equal(sanitizeSessionTitle("[以下为此会话此前的对话上下文，请自然承接]"), "");
+
+  // Pi driver must not turn extension UI `setTitle` into `session_title_update`
+  const piSrc = fs.readFileSync(path.join(ROOT, "runtime", "pi-rpc-driver.mjs"), "utf8");
+  assert.ok(piSrc.includes('sessionUpdate: "session_title_update", title: evt.name.trim(), explicit: true'));
+  assert.ok(!piSrc.includes('if (method === "setTitle" && req.title)'));
+}
+
 async function main() {
   testPackagingAndShellWrappers();
   await testUnifiedControlBusCliAndInProcessHandlers();
@@ -1009,6 +1191,7 @@ async function main() {
   await testNodeBrowserCdpPoolAndRichActions();
   await testFullAuditP0Regressions();
   await testLargeSessionForkAndCrossSessionLinks();
+  await testSessionTitleLockAndDriftPrevention();
   console.log("NATIVE_CTL_TESTS_PASSED");
 }
 

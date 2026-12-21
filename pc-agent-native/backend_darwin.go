@@ -82,7 +82,7 @@ func handle(_ req: [String: Any]) -> [String: Any] {
         return ["ok": true, "appName": names, "secureInput": IsSecureEventInputEnabled() || (subrole as? String) == "AXSecureTextField"]
     }
     if (op == "mouse" || op == "type") && !AXIsProcessTrusted() {
-        return ["ok": false, "error": "macOS 辅助功能未授权，请在 系统设置 → 隐私与安全性 → 辅助功能 中授权 solbraid-desktop"]
+        return ["ok": false, "error": "macOS 辅助功能未授权，请在 系统设置 → 隐私与安全性 → 辅助功能 中授权 galiais-desktop"]
     }
     if op == "mouse" {
         let act = ((req["action"] as? String) ?? "click").lowercased()
@@ -208,11 +208,11 @@ func (b *darwinBackend) callSwiftHelper(payload map[string]any) (map[string]any,
 	}
 	if b.cmd == nil {
 		home, _ := os.UserHomeDir()
-		binDir := filepath.Join(home, ".solbraid-pc-agent", "bin")
+		binDir := filepath.Join(home, ".galiais-pc-agent", "bin")
 		_ = os.MkdirAll(binDir, 0o700)
 		sum := sha256.Sum256([]byte(macSwiftHelperSource))
 		tag := hex.EncodeToString(sum[:6])
-		binPath := filepath.Join(binDir, "solbraid-mac-helper-"+tag)
+		binPath := filepath.Join(binDir, "galiais-mac-helper-"+tag)
 		if _, err := os.Stat(binPath); err != nil {
 			swiftc, errLook := exec.LookPath("swiftc")
 			if errLook != nil {
@@ -283,7 +283,7 @@ func (b *darwinBackend) callSwiftHelper(payload map[string]any) (map[string]any,
 }
 
 func (b *darwinBackend) CaptureScreen(params map[string]any) (*ScreenCaptureResult, error) {
-	tmp := filepath.Join(os.TempDir(), "solbraid-mac-"+randomHex(6)+".jpg")
+	tmp := filepath.Join(os.TempDir(), "galiais-mac-"+randomHex(6)+".jpg")
 	defer os.Remove(tmp)
 	args := []string{"-x", "-t", "jpg"}
 	if m := paramInt(params, "monitor", -2); m >= 0 {

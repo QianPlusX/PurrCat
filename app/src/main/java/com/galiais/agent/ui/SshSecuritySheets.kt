@@ -188,20 +188,8 @@ fun SshQuickExecSheet(
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("远端快捷命令 · ${host.name}", style = SolTheme.typography.titleMedium, color = G.ink)
+            Text("远端命令执行 · ${host.name}", style = SolTheme.typography.titleMedium, color = G.ink)
             Text("${host.user}@${host.host}:${host.port}" + if (host.defaultPath.isNotBlank()) " · ${host.defaultPath}" else "", fontFamily = Mono, style = SolTheme.typography.labelSmall, color = G.inkMuted)
-            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(
-                    "系统负载" to "uname -a && uptime && free -h",
-                    "磁盘空间" to "df -h",
-                    "监听端口" to "ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null",
-                    "Docker" to "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'",
-                    "GPU" to "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv",
-                    "进程 Top" to "ps aux --sort=-%mem | head -n 15",
-                ).forEach { (label, cmd) ->
-                    CompactActionButton(text = label, tonal = true, onClick = { execute(cmd) })
-                }
-            }
             androidx.compose.foundation.layout.Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

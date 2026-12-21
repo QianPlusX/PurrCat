@@ -307,7 +307,7 @@ data class GaliaisDesign(
 
 val LocalGaliaisColors = staticCompositionLocalOf { galiaisColors(ThemeConfig.DEFAULT, false) }
 val LocalDesign = staticCompositionLocalOf { designOf(ThemeConfig.DEFAULT, false) }
-val LocalRenderPrefs = staticCompositionLocalOf { com.galiais.agent.engine.SettingsState() }
+val LocalRenderPrefs = androidx.compose.runtime.compositionLocalOf { com.galiais.agent.engine.SettingsState() }
 /** 当前页面底部固定栏（底栏 / 聊天输入栏）占位高度，供全局插件悬浮层自动避让；使用 dynamic CompositionLocal 避免切页整树重组。 */
 val LocalBottomChromeInset = androidx.compose.runtime.compositionLocalOf { 0.dp }
 /** 悬浮式底栏遮挡高度（列表底边距与 FAB 按需叠加，使内容无缝穿透滚动至透明悬浮底栏下方）。 */
@@ -607,7 +607,7 @@ fun galiaisColors(config: ThemeConfig, dark: Boolean): GaliaisColors {
             if (lum in 0.03..0.28) exact else ColorEngine.tone(lch.h, lch.c, 45.0)
         }
         val accentBg = if (dark) n.surface else n.canvas
-        accent = ColorEngine.ensureTextContrast(rawAccent, accentBg, minRatio = 3.15, preferDarker = !dark)
+        accent = ColorEngine.ensureTextContrast(rawAccent, accentBg, minRatio = 4.5, preferDarker = !dark)
         val darkContainerTone = when (config.darkTone) {
             "amoled" -> 19.0
             "dim" -> 28.0
@@ -640,6 +640,18 @@ fun galiaisColors(config: ThemeConfig, dark: Boolean): GaliaisColors {
         defaultLink = defaultLink,
     )
     val codeTones = resolveCodeSurfaceTones(code, accent, accentIsNeutral = config.accent == 0L)
+    val dangerColor = ColorEngine.ensureTextContrast(
+        if (dark) Color(0xFFF87171) else Color(0xFFC63636),
+        if (dark) n.surface else n.canvas,
+        minRatio = 4.5,
+        preferDarker = !dark,
+    )
+    val artifactColor = ColorEngine.ensureTextContrast(
+        if (dark) Color(0xFF818CF8) else Color(0xFF4F46E5),
+        if (dark) n.surface else n.canvas,
+        minRatio = 4.5,
+        preferDarker = !dark,
+    )
     return GaliaisColors(
         dark = dark,
         canvas = n.canvas, surface = n.surface, surfaceSubtle = n.subtle,
@@ -654,16 +666,16 @@ fun galiaisColors(config: ThemeConfig, dark: Boolean): GaliaisColors {
         userBubbleBorder = if (accentBubble) Color.Transparent else n.border,
         codex = f.codex, codexTint = f.codexTint, claude = f.claude, claudeTint = f.claudeTint,
         success = f.success, successTint = f.successTint, warning = f.warning, warningTint = f.warningTint,
-        danger = if (dark) Color(0xFFF87171) else Color(0xFFC63636),
+        danger = dangerColor,
         dangerTint = if (dark) Color(0xFF31181A) else Color(0xFFFDECEC),
-        onDanger = if (dark) Color(0xFF1A0B0B) else Color.White,
+        onDanger = readableOn(dangerColor),
         codeBg = code.bg, codeHeader = code.header, codeBorder = code.border, codeInk = codeTones.ink, codeMuted = codeTones.muted,
         diffAddedBg = f.diffAddedBg, diffAddedInk = f.diffAddedInk, diffRemovedBg = f.diffRemovedBg,
         diffRemovedInk = f.diffRemovedInk, diffHunkBg = f.diffHunkBg, diffHunkInk = f.diffHunkInk,
         onSuccess = readableOn(f.success),
         onWarning = readableOn(f.warning),
         onCodex = readableOn(f.codex),
-        artifact = if (dark) Color(0xFF818CF8) else Color(0xFF4F46E5),
+        artifact = artifactColor,
         artifactTint = if (dark) Color(0xFF1E2242) else Color(0xFFEEF2FF),
         chartSeries = if (dark) DarkChartSeries else LightChartSeries,
         link = inlineTokens.link,
@@ -762,6 +774,8 @@ object ThemeBackdropStore {
     }
 }
 
+internal fun clearThemeBackdropCache() = ThemeBackdropCache.clear()
+
 private object ThemeBackdropCache {
     // A count-only limit can retain dozens of full-resolution images after theme switches.
     private val cache = object : LruCache<String, ImageBitmap>(20 * 1024 * 1024) {
@@ -774,6 +788,7 @@ private object ThemeBackdropCache {
     }
 
     fun peek(key: String): ImageBitmap? = cache[key]
+    fun clear() { cache.evictAll() }
 
     fun evictCustom(name: String) {
         val safe = ThemeConfig.sanitizeCustomBackdropName(name)

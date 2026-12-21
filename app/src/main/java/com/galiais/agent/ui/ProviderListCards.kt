@@ -48,6 +48,12 @@ internal fun CustomProviderListCard(
     onToggleCodex: () -> Unit,
     onToggleClaude: () -> Unit,
     onToggleAgy: () -> Unit,
+    isPi: Boolean = false,
+    isOpenCode: Boolean = false,
+    isOmp: Boolean = false,
+    onTogglePi: (() -> Unit)? = null,
+    onToggleOpenCode: (() -> Unit)? = null,
+    onToggleOmp: (() -> Unit)? = null,
 ) {
     var menuOpen by remember(provider.id) { mutableStateOf(false) }
     val busy = busyAction != null
@@ -69,7 +75,7 @@ internal fun CustomProviderListCard(
         borderColor = when {
             !provider.enabled -> G.border
             hasWarning -> G.warning.copy(alpha = 0.42f)
-            isCodex || isClaude || isAgy -> G.borderStrong
+            isCodex || isClaude || isAgy || isPi || isOpenCode || isOmp -> G.borderStrong
             else -> G.border
         },
     ) {
@@ -273,14 +279,20 @@ internal fun CustomProviderListCard(
                 }
             }
 
-            // 4. 三引擎默认绑定条
+            // 4. 全引擎默认绑定条
             AgentRouteBindingRow(
                 isCodex = isCodex,
                 isClaude = isClaude,
                 isAgy = isAgy,
+                isPi = isPi,
+                isOpenCode = isOpenCode,
+                isOmp = isOmp,
                 onToggleCodex = onToggleCodex,
                 onToggleClaude = onToggleClaude,
                 onToggleAgy = onToggleAgy,
+                onTogglePi = onTogglePi,
+                onToggleOpenCode = onToggleOpenCode,
+                onToggleOmp = onToggleOmp,
             )
 
             // 5. 测试结果反馈条（支持一键关闭）
@@ -362,6 +374,12 @@ internal fun RoutingGroupListCard(
     onToggleCodex: () -> Unit,
     onToggleClaude: () -> Unit,
     onToggleAgy: () -> Unit,
+    isPi: Boolean = false,
+    isOpenCode: Boolean = false,
+    isOmp: Boolean = false,
+    onTogglePi: (() -> Unit)? = null,
+    onToggleOpenCode: (() -> Unit)? = null,
+    onToggleOmp: (() -> Unit)? = null,
 ) {
     var menuOpen by remember(group.id) { mutableStateOf(false) }
     CrispCard(padding = PaddingValues(0.dp)) {
@@ -435,9 +453,15 @@ internal fun RoutingGroupListCard(
                 isCodex = isCodex,
                 isClaude = isClaude,
                 isAgy = isAgy,
+                isPi = isPi,
+                isOpenCode = isOpenCode,
+                isOmp = isOmp,
                 onToggleCodex = onToggleCodex,
                 onToggleClaude = onToggleClaude,
                 onToggleAgy = onToggleAgy,
+                onTogglePi = onTogglePi,
+                onToggleOpenCode = onToggleOpenCode,
+                onToggleOmp = onToggleOmp,
             )
         }
     }

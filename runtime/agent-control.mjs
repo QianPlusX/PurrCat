@@ -1,3 +1,4 @@
+import {statePath, legacyName, legacyTitle} from "./agent-migration.mjs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -6,11 +7,11 @@ import {createHash, randomBytes} from "node:crypto";
 
 /**
  * 全 Agent 完整掌控覆盖引擎（Codex / Claude Code / Antigravity / Pi 及全部分身）：
- * - 统一持久化至 ~/.solbraid/agent-control-overrides.json（原子写、0600 权限、带 mtime 缓存）
+ * - 统一持久化至 ~/.galiais/agent-control-overrides.json（原子写、0600 权限、带 mtime 缓存）
  * - 三层协同打破 CLI 内置硬编码限制：
  *   1) 原生 CLI / SDK / App-Server / ACP 启动参数、环境变量与内置开关覆写
  *   2) 本地网关 & Antigravity CloudCode 线级系统提示词替换/追加/剥离/正则补丁、内置工具过滤、采样参数与深层 JSON 覆写
- *   3) 实时线级抓包快照（~/.solbraid/agent-wire-captures/<agentId>.json），让用户直观查看并一键接管 CLI 实际注入的提示词与工具列表
+ *   3) 实时线级抓包快照（~/.galiais/agent-wire-captures/<agentId>.json），让用户直观查看并一键接管 CLI 实际注入的提示词与工具列表
  */
 
 const BLOCKED_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -23,22 +24,24 @@ const VALID_CLAUDE_SOURCES = new Set(["user", "project", "local"]);
 const VALID_TOOL_CHOICE = new Set(["", "auto", "none", "required"]);
 const SENSITIVE_HEADER_RE = /^(?:authorization|x-api-key|api-key|x-goog-api-key|cookie|set-cookie|proxy-authorization)$/i;
 
-export const DEFAULT_SOLBRAID_ARTIFACTS_PROMPT = [
+export const DEFAULT_GALIAIS_ARTIFACTS_PROMPT = [
   "You are running inside PurrCat mobile workspace with an offline Artifact Studio renderer.",
   "When the user asks for an interactive app, UI mockup, dashboard, chart, diagram, SVG illustration, React widget, or formatted LaTeX document, wrap the complete deliverable in an <antArtifact> tag:",
   '<antArtifact identifier="short-kebab-id" type="MIME_TYPE" title="Descriptive Title">...complete self-contained content...</antArtifact>',
   "Supported MIME_TYPE values: text/html (offline single-file HTML/CSS/JS, zero external CDN links), image/svg+xml (clean standalone SVG with viewBox), application/vnd.ant.mermaid (Mermaid flowchart/sequence/state/class/er/pie/gantt/mindmap/xychart-beta), text/latex (complete LaTeX document or formula sheet), application/vnd.ant.react (self-contained JSX component), text/markdown, text/csv.",
   "Reuse the same identifier when revising an existing artifact so PurrCat tracks versions cleanly. For normal code edits in the repository, continue using file tools as usual.",
-  "Cross-session reading: when the user shares a PurrCat session link like sb://s/agy/<id> or solbraid://session/<engine>/<sessionId>, read that session's messages across any engine via Bash: `solbraid session read \"<link>\"` (supports `--tail N`, `--offset N --limit N`, `--query <kw>`, `--include-tools`), or list sessions via `solbraid session list`.",
+  "Cross-session reading: when the user shares a PurrCat session link like sb://s/agy/<id> or galiais://session/<engine>/<sessionId>, read that session's messages across any engine via Bash: `galiais session read \"<link>\"` (supports `--tail N`, `--offset N --limit N`, `--query <kw>`, `--include-tools`), or list sessions via `galiais session list`.",
 ].join("\n");
 
 export function resolveControlBaseEngine(agentId) {
   const id = String(agentId || "").trim();
   if (!id) return "unknown";
   if (id === "codex" || id.startsWith("cx_")) return "codex";
-  if (id === "claude" || id.startsWith("cc_")) return "claude";
+  if (id === "claude" || id.startsWith("cc_") || id.startsWith("cl_")) return "claude";
   if (id === "antigravity" || id.startsWith("ag_")) return "antigravity";
   if (id === "pi" || id.startsWith("pi_")) return "pi";
+  if (id === "opencode2" || id.startsWith("oc_")) return "opencode2";
+  if (id === "omp" || id.startsWith("omp_")) return "omp";
   return id;
 }
 
@@ -53,8 +56,8 @@ export function defaultAgentControlProfile() {
       developerInstructions: "",
       compactPrompt: "",
       planModeInstructions: "",
-      includeSolbraidArtifactsPrompt: true,
-      solbraidArtifactsPromptOverride: "",
+      includeGaliaisArtifactsPrompt: true,
+      galiaisArtifactsPromptOverride: "",
       stripBillingHeader: false,
       stripXmlBlocks: [],
       promptPatches: [],
@@ -280,8 +283,8 @@ export function normalizeAgentControlProfile(raw = {}) {
       developerInstructions: cleanStr(p.developerInstructions ?? "", 131072),
       compactPrompt: cleanStr(p.compactPrompt ?? "", 65536),
       planModeInstructions: cleanStr(p.planModeInstructions ?? "", 65536),
-      includeSolbraidArtifactsPrompt: p.includeSolbraidArtifactsPrompt !== false,
-      solbraidArtifactsPromptOverride: cleanStr(p.solbraidArtifactsPromptOverride ?? "", 65536),
+      includeGaliaisArtifactsPrompt: (p.includeGaliaisArtifactsPrompt ?? p["include" + legacyTitle + "ArtifactsPrompt"]) !== false,
+      galiaisArtifactsPromptOverride: cleanStr(p.galiaisArtifactsPromptOverride ?? p[legacyName + "ArtifactsPromptOverride"] ?? "", 65536),
       stripBillingHeader: Boolean(p.stripBillingHeader),
       stripXmlBlocks: cleanStrList(p.stripXmlBlocks, 64, 96),
       promptPatches: cleanPromptPatches(p.promptPatches),
@@ -378,12 +381,12 @@ export function normalizeAgentControlProfile(raw = {}) {
 const fileCache = new Map(); // filePath -> {mtimeMs, size, data}
 
 export function agentControlFilePath(home = process.env.HOME || os.homedir()) {
-  return path.join(home, ".solbraid", "agent-control-overrides.json");
+  return statePath(home, "agent-control-overrides.json");
 }
 
 export function agentWireCapturePath(agentId, home = process.env.HOME || os.homedir()) {
   const safe = String(agentId || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "unknown";
-  return path.join(home, ".solbraid", "agent-wire-captures", `${safe}.json`);
+  return path.join(statePath(home, "agent-wire-captures"), `${safe}.json`);
 }
 
 function readStoreFileSync(filePath) {
@@ -415,6 +418,57 @@ export function readAgentControlProfileSync(agentId, {home = process.env.HOME ||
     }
   }
   return defaultAgentControlProfile();
+}
+
+export function readProfileLaunchSync(id, {profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles"} = {}) {
+  if (!/^(cx|cc|cl|ag|pi|oc|omp)_[a-z0-9_-]{1,29}$/.test(id)) return null;
+  const root = path.join(profilesRoot, id);
+  const file = path.join(root, "profile.launch.json");
+  let instance;
+  try {
+    if (fs.realpathSync(file) !== file || !fs.lstatSync(file).isFile()) throw new Error("分身启动配置路径无效");
+    instance = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
+  if (instance.id !== id) throw new Error("分身启动配置不匹配");
+  return instance;
+}
+
+// Combine instance settings only at launch. The control editor must never persist this merged view.
+export function readLaunchControlSync(id, options = {}, instance = readProfileLaunchSync(id, options)) {
+  if (!instance) return readAgentControlProfileSync(id, options);
+  const store = readStoreFileSync(agentControlFilePath(options.home || process.env.HOME || os.homedir()));
+  const direct = store.agents[id];
+  const control = isPlainObject(direct) ? normalizeAgentControlProfile(direct) : defaultAgentControlProfile();
+  const base = store.agents[resolveControlBaseEngine(id)];
+  if (!isPlainObject(direct) && instance.copyConfig !== false && isPlainObject(base) && options.fallbackToBase !== false) {
+    const inherited = {...normalizeAgentControlProfile(base), captureEnabled:false};
+    if (instance.copySystemPrompt === false) inherited.prompt = defaultAgentControlProfile().prompt;
+    if (instance.copyEnvVars === false) {
+      inherited.runtime.extraEnv = {};
+      inherited.runtime.unsetEnv = [];
+    }
+    Object.assign(control,inherited);
+  }
+  const merged = control.enabled ? control : defaultAgentControlProfile();
+  const prefix = String(instance.systemPromptPrefix || "").trim();
+  const applyLaunchRuntime = /^(cx|cc|cl|pi|oc|omp)_/.test(id);
+  if (prefix) {
+    merged.prompt.developerInstructions = [prefix, merged.prompt.developerInstructions].filter(Boolean).join("\n\n");
+    merged.enabled = true;
+  }
+  if (applyLaunchRuntime) {
+    const env = instance.extraEnv || {};
+    const args = Array.isArray(instance.extraCliArgs) ? instance.extraCliArgs : [];
+    if (Object.keys(env).length || args.length) {
+      merged.runtime.extraEnv = {...merged.runtime.extraEnv, ...env};
+      merged.runtime.extraCliArgs = [...merged.runtime.extraCliArgs, ...args];
+      merged.enabled = true;
+    }
+  }
+  return normalizeAgentControlProfile(merged);
 }
 
 export function computeAgentControlFingerprint(profile) {
@@ -925,6 +979,12 @@ function tomlLiteralValue(v) {
 /** 为 Codex app-server 构造解除硬编码限制后的启动参数数组（支持沙箱、特性门控、config 键值与自定义 CLI 参数）。 */
 export function buildCodexLaunchArgs(baseArgs, profile) {
   const args = Array.isArray(baseArgs) ? [...baseArgs] : [];
+  // Codex rejects turn/settings/update without this flag, even on supported models.
+  const server = args.indexOf("app-server");
+  const configured = profile?.enabled && typeof profile.injections?.codexFeatures?.step_model_switching === "boolean";
+  if (server >= 0 && !configured && !args.some(arg => String(arg).startsWith("features.step_model_switching="))) {
+    args.splice(server, 0, "-c", "features.step_model_switching=true");
+  }
   if (!profile?.enabled) return args;
   const inj = profile.injections || {};
   const extra = [];
@@ -972,11 +1032,11 @@ export function buildCodexLaunchArgs(baseArgs, profile) {
   return args;
 }
 
-/** 拦截并按用户掌控策略增强 Codex app-server 的 thread/start、thread/resume、turn/start RPC 报文。 */
+/** 将用户配置应用到 Codex 线程和轮次。 */
 export function applyCodexRpcOverrides(msg, profile, {home = process.env.HOME || os.homedir(), gatewayEndpoint = null, agentId = "codex"} = {}) {
   if (!isPlainObject(msg) || !profile?.enabled) return msg;
   const method = String(msg.method || "");
-  if (method !== "thread/start" && method !== "thread/resume" && method !== "turn/start") return msg;
+  if (method !== "thread/start" && method !== "thread/resume" && method !== "turn/start" && method !== "thread/settings/update") return msg;
 
   const p = profile.prompt || {};
   const inj = profile.injections || {};
@@ -1047,8 +1107,8 @@ export function applyCodexRpcOverrides(msg, profile, {home = process.env.HOME ||
     return next;
   }
 
-  // turn/start：支持覆盖协作模式下的 developer_instructions（如自定义 Plan 模式指令）
-  if (method === "turn/start") {
+  // Native goals use thread settings for subsequent turns.
+  if (method === "turn/start" || method === "thread/settings/update") {
     if (p.planModeInstructions.trim() && isPlainObject(params.collaborationMode)) {
       const modeName = String(params.collaborationMode.mode || "").toLowerCase();
       if (modeName === "plan") {
@@ -1132,7 +1192,7 @@ export function readCapturedWireSnapshot(agentId, {home = process.env.HOME || os
 }
 
 export function gatewayRuntimeFilePath(home = process.env.HOME || os.homedir()) {
-  return path.join(home, ".solbraid", "gateway-runtime.json");
+  return path.join(home, ".galiais", "gateway-runtime.json");
 }
 
 export function writeGatewayRuntimeSync(endpoint, home = process.env.HOME || os.homedir()) {

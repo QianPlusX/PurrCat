@@ -1,5 +1,6 @@
 package com.galiais.agent
 
+import com.galiais.sol.SolAction
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.drawable.Icon
@@ -25,6 +26,7 @@ class RuntimeQuickTileService : TileService() {
 
     private var listenScope: CoroutineScope? = null
     private var collectJob: Job? = null
+    private var displayedRevision: Long? = null
 
     companion object {
         fun requestRefresh(context: Context) {
@@ -41,7 +43,6 @@ class RuntimeQuickTileService : TileService() {
             syncTileState(null)
             return
         }
-        syncTileState(app.runtime.snapshot.value)
         collectJob?.cancel()
         val scope = listenScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).also { listenScope = it }
         collectJob = scope.launch {
@@ -63,45 +64,33 @@ class RuntimeQuickTileService : TileService() {
         super.onClick()
         val app = applicationContext as? GaliaisApplication ?: return
         val snap = app.runtime.snapshot.value
-        when {
-            snap.busy -> Unit
-            snap.ready -> app.runtime.stop()
-            else -> app.runtime.start()
+        if (!snap.bound || snap.revision != displayedRevision) {
+            syncTileState(snap)
+            return
         }
-        syncTileState(app.runtime.snapshot.value)
+        val command = when (snap.surface.action) {
+            SolAction.STOP -> VmRuntimeService.STOP
+            SolAction.START -> VmRuntimeService.START
+            SolAction.WAIT -> return
+        }
+        val execute = Runnable { VmRuntimeService.surfaceAction(snap.revision, command) }
+        if (isLocked) unlockAndRun(execute) else execute.run()
     }
 
     private fun syncTileState(snap: RuntimeSnapshot?) {
         val tile = qsTile ?: return
-        val state = snap?.state ?: "stopped"
+        val label = getString(R.string.runtime_tile_label)
+        val status = snap?.takeIf { it.bound }?.surface?.label ?: "连接中"
         tile.icon = Icon.createWithResource(this, statusIcon())
-        tile.label = getString(R.string.runtime_tile_label)
-        when {
-            snap?.ready == true -> {
-                tile.state = Tile.STATE_ACTIVE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "运行中"
-                }
-            }
-            snap?.busy == true -> {
-                tile.state = Tile.STATE_UNAVAILABLE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = if (state == "stopping") "停止中" else "启动中"
-                }
-            }
-            state == "standby" -> {
-                tile.state = Tile.STATE_INACTIVE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "待命中"
-                }
-            }
-            else -> {
-                tile.state = Tile.STATE_INACTIVE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "已停止"
-                }
-            }
+        tile.label = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) label else "$label · $status"
+        tile.contentDescription = "$label · $status"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) tile.subtitle = status
+        tile.state = when (snap?.takeIf { it.bound }?.surface?.action) {
+            SolAction.STOP -> Tile.STATE_ACTIVE
+            SolAction.START -> Tile.STATE_INACTIVE
+            else -> Tile.STATE_UNAVAILABLE
         }
         tile.updateTile()
+        displayedRevision = snap?.takeIf { it.bound }?.revision
     }
 }

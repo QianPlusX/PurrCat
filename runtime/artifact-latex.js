@@ -1,4 +1,4 @@
-// Solbraid Offline LaTeX Compiler (Zero-CDN Math + Full Academic Document Engine)
+// Galiais Offline LaTeX Compiler (Zero-CDN Math + Full Academic Document Engine)
 (function (global) {
   "use strict";
 
@@ -490,5 +490,5 @@
     return `<div class="math-inline-stage"><span>${renderMath(stripped)}</span></div>`;
   }
 
-  global.SolbraidLatex = {renderMath: bounded(renderMath), renderMathBlock: bounded(renderMathBlock), renderDocument: bounded(renderDocument)};
+  global.GaliaisLatex = {renderMath: bounded(renderMath), renderMathBlock: bounded(renderMathBlock), renderDocument: bounded(renderDocument)};
 })(window);

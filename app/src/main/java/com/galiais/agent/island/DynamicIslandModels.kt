@@ -161,6 +161,7 @@ data class IslandApprovalAction(
     val engineId: String,
     val requestId: String,
     val allowOnceSupported: Boolean,
+    val surfaceId: String,
 )
 
 @Immutable
@@ -193,3 +194,11 @@ data class DynamicIslandState(
     val isUrgent: Boolean
         get() = phase == IslandPhase.APPROVAL || phase == IslandPhase.QUESTION || phase == IslandPhase.FAILED
 }
+
+internal fun DynamicIslandState.matchesTask(current: DynamicIslandState): Boolean =
+    !isPreview && !current.isPreview && conversationKey != null && conversationKey == current.conversationKey &&
+        phase == current.phase && current.isOngoing && if (approvalAction != null) {
+            approvalAction == current.approvalAction
+        } else {
+            current.approvalAction == null && startedAtMs == current.startedAtMs
+        }

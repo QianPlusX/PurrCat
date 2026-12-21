@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,10 +55,69 @@ internal fun isAcpMetaToolTitle(title: String): Boolean =
 
 internal data class HubTurnOutcome(val turnId: String?, val stopReason: String, val text: String)
 
+/** Merge one ACP `usage_update` while preserving prior fields when a context-only update omits them. */
+internal fun applyLiveUsageUpdate(prev: TokenUsage?, update: JSONObject, fallbackWindow: Long?): TokenUsage? {
+    val used = update.optLong("used", -1L)
+    val size = update.optLong("size", -1L).takeIf { it > 0L }
+    val turnMeta = update.optJSONObject("_meta")?.optJSONObject("antigravity")?.optJSONObject("turnUsage")
+    val hasTopLevel = update.has("inputTokens") || update.has("outputTokens") ||
+        update.has("cachedReadTokens") || update.has("cachedWriteTokens") || update.has("thoughtTokens")
+    val src = if (hasTopLevel) update else turnMeta
+    val hasBreakdown = src != null && (src.has("inputTokens") || src.has("outputTokens") ||
+        src.has("cachedReadTokens") || src.has("cachedWriteTokens") || src.has("thoughtTokens"))
+    if (used < 0L && size == null && !hasBreakdown) return prev
+    val rawIn = src?.optLong("inputTokens", 0L)?.coerceAtLeast(0L) ?: 0L
+    val cacheRead = src?.optLong("cachedReadTokens", 0L)?.coerceAtLeast(0L) ?: 0L
+    val cacheWrite = src?.optLong("cachedWriteTokens", 0L)?.coerceAtLeast(0L) ?: 0L
+    val outTok = src?.optLong("outputTokens", 0L)?.coerceAtLeast(0L) ?: 0L
+    val thoughtTok = src?.optLong("thoughtTokens", 0L)?.coerceAtLeast(0L) ?: 0L
+    val rawTotal = src?.optLong("totalTokens", 0L)?.coerceAtLeast(0L) ?: 0L
+    val cacheSum = cacheRead + cacheWrite
+    val exclusiveDefault = !hasTopLevel && turnMeta != null
+    val normalizedIn = when {
+        cacheSum <= 0L -> rawIn
+        rawIn > 0L && rawIn < cacheSum -> rawIn + cacheSum
+        rawTotal > 0L -> {
+            val diffExcl = minOf(kotlin.math.abs(rawTotal - (rawIn + cacheSum + outTok)), kotlin.math.abs(rawTotal - (rawIn + cacheSum + outTok + thoughtTok)))
+            val diffIncl = minOf(kotlin.math.abs(rawTotal - (rawIn + outTok)), kotlin.math.abs(rawTotal - (rawIn + outTok + thoughtTok)))
+            if (diffExcl < diffIncl) rawIn + cacheSum else if (diffIncl < diffExcl) rawIn else if (exclusiveDefault) rawIn + cacheSum else rawIn
+        }
+        exclusiveDefault -> rawIn + cacheSum
+        else -> rawIn.coerceAtLeast(cacheSum)
+    }
+    val resolvedIn = if (hasBreakdown) normalizedIn else (prev?.inputTokens ?: if (used >= 0L) used else 0L)
+    val resolvedCacheRead = if (hasBreakdown) cacheRead.coerceAtMost(resolvedIn) else (prev?.cachedInputTokens ?: 0L)
+    val resolvedCacheWrite = if (hasBreakdown) cacheWrite.coerceAtMost((resolvedIn - resolvedCacheRead).coerceAtLeast(0L)) else (prev?.cacheWriteTokens ?: 0L)
+    val fallbackTotal = if (hasBreakdown) (rawTotal.takeIf { it > 0L } ?: (normalizedIn + outTok)) else 0L
+    return TokenUsage(
+        totalTokens = if (used >= 0L) used else (prev?.totalTokens ?: fallbackTotal),
+        inputTokens = resolvedIn,
+        cachedInputTokens = resolvedCacheRead,
+        cacheWriteTokens = resolvedCacheWrite,
+        outputTokens = if (hasBreakdown) outTok else (prev?.outputTokens ?: 0L),
+        reasoningTokens = if (hasBreakdown) thoughtTok else (prev?.reasoningTokens ?: 0L),
+        contextWindow = size ?: prev?.contextWindow ?: fallbackWindow,
+        sessionTotalTokens = prev?.sessionTotalTokens,
+    )
+}
+
+/** Custom providers with explicit effort settings are authoritative; drop agent-reported tiers they never enabled. */
+private fun clampEffort(settings: AppSettings, providerId: String?, model: String?, effort: String?): String? {
+    val provider = settings.state.value.provider(providerId) ?: return effort
+    val modelId = model.orEmpty()
+    if (!provider.hasExplicitEfforts(modelId)) return effort
+    val allowed = provider.reasoningEffortsFor(modelId, extraCustomEfforts = settings.state.value.customReasoningEfforts)
+    return effort?.takeIf { it in allowed }
+}
+
 internal class HubTurnTracker {
     private val waiters = ConcurrentHashMap<ConversationKey, CompletableDeferred<HubTurnOutcome>>()
     private val acceptedMessageIds = ConcurrentHashMap<ConversationKey, String>()
     private val activeTurnIds = ConcurrentHashMap<ConversationKey, String>()
+    private val openTurnIds = HashMap<ConversationKey, LinkedHashSet<String>>()
+    private val turnUserMessageIds = HashMap<Pair<ConversationKey, String>, String>()
+    private val turnStartedAtMs = HashMap<Pair<ConversationKey, String>, Long>()
+    private val pendingSteerUserIds = HashMap<ConversationKey, String>()
     private val settledTurnIds = LinkedHashSet<Pair<ConversationKey, String>>()
 
     @Synchronized
@@ -74,14 +134,90 @@ internal class HubTurnTracker {
         if (turnId != null && (key to turnId) in settledTurnIds) return false
         if (clientMessageId != null) acceptedMessageIds[key] = clientMessageId
         // 若同 turnId 的终态通知先于 sessions/prompt 响应到达，绝不将其复活进 activeTurnIds。
-        if (turnId != null) activeTurnIds[key] = turnId
+        if (turnId != null) {
+            activeTurnIds[key] = turnId
+            openTurnIds.getOrPut(key) { LinkedHashSet() }.add(turnId)
+            if (!clientMessageId.isNullOrBlank()) {
+                turnUserMessageIds[key to turnId] = clientMessageId
+                if (pendingSteerUserIds[key] == clientMessageId) pendingSteerUserIds.remove(key)
+            }
+            turnStartedAtMs.putIfAbsent(key to turnId, System.currentTimeMillis())
+        }
         return true
     }
+
+    /** 原生轮内引导生效时，将当前运行中的 turnId 切换归属至新引导用户消息。 */
+    @Synchronized
+    fun bindTurnUserMessage(key: ConversationKey, turnId: String?, userMessageId: String?) {
+        if (userMessageId.isNullOrBlank()) return
+        val resolvedTurnId = turnId?.takeIf { it.isNotBlank() } ?: activeTurnIds[key]
+        if (resolvedTurnId != null) {
+            turnUserMessageIds[key to resolvedTurnId] = userMessageId
+            turnStartedAtMs[key to resolvedTurnId] = System.currentTimeMillis()
+        }
+        acceptedMessageIds[key] = userMessageId
+        if (pendingSteerUserIds[key] == userMessageId) pendingSteerUserIds.remove(key)
+    }
+
+    @Synchronized
+    fun markPendingSteer(key: ConversationKey, clientMessageId: String) {
+        pendingSteerUserIds[key] = clientMessageId
+    }
+
+    @Synchronized
+    fun clearPendingSteer(key: ConversationKey, clientMessageId: String? = null) {
+        if (clientMessageId == null || pendingSteerUserIds[key] == clientMessageId) {
+            pendingSteerUserIds.remove(key)
+        }
+    }
+
+    @Synchronized
+    fun pendingSteerUserId(key: ConversationKey): String? = pendingSteerUserIds[key]
+
+    @Synchronized
+    fun activeTurnId(key: ConversationKey): String? = activeTurnIds[key]
+
+    @Synchronized
+    fun userMessageIdFor(key: ConversationKey, turnId: String?): String? =
+        turnId?.takeIf { it.isNotBlank() }?.let { turnUserMessageIds[key to it] }
+
+    @Synchronized
+    fun startedAtFor(key: ConversationKey, turnId: String?): Long? =
+        turnId?.takeIf { it.isNotBlank() }?.let { turnStartedAtMs[key to it] }
+
+    /** A delayed history page cannot take ownership away from a newer live submission. */
+    @Synchronized
+    fun restoreRunning(key: ConversationKey, running: Boolean, turnId: String?, userMessageId: String? = null): Boolean {
+        if (!running || turnId.isNullOrBlank()) return running
+        if ((key to turnId) in settledTurnIds) return false
+        val current = activeTurnIds[key]
+        if (current != null) {
+            if (current == turnId && !userMessageId.isNullOrBlank()) {
+                turnUserMessageIds.putIfAbsent(key to turnId, userMessageId)
+            }
+            return current == turnId
+        }
+        if (waiters.containsKey(key)) return false
+        activeTurnIds[key] = turnId
+        openTurnIds.getOrPut(key) { LinkedHashSet() }.add(turnId)
+        if (!userMessageId.isNullOrBlank()) turnUserMessageIds[key to turnId] = userMessageId
+        turnStartedAtMs.putIfAbsent(key to turnId, System.currentTimeMillis())
+        return true
+    }
+
+    @Synchronized
+    fun hasActiveTurn(key: ConversationKey): Boolean = activeTurnIds.containsKey(key)
+
+    @Synchronized
+    fun hasOngoingTurnOrSteer(key: ConversationKey): Boolean =
+        activeTurnIds.containsKey(key) || pendingSteerUserIds.containsKey(key)
 
     @Synchronized
     fun clearAccepted(key: ConversationKey) {
         acceptedMessageIds.remove(key)
         activeTurnIds.remove(key)
+        openTurnIds.remove(key)
+        pendingSteerUserIds.remove(key)
     }
 
     @Synchronized
@@ -92,11 +228,13 @@ internal class HubTurnTracker {
     fun completeTurn(key: ConversationKey, turnId: String?, outcome: HubTurnOutcome) {
         if (turnId != null && (key to turnId) in settledTurnIds) return
         if (activeTurnIds.containsKey(key) && !claimTerminal(key, turnId)) return
+        if (hasOngoingTurnOrSteer(key)) return
         // 先移除等待者再唤醒，避免恢复的调用者注册下一轮时被旧轮次清理误删。
         finishClaimed(key, outcome)
     }
 
     fun finishClaimed(key: ConversationKey, outcome: HubTurnOutcome) {
+        if (hasOngoingTurnOrSteer(key)) return
         waiters.remove(key)?.complete(outcome)
     }
 
@@ -104,10 +242,12 @@ internal class HubTurnTracker {
     fun failTurn(key: ConversationKey, turnId: String?, error: Throwable) {
         if (turnId != null && (key to turnId) in settledTurnIds) return
         if (activeTurnIds.containsKey(key) && !claimTerminal(key, turnId)) return
+        if (hasOngoingTurnOrSteer(key)) return
         failClaimed(key, error)
     }
 
     fun failClaimed(key: ConversationKey, error: Throwable) {
+        if (hasOngoingTurnOrSteer(key)) return
         waiters.remove(key)?.completeExceptionally(error)
     }
 
@@ -117,13 +257,25 @@ internal class HubTurnTracker {
         waiters.clear()
         acceptedMessageIds.clear()
         activeTurnIds.clear()
+        openTurnIds.clear()
+        turnUserMessageIds.clear()
+        turnStartedAtMs.clear()
+        pendingSteerUserIds.clear()
         settledTurnIds.clear()
         pending.forEach { it.completeExceptionally(error) }
     }
 
     @Synchronized
-    fun claimTerminal(key: ConversationKey, turnId: String?): Boolean {
-        if (turnId == null || !activeTurnIds.remove(key, turnId)) return false
+    fun claimTerminal(key: ConversationKey, turnId: String?, allowOrphanRunning: Boolean = false): Boolean {
+        if (turnId == null) return false
+        val open = openTurnIds[key]
+        val wasOpen = activeTurnIds[key] == turnId || (open != null && turnId in open)
+        if (!wasOpen && !(allowOrphanRunning && activeTurnIds[key] == null && (key to turnId) !in settledTurnIds)) return false
+        open?.remove(turnId)
+        if (open != null && open.isEmpty()) openTurnIds.remove(key)
+        activeTurnIds.remove(key, turnId)
+        turnUserMessageIds.remove(key to turnId)
+        turnStartedAtMs.remove(key to turnId)
         if (!settledTurnIds.add(key to turnId)) return false
         if (settledTurnIds.size > 1024) settledTurnIds.remove(settledTurnIds.first())
         // 受理凭据保留到下一次提交：完成通知可能先于 sessions/prompt 响应到达。
@@ -136,10 +288,22 @@ internal fun hasTurnProgressedBeyond(items: List<TimelineItem>, clientMessageId:
     return userIndex >= 0 && items.asSequence().drop(userIndex + 1).any { it !is TimelineItem.Notice }
 }
 
-internal fun shouldSynthesizeCompletedAgentMessage(items: List<TimelineItem>, finalText: String): Boolean {
+internal fun shouldSynthesizeCompletedAgentMessage(
+    items: List<TimelineItem>,
+    finalText: String,
+    targetUserMessageId: String? = null,
+    textStreamed: Boolean = false,
+    stopReason: String? = null,
+    supersededBySteer: Boolean = false,
+): Boolean {
     if (finalText.isBlank()) return false
-    val userIndex = items.indexOfLast { it is TimelineItem.UserMessage }
-    return items.asSequence().drop(userIndex + 1).none { it is TimelineItem.AgentMessage && it.text.isNotBlank() }
+    if (textStreamed || supersededBySteer || stopReason == "cancelled") return false
+    val range = resolveTurnSliceRange(items, targetUserMessageId)
+    for (idx in range.startIdx until range.endExclusive) {
+        val item = items[idx]
+        if (item is TimelineItem.AgentMessage && item.text.isNotBlank()) return false
+    }
+    return true
 }
 
 internal enum class TurnSubmitFailureAction { HANDOFF_TO_EVENT_STREAM, FAIL_AFTER_DELIVERY, ROLLBACK_AND_RESTORE_DRAFT }
@@ -210,17 +374,25 @@ class AgentHubController(val repo: ConversationRepository) {
     private val globalModels = mutableMapOf<String, List<ModelOption>>()
     private val agyAgentsCache = mutableListOf<Pair<String, String>>()
     private val availableModes = mutableMapOf<ConversationKey, List<Pair<String, String>>>()
+    private val availableModesFlow = MutableStateFlow<Map<ConversationKey, List<Pair<String, String>>>>(emptyMap())
+    val availableModesState: StateFlow<Map<ConversationKey, List<Pair<String, String>>>> = availableModesFlow.asStateFlow()
     private val configOptions = mutableMapOf<ConversationKey, List<AcpConfigOption>>()
+    private val configOptionsFlow = MutableStateFlow<Map<ConversationKey, List<AcpConfigOption>>>(emptyMap())
+    val configOptionsState: StateFlow<Map<ConversationKey, List<AcpConfigOption>>> = configOptionsFlow.asStateFlow()
     private val userStreams = mutableMapOf<ConversationKey, AcpUserStream>()
-    private val activeStreamMsgId = mutableMapOf<ConversationKey, String>()
-    private val activeThoughtMsgId = mutableMapOf<ConversationKey, String>()
+    private val activeStreamMsgId = mutableMapOf<Pair<ConversationKey, String>, String>()
+    private val activeThoughtMsgId = mutableMapOf<Pair<ConversationKey, String>, String>()
     private val interceptedMetaTools = mutableMapOf<ConversationKey, AcpPlanToolTracker>()
     private val commandStartedAt = mutableMapOf<String, Long>()
+    private val terminalAcpCalls = mutableMapOf<ConversationKey, MutableSet<String>>()
     private val adapters = mutableMapOf<String, UniversalAgentAdapter>()
     private val networkMutex = Mutex()
     private val aptMutex = Mutex()
     private val activeAptProcess = java.util.concurrent.atomic.AtomicReference<Process?>(null)
     private val activeAptPgid = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun contextWindowFor(providerId: String?, model: String?): Long? =
+        settings.state.value.provider(providerId)?.capabilityFor(model.orEmpty())?.contextWindow
 
     private fun killAptProcessGroup(pgid: Long, proc: Process?) {
         if (pgid > 1L) {
@@ -268,9 +440,20 @@ class AgentHubController(val repo: ConversationRepository) {
         if (runtime.claimPrimaryHubControlConsumer()) {
             runtime.onTcpOverflow = portForwarder::abortOverloadedConnection
             repo.scope.launch {
-                runtime.hubEvents.collect { packet ->
-                    try { handleHubPacket(packet) }
-                    catch (e: Exception) { Log.w("GALIAIS", "处理 Agent Hub 事件失败", e) }
+                runtime.hubEvents.onSubscription {
+                    runtime.markPrimaryHubControlSubscribed()
+                }.collect { packet ->
+                    try {
+                        runtime.replayCursor.consume(packet) {
+                            if (packet.optString("method") == "galiais/replayGap") repo.notify("离线事件不完整，请重新加载会话历史")
+                            else handleHubPacket(packet)
+                        }
+                    }
+                    catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        Log.w("GALIAIS", "处理 Agent Hub 事件失败", e)
+                        (packet as? com.galiais.agent.DeliveredEvent)?.fail?.invoke(e.message ?: "处理离线事件失败，请重新连接")
+                    }
                 }
             }
             repo.scope.launch(Dispatchers.IO) {
@@ -376,13 +559,14 @@ class AgentHubController(val repo: ConversationRepository) {
             val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
             val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
             val resolvedParentKind = explicitParentKind ?: if (parentId != null && delegatedHint) ConversationParentKind.DELEGATION else null
+            val key = ConversationKey(engineKind, id)
             ConversationSummary(
-                key = ConversationKey(engineKind, id),
-                title = s.str("title") ?: "新会话",
-                preview = s.optString("preview"),
+                key = key,
+                title = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(s.str("title").orEmpty()).ifBlank { "新会话" },
+                preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(s.optString("preview")),
                 cwd = s.str("cwd") ?: DEFAULT_WORKSPACE,
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
-                running = s.optBoolean("running"),
+                running = turnTracker.restoreRunning(key, s.optBoolean("running"), s.str("activeTurnId")) || turnTracker.hasActiveTurn(key),
                 parent = parentId?.let { ConversationKey(engineKind, it) },
                 parentKind = resolvedParentKind,
             ).asIndependentCopy()
@@ -536,7 +720,7 @@ class AgentHubController(val repo: ConversationRepository) {
             syncNetworkConfig()
             if (attempt.cancelled) return cancelledInstall(manifest, progress)
             attempt.submitted = true
-            val res = runtime.hubRequest("agents/install", jsonOf("agentId" to manifest.id, "manifest" to manifest.toJson(), "operationId" to progress.operationId), 600_000)
+            val res = runtime.hubRequest("agents/install", jsonOf("agentId" to manifest.id, "manifest" to manifest.toJson(), "operationId" to progress.operationId), 1_200_000)
             if (res.optBoolean("cancelled")) return cancelledInstall(manifest, AgentInstallProgress.fromJson(res.getJSONObject("installation")))
             val st = parseStatus(res)
             if (statusesFlow.value[manifest.id]?.installation?.operationId == progress.operationId)
@@ -727,6 +911,7 @@ class AgentHubController(val repo: ConversationRepository) {
         activeStreamMsgId.clear()
         activeThoughtMsgId.clear()
         commandStartedAt.clear()
+        terminalAcpCalls.clear()
     }
 
     private fun parseStatus(obj: JSONObject) = AgentRuntimeStatus(
@@ -746,7 +931,34 @@ class AgentHubController(val repo: ConversationRepository) {
         val pid = providerId ?: return null
         val p = settings.state.value.provider(pid) ?: error("${EngineKind.of(agentId).label} 会话使用的服务商已删除，请重新选择")
         require(p.enabled) { "所选服务商已停用" }
-        return jsonOf("id" to p.id, "model" to (model ?: p.models.firstOrNull()))
+        // The selected model can be a manual entry that is no longer in the list.
+        val modelIds = (p.models + listOfNotNull(model?.takeIf { it.isNotBlank() })).distinct()
+        val capabilities = JSONObject().apply {
+            modelIds.forEach { m -> put(m, p.capabilityFor(m).toJson()) }
+        }
+        val efforts = JSONObject().apply {
+            modelIds.forEach { m ->
+                val target = p.modelMap[m] ?: m
+                val explicit = p.modelEfforts[m] ?: p.modelEfforts[target]
+                val resolved = when {
+                    p.modelEfforts.containsKey(m) || p.modelEfforts.containsKey(target) -> explicit.orEmpty()
+                    p.capabilityFor(m).supportsReasoning == true ->
+                        p.reasoningEffortsFor(m, extraCustomEfforts = settings.state.value.customReasoningEfforts)
+                    else -> emptyList()
+                }
+                if (resolved.isNotEmpty()) put(m, JSONArray(resolved))
+            }
+        }
+        return jsonOf(
+            "id" to p.id,
+            "name" to p.name,
+            "protocol" to p.protocol.id,
+            "model" to (model ?: p.models.firstOrNull()),
+            "models" to JSONArray(p.models),
+            "modelMap" to JSONObject(p.modelMap),
+            "modelEfforts" to efforts,
+            "modelCapabilities" to capabilities,
+        )
     }
 
     internal fun commandsOf(key: ConversationKey): List<SlashCommand> = dynamicCommands[key].orEmpty()
@@ -758,6 +970,14 @@ class AgentHubController(val repo: ConversationRepository) {
     internal fun clearSessionModelCache(key: ConversationKey) {
         availableModels.remove(key)
         configOptions.remove(key)
+        configOptionsFlow.value = configOptions.toMap()
+    }
+    internal fun clearGlobalModelCache(agentId: String? = null) {
+        if (agentId == null) globalModels.clear()
+        else {
+            globalModels.remove(agentId)
+            globalModels.remove(AgentCatalog.baseEngineOf(agentId))
+        }
     }
 
     private val agyEffortSuffixRe = Regex("-(low|medium|high|xhigh|max)$", RegexOption.IGNORE_CASE)
@@ -832,6 +1052,35 @@ class AgentHubController(val repo: ConversationRepository) {
         return effective
     }
 
+    suspend fun fetchAgentCatalog(agentId: String, forceRefresh: Boolean = false): List<ModelOption> {
+        val cleanId = agentId.trim()
+        val base = AgentCatalog.baseEngineOf(cleanId)
+        if (base == "antigravity") return fetchAgyCatalog(forceRefresh)
+        if (!runtime.hubAvailable) return globalModels[cleanId] ?: globalModels[base].orEmpty()
+        if (!forceRefresh) {
+            val cached = globalModels[cleanId]?.takeIf { it.isNotEmpty() } ?: globalModels[base]?.takeIf { it.isNotEmpty() }
+            if (cached != null) return cached
+        }
+        val res = runtime.hubRequest("agents/catalog", jsonOf("agentId" to cleanId), 25_000)
+        val defaultEfforts = res.arr("efforts").strings()
+        val parsed = res.arr("models").objects().mapNotNull { m ->
+            val id = m.str("modelId") ?: m.str("id") ?: return@mapNotNull null
+            val effs = m.arr("efforts").strings().ifEmpty { defaultEfforts }
+            ModelOption(
+                id = id,
+                label = m.str("name")?.takeIf { it.isNotBlank() } ?: id,
+                description = m.optString("description"),
+                efforts = effs,
+                defaultEffort = effs.firstOrNull { it == "medium" || it == "high" } ?: effs.firstOrNull(),
+            )
+        }
+        if (parsed.isNotEmpty()) {
+            globalModels[cleanId] = parsed
+            globalModels[base] = parsed
+        }
+        return parsed
+    }
+
     suspend fun installAgyPlugin(target: String): String {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         val res = runtime.hubRequest("agy/plugins", jsonOf("action" to "install", "name" to target.trim()), 125_000)
@@ -867,17 +1116,24 @@ class AgentHubController(val repo: ConversationRepository) {
             val id = m.str("id") ?: m.str("modeId") ?: return@mapNotNull null
             id to (m.str("name") ?: id)
         }
-        if (modes.isNotEmpty()) availableModes[key] = modes
+        if (modes.isNotEmpty()) {
+            availableModes[key] = modes
+            availableModesFlow.value = availableModes.toMap()
+        }
 
         val configs = parseConfigOptions(session.optJSONArray("configOptions"))
-        if (configs.isNotEmpty()) configOptions[key] = configs
+        if (configs.isNotEmpty()) {
+            configOptions[key] = configs
+            configOptionsFlow.value = configOptions.toMap()
+        }
 
         val cmds = session.optJSONArray("commands")?.objects().orEmpty().mapNotNull { c ->
             val name = c.str("name")?.removePrefix("/")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             SlashCommand(
                 name = name,
                 description = c.optString("description"),
-                argumentHint = c.optString("argumentHint"),
+                argumentHint = c.str("argumentHint") ?: c.optJSONObject("input")?.str("hint") ?: "",
+                aliases = c.arr("aliases").strings(),
             )
         }
         if (cmds.isNotEmpty()) dynamicCommands[key] = cmds
@@ -885,7 +1141,10 @@ class AgentHubController(val repo: ConversationRepository) {
 
     internal fun updateConfigOptions(key: ConversationKey, arr: JSONArray?) {
         val parsed = parseConfigOptions(arr)
-        if (parsed.isNotEmpty()) configOptions[key] = parsed
+        if (parsed.isNotEmpty()) {
+            configOptions[key] = parsed
+            configOptionsFlow.value = configOptions.toMap()
+        }
     }
 
     private fun parseConfigOptions(arr: JSONArray?): List<AcpConfigOption> =
@@ -1233,7 +1492,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 runtime.hubRequest("usage/record", payload, 8_000)
                 usageLedgerVersionFlow.value += 1L
             }.onFailure { err ->
-                android.util.Log.w("SolbraidUsage", "recordDirectUsage($agent) failed: ${err.message}")
+                android.util.Log.w("GaliaisUsage", "recordDirectUsage($agent) failed: ${err.message}")
             }
         }
     }
@@ -1300,6 +1559,19 @@ class AgentHubController(val repo: ConversationRepository) {
                 repo.scope.launch {
                     runCatching { repo.claude.reconcileOfficialSessionModelsAfterAccountSwitch() }
                 }
+            }
+            "pi", "opencode2", "omp" -> {
+                clearGlobalModelCache(clean)
+                availableModels.keys.toList().forEach { key ->
+                    if (key.engine.baseEngineId == clean && repo.state(key)?.providerId == null) {
+                        availableModels.remove(key)
+                    }
+                }
+                val hasRunning = repo.conversations.value.values.any { it.summary.key.engine.baseEngineId == clean && it.running }
+                if (!hasRunning && runtime.hubAvailable) {
+                    runCatching { runtime.hubRequest("agents/stop", jsonOf("agentId" to clean), 10_000) }
+                }
+                repo.scope.launch { runCatching { fetchAgentCatalog(clean, forceRefresh = true) } }
             }
         }
     }
@@ -1638,7 +1910,7 @@ class AgentHubController(val repo: ConversationRepository) {
         if (!runtime.hubAvailable) return LatexEngineStatus()
         val res = runtime.hubRequest("latex/status", JSONObject(), 10_000)
         return LatexEngineStatus(
-            offlineEngine = res.optString("offlineEngine", "solbraid-latex-v1"),
+            offlineEngine = res.optString("offlineEngine", "galiais-latex-v1"),
             nativeAvailable = res.optBoolean("nativeAvailable", false),
             nativeEngine = res.str("nativeEngine"),
             nativePath = res.str("nativePath"),
@@ -1651,7 +1923,7 @@ class AgentHubController(val repo: ConversationRepository) {
         return LatexCompileResult(
             ok = res.optBoolean("ok", false),
             nativeAvailable = res.optBoolean("nativeAvailable", false),
-            engine = res.optString("engine", "solbraid-latex-v1"),
+            engine = res.optString("engine", "galiais-latex-v1"),
             pdfPath = res.str("pdfPath"),
             pdfSize = res.optLong("pdfSize", 0L),
             log = res.optString("log"),
@@ -1666,29 +1938,120 @@ class AgentHubController(val repo: ConversationRepository) {
         repo.appendStreamingDelta(key, id, text, "user") { TimelineItem.UserMessage(id, "") }
     }
 
-    internal fun clearTurnStream(key: ConversationKey) {
-        userStreams.remove(key)?.boundary { id, text -> appendUserChunk(key, id, text) }
-        activeStreamMsgId.remove(key)
-        activeThoughtMsgId.remove(key)
-        interceptedMetaTools.remove(key)
+    private fun streamSlotKey(key: ConversationKey, turnId: String?): Pair<ConversationKey, String> =
+        key to (turnId?.takeIf { it.isNotBlank() } ?: "")
+
+    internal fun resolveTargetUserMessageId(
+        key: ConversationKey,
+        turnId: String?,
+        explicitMessageId: String? = null,
+    ): String? {
+        if (!explicitMessageId.isNullOrBlank()) return explicitMessageId
+        turnTracker.userMessageIdFor(key, turnId)?.let { return it }
+        val pendingSteer = turnTracker.pendingSteerUserId(key)
+        if (pendingSteer != null) {
+            val items = repo.state(key)?.items.orEmpty()
+            val steerIdx = items.indexOfLast { it is TimelineItem.UserMessage && it.id == pendingSteer }
+            if (steerIdx > 0) {
+                for (i in steerIdx - 1 downTo 0) {
+                    val candidate = items[i]
+                    if (candidate is TimelineItem.UserMessage) return candidate.id
+                }
+            }
+        }
+        return null
     }
 
-    internal fun addTurnNotice(key: ConversationKey, notice: TimelineItem.Notice) {
+    internal fun resolveInsertBeforeItemId(
+        key: ConversationKey,
+        turnId: String?,
+        explicitMessageId: String? = null,
+    ): String? {
+        val items = repo.state(key)?.items.orEmpty()
+        val targetUserId = resolveTargetUserMessageId(key, turnId, explicitMessageId)
+        if (targetUserId != null) {
+            val range = resolveTurnSliceRange(items, targetUserId)
+            if (range.nextUserId != null) return range.nextUserId
+        }
+        val pendingSteer = turnTracker.pendingSteerUserId(key)
+        if (pendingSteer != null) {
+            val ownerForTurn = turnTracker.userMessageIdFor(key, turnId)
+            if (ownerForTurn != pendingSteer && items.any { it is TimelineItem.UserMessage && it.id == pendingSteer }) {
+                return pendingSteer
+            }
+        }
+        return null
+    }
+
+    internal fun closeActiveStreamsForSteer(key: ConversationKey) {
+        repo.flushStreamingDeltas(key)
+        val thoughtIds = activeThoughtMsgId.entries.filter { it.key.first == key }.map { it.key to it.value }
+        val messageIds = activeStreamMsgId.entries.filter { it.key.first == key }.map { it.key to it.value }
+        thoughtIds.forEach { activeThoughtMsgId.remove(it.first) }
+        messageIds.forEach { activeStreamMsgId.remove(it.first) }
+        if (thoughtIds.isEmpty() && messageIds.isEmpty()) return
+        val closedThoughtSet = thoughtIds.mapTo(HashSet()) { it.second }
+        val closedMsgSet = messageIds.mapTo(HashSet()) { it.second }
+        val endedAt = System.currentTimeMillis()
+        repo.update(key) { state ->
+            val mapped = state.items.map { item ->
+                when {
+                    item is TimelineItem.Reasoning && item.id in closedThoughtSet && item.streaming -> item.copy(
+                        text = item.text.trimEnd(),
+                        streaming = false,
+                        completedAtMs = item.completedAtMs ?: endedAt,
+                    )
+                    item is TimelineItem.AgentMessage && item.id in closedMsgSet && item.streaming -> item.copy(streaming = false)
+                    else -> item
+                }
+            }
+            state.copy(items = deduplicateTurnReasoningAndReplies(mapped))
+        }
+    }
+
+    internal fun clearTurnStream(key: ConversationKey, turnId: String? = null) {
+        if (turnId.isNullOrBlank()) {
+            userStreams.remove(key)?.boundary { id, text -> appendUserChunk(key, id, text) }
+            activeStreamMsgId.keys.removeAll { it.first == key }
+            activeThoughtMsgId.keys.removeAll { it.first == key }
+            interceptedMetaTools.remove(key)
+            terminalAcpCalls.remove(key)
+        } else {
+            activeStreamMsgId.remove(streamSlotKey(key, turnId))
+            activeThoughtMsgId.remove(streamSlotKey(key, turnId))
+            if (!turnTracker.hasOngoingTurnOrSteer(key)) {
+                userStreams.remove(key)?.boundary { id, text -> appendUserChunk(key, id, text) }
+                interceptedMetaTools.remove(key)
+                terminalAcpCalls.remove(key)
+            }
+        }
+    }
+
+    internal fun addTurnNotice(
+        key: ConversationKey,
+        notice: TimelineItem.Notice,
+        targetUserMessageId: String? = null,
+    ) {
         val normalized = if (notice.error) {
             val clean = stripSoftErrorPrefix(notice.text).ifBlank { notice.text }
             if (clean != notice.text) notice.copy(text = clean) else notice
         } else notice
         val items = repo.state(key)?.items.orEmpty()
-        val userIndex = items.indexOfLast { it is TimelineItem.UserMessage }
         if (items.any { it.id == normalized.id }) return
-        if (items.asSequence().drop(userIndex + 1).any {
-                it is TimelineItem.Notice && it.error == normalized.error && it.text == normalized.text
-            }) return
-        repo.upsertItem(key, normalized)
+        val range = resolveTurnSliceRange(items, targetUserMessageId)
+        for (idx in range.startIdx until range.endExclusive) {
+            val item = items[idx]
+            if (item is TimelineItem.Notice && item.error == normalized.error && item.text == normalized.text) return
+        }
+        repo.upsertItem(key, normalized, beforeItemId = range.nextUserId)
     }
 
-    private fun closeActiveThought(key: ConversationKey, endedAt: Long = System.currentTimeMillis()) {
-        val thoughtId = activeThoughtMsgId.remove(key) ?: return
+    private fun closeActiveThought(key: ConversationKey, turnId: String? = null, endedAt: Long = System.currentTimeMillis()) {
+        val slot = streamSlotKey(key, turnId)
+        val thoughtId = activeThoughtMsgId.remove(slot)
+            ?: (if (turnId != null) activeThoughtMsgId.remove(key to "") else null)
+            ?: return
+        val targetUserId = resolveTargetUserMessageId(key, turnId)
         repo.findItem(key, "")
         repo.update(key) { state ->
             val mapped = state.items.map { item ->
@@ -1700,114 +2063,103 @@ class AgentHubController(val repo: ConversationRepository) {
                     )
                 } else item
             }
-            state.copy(items = deduplicateTurnReasoningAndReplies(mapped))
+            state.copy(items = deduplicateTurnReasoningAndReplies(mapped, targetUserMessageId = targetUserId))
         }
     }
 
-    private fun closeActiveMessage(key: ConversationKey) {
-        val messageId = activeStreamMsgId.remove(key) ?: return
+    private fun closeActiveMessage(key: ConversationKey, turnId: String? = null) {
+        val slot = streamSlotKey(key, turnId)
+        val messageId = activeStreamMsgId.remove(slot)
+            ?: (if (turnId != null) activeStreamMsgId.remove(key to "") else null)
+            ?: return
+        val targetUserId = resolveTargetUserMessageId(key, turnId)
         repo.finishStreamingItems(key) { it.id == messageId }
         repo.update(key) { state ->
-            val deduped = deduplicateTurnReasoningAndReplies(state.items)
+            val deduped = deduplicateTurnReasoningAndReplies(state.items, targetUserMessageId = targetUserId)
             if (deduped === state.items) state else state.copy(items = deduped)
         }
     }
 
-    /** 统一收尾外部 Agent 轮次：记录本轮耗时并在缺少细粒度 FileEdit 事件时从 git turnDiff 合成文件变更卡。 */
-    internal fun finishTurn(key: ConversationKey, turnDiff: String? = null) {
+    /** 统一收尾外部 Agent 轮次：严格按目标轮次切片记录耗时与文件变更卡，若已有更新轮次或引导接管则保持运行态不被误清。 */
+    internal fun finishTurn(
+        key: ConversationKey,
+        turnDiff: String? = null,
+        turnId: String? = null,
+        targetUserMessageId: String? = null,
+        supersededBySteer: Boolean = false,
+    ) {
         repo.findItem(key, "")
-        clearTurnStream(key)
+        clearTurnStream(key, turnId)
+        val keepRunning = supersededBySteer || turnTracker.hasOngoingTurnOrSteer(key)
+        val resolvedTargetUserId = resolveTargetUserMessageId(key, turnId, targetUserMessageId)
+        val trackedStartMs = turnTracker.startedAtFor(key, turnId)
         repo.update(key) { state ->
-            val resolvedDur = state.turnStartedAt?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
-            val lastUserIdx = state.items.indexOfLast { it is TimelineItem.UserMessage }
-            val lastUser = state.items.getOrNull(lastUserIdx) as? TimelineItem.UserMessage
-            val nextDurs = if (resolvedDur != null && lastUser != null && lastUser.id !in state.turnDurations) {
-                state.turnDurations + (lastUser.id to resolvedDur)
-            } else state.turnDurations
-            val effectiveDiff = turnDiff?.takeIf { it.isNotBlank() } ?: state.turnDiff
             val endedAt = System.currentTimeMillis()
+            val startAnchor = trackedStartMs ?: state.turnStartedAt
+            val resolvedDur = startAnchor?.let { (endedAt - it).coerceAtLeast(0L) }
+            val range = resolveTurnSliceRange(state.items, resolvedTargetUserId)
+            val targetUser = state.items.getOrNull(range.userIdx) as? TimelineItem.UserMessage
+            val nextDurs = if (resolvedDur != null && targetUser != null && targetUser.id !in state.turnDurations) {
+                state.turnDurations + (targetUser.id to resolvedDur)
+            } else state.turnDurations
+            val effectiveDiff = turnDiff?.takeIf { it.isNotBlank() } ?: if (keepRunning) null else state.turnDiff
+            val finishedItems = state.items.mapIndexed { idx, item ->
+                val inTurnSlice = idx in range.startIdx until range.endExclusive
+                when {
+                    inTurnSlice && item is TimelineItem.AgentMessage -> item.copy(streaming = false)
+                    inTurnSlice && item is TimelineItem.Reasoning -> item.copy(
+                        text = item.text.trimEnd(),
+                        streaming = false,
+                        completedAtMs = item.completedAtMs ?: endedAt,
+                    )
+                    idx == range.userIdx && item is TimelineItem.UserMessage && targetUser != null && item.id == targetUser.id && item.durationMs == null && resolvedDur != null ->
+                        item.copy(durationMs = resolvedDur)
+                    else -> item
+                }
+            }
             var nextItems = normalizeSoftErrorTimelineItems(
-                deduplicateTurnReasoningAndReplies(state.items.map { item ->
-                    when {
-                        item is TimelineItem.AgentMessage -> item.copy(streaming = false)
-                        item is TimelineItem.Reasoning -> item.copy(
-                            text = item.text.trimEnd(),
-                            streaming = false,
-                            completedAtMs = item.completedAtMs ?: endedAt,
-                        )
-                        item is TimelineItem.UserMessage && lastUser != null && item.id == lastUser.id && item.durationMs == null && resolvedDur != null ->
-                            item.copy(durationMs = resolvedDur)
-                        else -> item
-                    }
-                }),
+                deduplicateTurnReasoningAndReplies(finishedItems, targetUserMessageId = targetUser?.id),
             )
             if (!effectiveDiff.isNullOrBlank()) {
-                val tail = if (lastUserIdx >= 0) nextItems.drop(lastUserIdx + 1) else nextItems
-                if (tail.none { it is TimelineItem.FileEdit }) {
+                val postRange = resolveTurnSliceRange(nextItems, targetUser?.id)
+                val slice = nextItems.subList(postRange.startIdx, postRange.endExclusive)
+                if (slice.none { it is TimelineItem.FileEdit }) {
                     val parsedDiffs = splitMultiFileDiff(effectiveDiff)
                     if (parsedDiffs.isNotEmpty()) {
-                        val diffItem = TimelineItem.FileEdit("turn-diff-${lastUser?.id ?: newId()}", parsedDiffs, ItemStatus.COMPLETED)
-                        val insertAt = nextItems.indexOfLast { it is TimelineItem.AgentMessage }.takeIf { it > lastUserIdx } ?: nextItems.size
+                        val diffItem = TimelineItem.FileEdit("turn-diff-${targetUser?.id ?: newId()}", parsedDiffs, ItemStatus.COMPLETED)
+                        var insertAt = postRange.endExclusive
+                        for (i in postRange.endExclusive - 1 downTo postRange.startIdx) {
+                            if (nextItems[i] is TimelineItem.AgentMessage) {
+                                insertAt = i
+                                break
+                            }
+                        }
                         nextItems = nextItems.toMutableList().apply { add(insertAt, diffItem) }
                     }
                 }
             }
-            state.copy(
-                running = false,
-                turnStartedAt = null,
-                focusText = null,
-                turnDiff = effectiveDiff,
-                turnDurations = nextDurs,
-                items = nextItems,
-            )
+            if (keepRunning) {
+                state.copy(
+                    turnDurations = nextDurs,
+                    items = nextItems,
+                )
+            } else {
+                state.copy(
+                    running = false,
+                    turnStartedAt = null,
+                    focusText = null,
+                    turnDiff = effectiveDiff,
+                    turnDurations = nextDurs,
+                    items = nextItems,
+                )
+            }
         }
     }
 
-    private fun handleHubPacket(packet: JSONObject) {
+    internal fun handleHubPacket(packet: JSONObject) {
         val method = packet.optString("method")
         val params = packet.optJSONObject("params") ?: JSONObject()
-        if (packet.has("id") && method == "mobileUse/execute") {
-            val reqId = packet.get("id")
-            val action = params.optString("action")
-            val actionParams = params.optJSONObject("params") ?: JSONObject()
-            repo.scope.launch {
-                try {
-                    val mobile = (runtime.app as com.galiais.agent.GaliaisApplication).mobileUse
-                    val result = mobile.execute(action, actionParams)
-                    runCatching { runtime.hubRespond(reqId, result) }
-                } catch (cancel: CancellationException) {
-                    runCatching { runtime.hubReject(reqId, -32000, "手机操控请求已取消") }
-                    throw cancel
-                } catch (err: Exception) {
-                    runCatching { runtime.hubReject(reqId, -32000, err.message ?: "手机操控执行失败") }
-                }
-            }
-            return
-        }
-        if (packet.has("id") && method == "computerUse/approveHighRisk") {
-            val reqId = packet.get("id")
-            repo.scope.launch {
-                try {
-                    val cu = (runtime.app as com.galiais.agent.GaliaisApplication).computerUse
-                    val decision = cu.requestHighRiskApproval(params)
-                    runCatching { runtime.hubRespond(reqId, decision) }
-                } catch (cancel: CancellationException) {
-                    runCatching { runtime.hubReject(reqId, -32000, "高危电脑操作审批已取消") }
-                    throw cancel
-                } catch (err: Exception) {
-                    runCatching { runtime.hubReject(reqId, -32000, err.message ?: "高危电脑操作审批失败") }
-                }
-            }
-            return
-        }
-        if (method == "computerUse/emergencyStop") {
-            (runtime.app as? com.galiais.agent.GaliaisApplication)?.computerUse?.acceptEmergencyStop(params.getBoolean("enabled"))
-            return
-        }
-        if (method == "computerUse/changed") {
-            (runtime.app as? com.galiais.agent.GaliaisApplication)?.computerUse?.refreshHostsAsync()
-            return
-        }
+        if (dispatchHostExtensionPacket(packet, method, params, runtime, repo.scope)) return
         if (method == "computerUse/buildProgress") {
             (runtime.app as? com.galiais.agent.GaliaisApplication)?.computerUse?.onBuildProgress(params)
             return
@@ -1895,7 +2247,7 @@ class AgentHubController(val repo: ConversationRepository) {
                     }
                     val res = aptMutex.withLock {
                         val started = System.currentTimeMillis()
-                        val pgidMarker = "__SOLBRAID_APT_PGID__:"
+                        val pgidMarker = "__GALIAIS_APT_PGID__:"
                         val body = "printf '%s%s\\n' '$pgidMarker' \"\$\$\"; exec chroot $qRoot /usr/bin/env DEBIAN_FRONTEND=noninteractive PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $aptCmd"
                         val proc = com.galiais.agent.RootShell.process(com.galiais.agent.RootShell.cleanCommand(body, ownGroup = true))
                             .redirectErrorStream(true)
@@ -1950,7 +2302,7 @@ class AgentHubController(val repo: ConversationRepository) {
                                         }
                                     }
                                 }
-                            }, "solbraid-apt-reader").apply { isDaemon = true; start() }
+                            }, "galiais-apt-reader").apply { isDaemon = true; start() }
                             val finished = proc.waitFor(300L, java.util.concurrent.TimeUnit.SECONDS)
                             if (!finished) {
                                 killAptProcessGroup(activeAptPgid.getAndSet(0L), proc)
@@ -1998,6 +2350,8 @@ class AgentHubController(val repo: ConversationRepository) {
                         "selfBuild/hostCleanup" -> mobile.cleanupSelfBuildWatchdog()
                         else -> mobile.installSelfBuildApk(
                             guestApkPath = apkPath,
+                            target = params.optString("target", "app"),
+                            expectedSha256 = params.optString("expectedSha256"),
                             requireConfirmation = params.optBoolean("requireConfirmation", false),
                             details = params.str("details"),
                             deferUntilIdle = params.optBoolean("deferUntilIdle", false),
@@ -2031,6 +2385,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 effort = params.str("effort"),
                 serviceTier = params.str("serviceTier") ?: params.str("service_tier"),
                 resumeSessionId = params.str("resumeSessionId"),
+                readOnly = params.optBoolean("readOnly", params.optBoolean("read_only", false)),
             )
             return
         }
@@ -2087,10 +2442,10 @@ class AgentHubController(val repo: ConversationRepository) {
                     text = planMd,
                     title = extractPlanTitle(planMd, planPath),
                     filePath = planPath,
-                    status = ItemStatus.RUNNING,
+                    status = ItemStatus.RUNNING, requestFeedback = true,
                 ))
             }
-            val diffChanges = extractAcpFileDiffs(toolKind, rawInput, toolCall.arr("content").objects())
+            val diffChanges = acpFileDiffs(toolKind, rawInput, toolCall.arr("content").objects())
             val securityWarning = options.mapNotNull { it.warning }.firstOrNull()
             repo.addRequest(PendingRequest.ToolApproval(
                 engine = kind,
@@ -2098,7 +2453,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 conversation = key,
                 toolName = title,
                 input = rawInput,
-                reason = toolCall.str("kind"),
+                reason = params.cleanStr("gateNotice") ?: toolCall.str("kind"),
                 changes = diffChanges,
                 permissionOptions = options,
                 isExitPlanMode = isPlanReview,
@@ -2221,6 +2576,11 @@ class AgentHubController(val repo: ConversationRepository) {
             "usage/updated" -> {
                 usageLedgerVersionFlow.value += 1L
             }
+            AdaptiveAdmissionEvaluator.METHOD_PRESSURE_UPDATE -> {
+                val snapshot = AdaptiveAdmissionEvaluator.parsePressureUpdate(params)
+                val state = AdaptiveAdmissionEvaluator.evaluate(repo.settings.state.value.maxParallelWorkers, snapshot)
+                repo.executionRegistry.setEffectiveCap(if (state.throttled) state.effectiveCap else null, state.reason)
+            }
             "accounts/changed" -> {
                 val changedAgent = params.optString("agentId").trim().lowercase()
                 val switched = params.optBoolean("switched", false)
@@ -2250,18 +2610,22 @@ class AgentHubController(val repo: ConversationRepository) {
                 val kind = EngineKind.of(params.getString("agentId"))
                 val key = ConversationKey(kind, params.getString("sessionId"))
                 val turnId = params.str("turnId")
+                val messageId = params.str("messageId")
                 if (method == "sessions/started") {
-                    val messageId = params.str("messageId")
+                    val prevActiveTurnId = turnTracker.activeTurnId(key)
                     if (!turnTracker.markAccepted(key, messageId, turnId)) return
+                    val now = System.currentTimeMillis()
                     repo.update(key) { state ->
+                        val isNewTurn = turnId != null && prevActiveTurnId != null && prevActiveTurnId != turnId
                         state.copy(
                             running = true,
-                            turnStartedAt = state.turnStartedAt ?: System.currentTimeMillis(),
+                            turnStartedAt = if (isNewTurn) now else (state.turnStartedAt ?: now),
                             turnDiff = null,
                         )
                     }
                 } else {
-                    if (!turnTracker.claimTerminal(key, turnId)) return
+                    if (!turnTracker.claimTerminal(key, turnId, allowOrphanRunning = repo.state(key)?.running == true)) return
+                    val targetUserId = resolveTargetUserMessageId(key, turnId, messageId)
                     val ctxObj = params.optJSONObject("contextUsage")
                     val ctxUsed = ctxObj?.optLong("used", -1L)?.takeIf { it >= 0L }
                     val ctxSize = ctxObj?.optLong("size", -1L)?.takeIf { it > 0L }
@@ -2320,38 +2684,50 @@ class AgentHubController(val repo: ConversationRepository) {
                     if (method == "sessions/completed") {
                         val stopReason = params.optString("stopReason", "end_turn")
                         val finalText = params.optString("text")
+                        val textStreamed = params.optBoolean("textStreamed", false)
+                        val supersededBySteer = params.optBoolean("supersededBySteer", false) ||
+                            (stopReason == "cancelled" && turnTracker.hasOngoingTurnOrSteer(key))
                         if (params.has("remoteSessionId")) params.str("remoteSessionId")?.let { remoteSessionId ->
                             repo.update(key) { it.copy(remoteSessionId = remoteSessionId) }
                         }
-                        if (stopReason != "cancelled" && isSoftAgentErrorMessage(finalText)) {
-                            val cleanErr = formatAgyErrorNotice(finalText) ?: stripSoftErrorPrefix(finalText).ifBlank { "${kind.label} 执行失败" }
+                        if (stopReason != "cancelled" && !supersededBySteer && isSoftAgentErrorMessage(finalText)) {
+                            val cleanErr = stripSoftErrorPrefix(finalText).ifBlank { "${kind.label} 执行失败" }
                             repo.findItem(key, "")
                             repo.update(key) { st ->
-                                val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items, cleanErr)
+                                val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items, cleanErr, targetUserMessageId = targetUserId)
                                 if (cleaned === st.items) st else st.copy(items = cleaned)
                             }
-                            finishTurn(key, params.str("turnDiff"))
-                            addTurnNotice(key, TimelineItem.Notice("hub-failure-${turnId ?: newId()}", cleanErr, error = true))
+                            finishTurn(key, params.str("turnDiff"), turnId = turnId, targetUserMessageId = targetUserId, supersededBySteer = false)
+                            addTurnNotice(key, TimelineItem.Notice("hub-failure-${turnId ?: newId()}", cleanErr, error = true), targetUserMessageId = targetUserId)
                             turnTracker.failClaimed(key, EngineException(-32000, cleanErr))
                         } else {
                             if (stopReason == "cancelled") {
                                 repo.findItem(key, "")
                                 repo.update(key) { st ->
-                                    val cleaned = stripCurrentTurnInterruptAgentMessages(st.items)
+                                    val cleaned = stripCurrentTurnInterruptAgentMessages(st.items, targetUserMessageId = targetUserId)
                                     if (cleaned === st.items) st else st.copy(items = cleaned)
                                 }
                             }
                             val suppressFinalText = isSyntheticInterruptMarkerText(finalText) ||
                                 (stopReason == "cancelled" && isSoftAgentErrorMessage(finalText))
-                            if (!suppressFinalText && shouldSynthesizeCompletedAgentMessage(repo.state(key)?.items.orEmpty(), finalText)) {
+                            if (!suppressFinalText && shouldSynthesizeCompletedAgentMessage(
+                                    items = repo.state(key)?.items.orEmpty(),
+                                    finalText = finalText,
+                                    targetUserMessageId = targetUserId,
+                                    textStreamed = textStreamed,
+                                    stopReason = stopReason,
+                                    supersededBySteer = supersededBySteer,
+                                )
+                            ) {
+                                val beforeItemId = resolveInsertBeforeItemId(key, turnId, targetUserId)
                                 normalizeSoftErrorAgentMessage("agent-" + newId(), finalText).forEach { synthesized ->
-                                    if (synthesized is TimelineItem.Notice) addTurnNotice(key, synthesized)
-                                    else repo.upsertItem(key, synthesized)
+                                    if (synthesized is TimelineItem.Notice) addTurnNotice(key, synthesized, targetUserMessageId = targetUserId)
+                                    else repo.upsertItem(key, synthesized, beforeItemId = beforeItemId)
                                 }
                             }
-                            finishTurn(key, params.str("turnDiff"))
-                            if (stopReason == "cancelled") {
-                                addTurnNotice(key, TimelineItem.Notice("cancelled-" + (turnId ?: newId()), "已中断"))
+                            finishTurn(key, params.str("turnDiff"), turnId = turnId, targetUserMessageId = targetUserId, supersededBySteer = supersededBySteer)
+                            if (stopReason == "cancelled" && !supersededBySteer) {
+                                addTurnNotice(key, TimelineItem.Notice("cancelled-" + (turnId ?: newId()), "已中断"), targetUserMessageId = targetUserId)
                             }
                             turnTracker.finishClaimed(key, HubTurnOutcome(turnId, stopReason, finalText))
                         }
@@ -2359,11 +2735,11 @@ class AgentHubController(val repo: ConversationRepository) {
                         val errMsg = stripSoftErrorPrefix(params.optString("message")).ifBlank { "${kind.label} 执行失败" }
                         repo.findItem(key, "")
                         repo.update(key) { st ->
-                            val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items, errMsg)
+                            val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items, errMsg, targetUserMessageId = targetUserId)
                             if (cleaned === st.items) st else st.copy(items = cleaned)
                         }
-                        finishTurn(key, null)
-                        addTurnNotice(key, TimelineItem.Notice("hub-failure-${turnId ?: newId()}", errMsg, error = true))
+                        finishTurn(key, null, turnId = turnId, targetUserMessageId = targetUserId)
+                        addTurnNotice(key, TimelineItem.Notice("hub-failure-${turnId ?: newId()}", errMsg, error = true), targetUserMessageId = targetUserId)
                         turnTracker.failClaimed(key, EngineException(-32000, errMsg))
                     }
                 }
@@ -2433,6 +2809,15 @@ class AgentHubController(val repo: ConversationRepository) {
                 if (line.isNotBlank()) cloneLogsFlow.value = (cloneLogsFlow.value + line).takeLast(120)
             }
 
+            "plugins/updateResults" -> {
+                val results = params.arr("results").objects()
+                val updated = results.count { it.optString("status") == "updated" }
+                val failed = results.count { it.optString("status") == "failed" }
+                if (updated + failed > 0) repo.notify(listOfNotNull(
+                    "已更新 $updated 个插件".takeIf { updated > 0 },
+                    "$failed 个插件更新失败，请查看插件市场".takeIf { failed > 0 },
+                ).joinToString(" · "))
+            }
             "plugins/changed" -> {
                 repo.scope.launch {
                     runCatching { repo.extensions.refreshHostPlugins() }
@@ -2448,18 +2833,40 @@ class AgentHubController(val repo: ConversationRepository) {
         val sessionId = params.optString("sessionId")
         if (agentId.isBlank() || sessionId.isBlank()) return
         val key = ConversationKey(EngineKind.of(agentId), sessionId)
+        val turnId = params.str("turnId")
+        val targetUserId = resolveTargetUserMessageId(key, turnId)
+        val beforeItemId = resolveInsertBeforeItemId(key, turnId)
         when (params.optString("kind")) {
-            "session-title" -> params.str("title")?.takeIf { it.isNotBlank() && repo.state(key) != null }?.let { title ->
-                repo.update(key) { it.copy(summary = it.summary.copy(title = title)) }
+            "session-title" -> ConversationTitlePolicy.sanitizeTitle(params.str("title"))?.takeIf { repo.state(key) != null }?.let { title ->
+                repo.update(key) { st ->
+                    val merged = ConversationTitlePolicy.mergeTitle(title, st.summary.title, st.summary.title)
+                    if (merged == st.summary.title) st else st.copy(summary = st.summary.copy(title = merged))
+                }
             }
-            "notice" -> repo.upsertItem(key, TimelineItem.Notice("notice-" + newId(), params.optString("text"), params.optBoolean("error")))
+            "steer-applied" -> {
+                closeActiveThought(key, turnId)
+                closeActiveMessage(key, turnId)
+                val steerMsgId = params.str("messageId")
+                if (!steerMsgId.isNullOrBlank()) {
+                    turnTracker.bindTurnUserMessage(key, turnId, steerMsgId)
+                }
+            }
+            "notice" -> repo.upsertItem(
+                key,
+                TimelineItem.Notice("notice-" + newId(), params.optString("text"), params.optBoolean("error")),
+                beforeItemId = beforeItemId,
+            )
             "thought-reset" -> {
                 repo.findItem(key, "")
                 val discardPartial = params.optBoolean("discardPartial", true)
                 val discardUncommittedStep = params.optBoolean("discardUncommittedStep", discardPartial)
-                val oldThoughtId = activeThoughtMsgId.remove(key)
-                val oldStreamId = if (discardUncommittedStep) activeStreamMsgId.remove(key) else null
+                val slot = streamSlotKey(key, turnId)
+                val oldThoughtId = activeThoughtMsgId.remove(slot) ?: (if (turnId != null) activeThoughtMsgId.remove(key to "") else null)
+                val oldStreamId = if (discardUncommittedStep) {
+                    activeStreamMsgId.remove(slot) ?: (if (turnId != null) activeStreamMsgId.remove(key to "") else null)
+                } else null
                 val focus = params.str("focus")?.takeIf { it.isNotBlank() }
+                val applyFocus = focus != null && (turnId == null || turnId == turnTracker.activeTurnId(key))
                 val endedAt = System.currentTimeMillis()
                 repo.update(key) { state ->
                     val rolledBack = if (discardPartial || discardUncommittedStep) {
@@ -2467,11 +2874,12 @@ class AgentHubController(val repo: ConversationRepository) {
                             state.items,
                             discardThought = discardPartial || discardUncommittedStep,
                             discardMessage = discardUncommittedStep,
+                            targetUserMessageId = targetUserId,
                         )
                     } else state.items
-                    val lastUserIdx = rolledBack.indexOfLast { it is TimelineItem.UserMessage }
+                    val range = resolveTurnSliceRange(rolledBack, targetUserId)
                     val nextItems = rolledBack.mapIndexedNotNull { idx, item ->
-                        if (idx <= lastUserIdx) return@mapIndexedNotNull item
+                        if (idx < range.startIdx || idx >= range.endExclusive) return@mapIndexedNotNull item
                         when {
                             discardPartial && item is TimelineItem.Reasoning && (item.id == oldThoughtId || item.streaming) -> null
                             discardUncommittedStep && item is TimelineItem.AgentMessage && (item.id == oldStreamId || item.streaming) -> null
@@ -2483,14 +2891,15 @@ class AgentHubController(val repo: ConversationRepository) {
                             else -> item
                         }
                     }
-                    state.copy(items = nextItems, focusText = focus ?: state.focusText)
+                    state.copy(items = nextItems, focusText = if (applyFocus) focus else state.focusText)
                 }
             }
             "turn-retry" -> {
                 // 先刷出已缓冲的流式分片，再回滚当前未提交步骤的全部思考块与半截回复文本，杜绝断连重连后重复推理和重复回复。
                 repo.findItem(key, "")
-                val oldStreamId = activeStreamMsgId.remove(key)
-                val oldThoughtId = activeThoughtMsgId.remove(key)
+                val slot = streamSlotKey(key, turnId)
+                val oldStreamId = activeStreamMsgId.remove(slot) ?: (if (turnId != null) activeStreamMsgId.remove(key to "") else null)
+                val oldThoughtId = activeThoughtMsgId.remove(slot) ?: (if (turnId != null) activeThoughtMsgId.remove(key to "") else null)
                 val clearPartialThought = params.optBoolean("clearPartialThought", true)
                 val discardSoftReply = params.optBoolean("discardSoftReply", true)
                 val discardUncommittedStep = params.optBoolean("discardUncommittedStep", clearPartialThought)
@@ -2499,6 +2908,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 val delaySec = ((params.optLong("delayMs", 2000L) + 500L) / 1000L).coerceAtLeast(1L)
                 val reason = params.str("reason").orEmpty().ifBlank { "网络波动" }
                 val statusText = params.str("focus") ?: "${reason}，${delaySec} 秒后重试 · 第 ${attempt}/${maxAttempts} 次"
+                val applyFocus = turnId == null || turnId == turnTracker.activeTurnId(key)
                 val endedAt = System.currentTimeMillis()
                 repo.update(key) { state ->
                     val rolledBack = if (clearPartialThought || discardUncommittedStep) {
@@ -2506,11 +2916,12 @@ class AgentHubController(val repo: ConversationRepository) {
                             state.items,
                             discardThought = clearPartialThought || discardUncommittedStep,
                             discardMessage = discardSoftReply || discardUncommittedStep,
+                            targetUserMessageId = targetUserId,
                         )
                     } else state.items
-                    val lastUserIdx = rolledBack.indexOfLast { it is TimelineItem.UserMessage }
+                    val range = resolveTurnSliceRange(rolledBack, targetUserId)
                     val nextItems = rolledBack.mapIndexedNotNull { idx, item ->
-                        if (idx <= lastUserIdx) return@mapIndexedNotNull item
+                        if (idx < range.startIdx || idx >= range.endExclusive) return@mapIndexedNotNull item
                         when {
                             discardSoftReply && item is TimelineItem.AgentMessage && (item.id == oldStreamId || item.text.contains("network issue", ignoreCase = true) || item.text.trim().startsWith("⚠")) -> null
                             clearPartialThought && item is TimelineItem.Reasoning && (item.id == oldThoughtId || item.streaming) -> null
@@ -2523,15 +2934,18 @@ class AgentHubController(val repo: ConversationRepository) {
                             else -> item
                         }
                     }
-                    state.copy(items = nextItems, focusText = statusText)
+                    state.copy(items = nextItems, focusText = if (applyFocus) statusText else state.focusText)
                 }
             }
-            "acp-update" -> handleAcpUpdate(key, params.optJSONObject("update") ?: return)
+            "acp-update" -> handleAcpUpdate(key, params.optJSONObject("update") ?: return, turnId)
         }
     }
 
-    private fun handleAcpUpdate(key: ConversationKey, update: JSONObject) {
+    private fun handleAcpUpdate(key: ConversationKey, update: JSONObject, turnId: String? = null) {
         val type = update.optString("sessionUpdate")
+        val beforeItemId = resolveInsertBeforeItemId(key, turnId)
+        val slot = streamSlotKey(key, turnId)
+        val isLatestTurn = turnId == null || turnId == turnTracker.activeTurnId(key)
         if (type in setOf("user_message_complete", "agent_message_chunk", "agent_thought_chunk", "tool_call", "plan")) {
             userStreams[key]?.boundary { id, text -> appendUserChunk(key, id, text) }
         }
@@ -2545,13 +2959,15 @@ class AgentHubController(val repo: ConversationRepository) {
                 }
             }
             "session_info_update" -> {
-                val newTitle = update.cleanStr("title") ?: update.cleanStr("name")
+                val rawTitle = update.cleanStr("title") ?: update.cleanStr("name")
                 val newPreview = update.cleanStr("preview") ?: update.cleanStr("summary")
-                if (newTitle != null || newPreview != null) {
+                if (rawTitle != null || newPreview != null) {
                     repo.update(key) { st ->
-                        st.copy(
+                        val resolvedTitle = ConversationTitlePolicy.resolveIncomingAcpTitle(st, rawTitle, explicit = false)
+                        if (resolvedTitle == null && newPreview == null) st
+                        else st.copy(
                             summary = st.summary.copy(
-                                title = newTitle ?: st.summary.title,
+                                title = resolvedTitle ?: st.summary.title,
                                 preview = newPreview ?: st.summary.preview,
                                 updatedAt = System.currentTimeMillis(),
                             ),
@@ -2559,55 +2975,54 @@ class AgentHubController(val repo: ConversationRepository) {
                     }
                 }
             }
-            "agent_message_complete" -> closeActiveMessage(key)
-            "agent_thought_complete" -> closeActiveThought(key)
+            "agent_message_complete" -> closeActiveMessage(key, turnId)
+            "agent_thought_complete" -> closeActiveThought(key, turnId)
             "agent_message_chunk" -> {
                 val text = update.optJSONObject("content")?.optString("text") ?: update.optString("text")
                 if (text.isEmpty()) return
-                if (activeStreamMsgId[key] == null && (isSoftAgentErrorMessage(text) || isSyntheticInterruptMarkerText(text))) {
+                if (activeStreamMsgId[slot] == null && (isSoftAgentErrorMessage(text) || isSyntheticInterruptMarkerText(text))) {
                     // 兜底拦截未升级或直连驱动发出的单块软错误/合成中断占位文本，避免在正文区闪现多余气泡。
                     return
                 }
-                if (text.isNotBlank() && !text.trim().startsWith("⚠")) {
+                if (isLatestTurn && text.isNotBlank() && !text.trim().startsWith("⚠")) {
                     clearTransientNetworkFocusIfPresent(repo, key)
                 }
-                closeActiveThought(key)
+                closeActiveThought(key, turnId)
                 val incomingId = update.str("itemId")?.takeIf { it.isNotBlank() }
-                val prevId = activeStreamMsgId[key]
+                val prevId = activeStreamMsgId[slot]
                 if (incomingId != null && prevId != null && prevId != incomingId) {
-                    closeActiveMessage(key)
+                    closeActiveMessage(key, turnId)
                 }
-                val id = incomingId?.also { activeStreamMsgId[key] = it }
-                    ?: activeStreamMsgId.getOrPut(key) { "agent-" + newId() }
-                repo.appendStreamingDelta(key, id, text, "agent") { TimelineItem.AgentMessage(id, "", streaming = true) }
+                val id = incomingId?.also { activeStreamMsgId[slot] = it }
+                    ?: activeStreamMsgId.getOrPut(slot) { "agent-" + newId() }
+                repo.appendStreamingDelta(key, id, text, "agent", beforeItemId = beforeItemId) {
+                    TimelineItem.AgentMessage(id, "", streaming = true)
+                }
             }
             "agent_thought_chunk" -> {
                 val raw = update.optJSONObject("content")?.optString("text") ?: update.optString("text")
                 if (raw.isEmpty()) return
-                if (raw.isNotBlank()) clearTransientNetworkFocusIfPresent(repo, key)
-                closeActiveMessage(key)
+                if (isLatestTurn && raw.isNotBlank()) clearTransientNetworkFocusIfPresent(repo, key)
+                closeActiveMessage(key, turnId)
                 val incomingId = update.str("itemId")?.takeIf { it.isNotBlank() }
-                val prevId = activeThoughtMsgId[key]
+                val prevId = activeThoughtMsgId[slot]
                 if (incomingId != null && prevId != null && prevId != incomingId) {
-                    closeActiveThought(key)
+                    closeActiveThought(key, turnId)
                 }
-                val id = incomingId?.also { activeThoughtMsgId[key] = it }
-                    ?: activeThoughtMsgId.getOrPut(key) { "thought-" + newId() }
+                val id = incomingId?.also { activeThoughtMsgId[slot] = it }
+                    ?: activeThoughtMsgId.getOrPut(slot) { "thought-" + newId() }
                 val now = System.currentTimeMillis()
                 val cleaned = if (raw.contains("\n\n\n")) raw.replace(MULTI_NL_RE, "\n\n") else raw
-                repo.appendStreamingDelta(key, id, cleaned, "reasoning") { TimelineItem.Reasoning(id, "", streaming = true, startedAtMs = now) }
+                repo.appendStreamingDelta(key, id, cleaned, "reasoning", beforeItemId = beforeItemId) {
+                    TimelineItem.Reasoning(id, "", streaming = true, startedAtMs = now)
+                }
             }
             "tool_call", "tool_call_update" -> {
-                clearTransientNetworkFocusIfPresent(repo, key)
-                val explicitCallId = update.str("toolCallId")?.takeIf { it.isNotBlank() }
-                // 缺工具 ID 时用 title/kind/rawInput 生成稳定哈希，让后续无 ID 的 tool_call_update 能配对到同一张卡。
-                val callId = explicitCallId ?: run {
-                    val seed = listOf(update.optString("title"), update.optString("kind"), update.opt("rawInput")?.toString().orEmpty()).joinToString("|")
-                    "tool-" + seed.hashCode().toUInt().toString(16)
-                }
+                if (isLatestTurn) clearTransientNetworkFocusIfPresent(repo, key)
+                val callId = update.str("toolCallId") ?: ("tool-" + newId())
                 val existing = repo.findItem(key, callId)
-                val title = update.str("title")?.takeIf { it.isNotBlank() }
-                    ?: (existing as? TimelineItem.ToolCall)?.name.orEmpty()
+                val incomingTitle = update.str("title")?.takeIf { it.isNotBlank() }
+                val title = incomingTitle ?: (existing as? TimelineItem.ToolCall)?.name.orEmpty()
                 val kindStr = update.str("kind")?.takeIf { it.isNotBlank() }?.lowercase()
                     ?: (existing as? TimelineItem.ToolCall)?.kind.orEmpty()
                 val rawInputObj = toolInputObject(update.opt("rawInput"))
@@ -2617,17 +3032,19 @@ class AgentHubController(val repo: ConversationRepository) {
                 if (callId in metaTools || isAcpMetaToolTitle(title)) {
                     // 闭合当前思考/正文气泡避免跨元工具无缝粘连，但不插入已提交工具卡，保留断连回滚能力。
                     if (update.optString("sessionUpdate") == "tool_call") {
-                        closeActiveMessage(key)
-                        closeActiveThought(key)
+                        closeActiveMessage(key, turnId)
+                        closeActiveThought(key, turnId)
                     }
-                    metaTools.update(callId, title, rawInputObj, update.optString("status"))?.let { (metaTitle, input) ->
-                        tryApplyAcpStepChecklist(key, metaTitle, input)
+                    if (isLatestTurn) {
+                        metaTools.update(callId, title, rawInputObj, update.optString("status"))?.let { (metaTitle, input) ->
+                            tryApplyAcpStepChecklist(key, metaTitle, input)
+                        }
                     }
                     return
                 }
                 if (update.optString("sessionUpdate") == "tool_call") {
-                    closeActiveMessage(key)
-                    closeActiveThought(key)
+                    closeActiveMessage(key, turnId)
+                    closeActiveThought(key, turnId)
                 }
                 val st = when (update.optString("status").lowercase()) {
                     "completed" -> ItemStatus.COMPLETED
@@ -2645,8 +3062,11 @@ class AgentHubController(val repo: ConversationRepository) {
                     ?: update.optJSONArray("locations")?.takeIf { it.length() > 0 }?.let { jsonOf("locations" to it).toString() }.orEmpty()
                 val rawOutputAny = update.opt("rawOutput")?.takeUnless { it == JSONObject.NULL }
                 val contentBlocks = update.arr("content").objects()
-                val diffBlocks = extractAcpFileDiffs(kindStr, rawInputObj, contentBlocks)
-                val outputText = extractAcpOutputText(rawOutputAny, contentBlocks)
+                val terminal = acpTerminalEvent(update, contentBlocks)
+                val terminalCalls = terminalAcpCalls.getOrPut(key) { mutableSetOf() }
+                if (terminal.isTerminal) terminalCalls.add(callId)
+                val diffBlocks = acpFileDiffs(kindStr, rawInputObj, contentBlocks)
+                val outputText = extractAcpOutputText(rawOutputAny, contentBlocks, rawInputObj)
 
                 // 原生计划 Artifact 文件识别（implementation_plan.md / plan.md / ArtifactMetadata 计划文档 / ACP locations）
                 val locations = update.arr("locations").objects()
@@ -2663,31 +3083,47 @@ class AgentHubController(val repo: ConversationRepository) {
                         requestFeedback = reqFeedback,
                         summary = writtenPlan.summary,
                         artifactType = writtenPlan.artifactType,
-                    ))
+                    ), beforeItemId = beforeItemId)
                 }
 
                 // Keep edit calls with no diff as tools so their parameters and errors remain visible.
                 val isFileEdit = existing is TimelineItem.FileEdit || diffBlocks.isNotEmpty()
                 val rawCommand = rawInputObj?.str("command") ?: rawInputObj?.str("cmd") ?: rawInputObj?.str("CommandLine")
-                val isCommand = existing is TimelineItem.CommandRun || (!isFileEdit && (kindStr == "execute" || rawCommand != null))
+                val hasOrchestrationScript = hasToolScriptInput(rawInputObj)
+                val isCommand = existing is TimelineItem.CommandRun || (!isFileEdit && (rawCommand != null || terminal.isTerminal || (kindStr == "execute" && !hasOrchestrationScript)))
 
                 when {
                     isFileEdit -> {
-                        repo.upsertItem(key, TimelineItem.FileEdit(callId, diffBlocks, st).preserveToolDetails(existing))
+                        repo.upsertItem(key, TimelineItem.FileEdit(callId, diffBlocks, st).preserveToolDetails(existing), beforeItemId = beforeItemId)
                     }
                     isCommand -> {
                         commandStartedAt.putIfAbsent(callId, System.currentTimeMillis())
-                        val cmd = rawCommand ?: (existing as? TimelineItem.CommandRun)?.command ?: title.ifBlank { "执行命令" }
-                        val cmdCwd = rawInputObj?.str("cwd") ?: rawInputObj?.str("Cwd") ?: rawInputObj?.str("WorkingDirectory")
-                        val exitCode = (rawOutputAny as? JSONObject)?.let { o ->
+                        val titleCommand = if (terminal.isTerminal || callId in terminalCalls) {
+                            acpCommandTitle(incomingTitle, rawCommand?.isNotBlank() == true)
+                        } else null
+                        val previousCommand = (existing as? TimelineItem.CommandRun)?.command?.takeIf { it.isNotBlank() }
+                        val cmd = rawCommand?.takeIf { it.isNotBlank() } ?: titleCommand ?: previousCommand
+                            ?: title.ifBlank { "执行命令" }
+                        val cmdCwd = rawInputObj?.str("cwd") ?: rawInputObj?.str("Cwd") ?: terminal.cwd
+                            ?: (existing as? TimelineItem.CommandRun)?.cwd
+                        val exitCode = terminal.exitCode ?: (rawOutputAny as? JSONObject)?.let { o ->
                             if (o.has("exitCode")) o.optInt("exitCode") else if (o.has("exit_code")) o.optInt("exit_code") else null
                         } ?: if (st == ItemStatus.COMPLETED) 0 else null
                         val durMs = if (st == ItemStatus.COMPLETED || st == ItemStatus.FAILED) {
                             commandStartedAt.remove(callId)?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
                         } else null
-                        val output = outputText ?: (existing as? TimelineItem.ToolCall)?.result
+                        val previousOutput = (existing as? TimelineItem.CommandRun)?.output.orEmpty()
+                        // Legacy pi-acp sessions stream bash output as `_meta.terminal_output.data` deltas.
+                        val output = when {
+                            terminal.outputDelta != null -> (previousOutput + terminal.outputDelta).takeLast(200_000)
+                            outputText != null -> outputText
+                            else -> previousOutput.ifBlank { (existing as? TimelineItem.ToolCall)?.result.orEmpty() }
+                        }
                         repo.upsertItem(key, TimelineItem.CommandRun(callId, cmd, cmdCwd,
-                            output.orEmpty().takeLast(200_000), exitCode, st, durationMs = durMs).preserveToolDetails(existing))
+                            output, exitCode, st, durationMs = durMs).preserveToolDetails(existing), beforeItemId = beforeItemId)
+                        if (st == ItemStatus.COMPLETED || st == ItemStatus.FAILED || st == ItemStatus.DECLINED) {
+                            terminalCalls.remove(callId)
+                        }
                     }
                     else -> {
                         val normalizedName = when (kindStr) {
@@ -2698,15 +3134,15 @@ class AgentHubController(val repo: ConversationRepository) {
                         }
                         val preservedKind = kindStr.takeIf { it.isNotBlank() }
                         repo.upsertItem(key, TimelineItem.ToolCall(callId, normalizedName, input, outputText, st,
-                            kind = preservedKind).preserveToolDetails(existing))
+                            kind = preservedKind).preserveToolDetails(existing), beforeItemId = beforeItemId)
                     }
                 }
             }
             "plan" -> {
-                clearTransientNetworkFocusIfPresent(repo, key)
+                if (isLatestTurn) clearTransientNetworkFocusIfPresent(repo, key)
                 val steps = parsePlanSteps(update.arr("entries"))
                 val explanation = update.str("explanation") ?: update.str("title")
-                if (update.optJSONArray("entries") != null || update.optBoolean("clear", false)) {
+                if (isLatestTurn && (update.optJSONArray("entries") != null || update.optBoolean("clear", false))) {
                     repo.update(key) { it.copy(plan = steps, planExplanation = if (steps.isEmpty()) null else explanation ?: it.planExplanation) }
                 }
                 val planMd = update.str("markdown") ?: update.str("text") ?: update.str("plan")
@@ -2715,9 +3151,9 @@ class AgentHubController(val repo: ConversationRepository) {
                     val planId = update.str("id") ?: planPath?.let(::sanitizeBrainPlanId) ?: "acp-plan-${key.id}"
                     val reqFeedback = update.optBoolean("requestFeedback", false)
                     val artType = update.str("artifactType") ?: inferPlanArtifactType(planPath)
-                    if (artType == "task" && update.optJSONArray("entries") == null && !update.optBoolean("clear")) {
+                    if (isLatestTurn && artType == "task" && update.optJSONArray("entries") == null && !update.optBoolean("clear")) {
                         val checklist = parsePlanChecklist(planMd)
-                        repo.update(key) { it.copy(plan = checklist, planExplanation = if (checklist.isEmpty()) null else "执行步骤") }
+                        repo.update(key) { it.copy(plan = checklist, planExplanation = null) }
                     }
                     repo.upsertItem(key, TimelineItem.Plan(
                         id = planId,
@@ -2728,7 +3164,7 @@ class AgentHubController(val repo: ConversationRepository) {
                         requestFeedback = reqFeedback,
                         summary = update.str("summary"),
                         artifactType = artType,
-                    ))
+                    ), beforeItemId = beforeItemId)
                 }
             }
             "plan_update" -> {
@@ -2745,45 +3181,50 @@ class AgentHubController(val repo: ConversationRepository) {
             }
             "focus_update" -> {
                 val focus = update.str("focus") ?: update.str("text")
-                if (!focus.isNullOrBlank()) {
+                if (isLatestTurn && !focus.isNullOrBlank()) {
                     repo.update(key) { it.copy(focusText = focus) }
+                }
+            }
+            "session_title_update" -> {
+                val rawTitle = update.str("title")
+                val explicit = update.optBoolean("explicit", false)
+                if (!rawTitle.isNullOrBlank()) {
+                    repo.update(key) { st ->
+                        val resolved = ConversationTitlePolicy.resolveIncomingAcpTitle(st, rawTitle, explicit = explicit)
+                        if (resolved == null || resolved == st.summary.title) st
+                        else st.copy(summary = st.summary.copy(title = resolved))
+                    }
                 }
             }
             "available_commands_update" -> {
                 dynamicCommands[key] = update.arr("availableCommands").objects().mapNotNull {
                     val name = it.optString("name").removePrefix("/")
-                    if (name.isBlank()) null else SlashCommand(name, it.optString("description"))
+                    if (name.isBlank()) null else SlashCommand(
+                        name = name,
+                        description = it.optString("description"),
+                        argumentHint = it.str("argumentHint") ?: "",
+                        aliases = it.arr("aliases").strings(),
+                    )
                 }
             }
             "current_mode_update" -> {
-                update.str("currentModeId")?.let { m -> repo.update(key) { it.copy(permissionMode = m) } }
+                update.str("currentModeId")?.let { m -> repo.update(key) { applyAcpCurrentModeUpdate(key.engine, it, m) } }
             }
             "config_option_update" -> {
                 val arr = update.optJSONArray("configOptions")
                 updateConfigOptions(key, arr)
-                parseConfigOptions(arr).firstOrNull { it.id == "thought_level" }?.currentValue?.let { eff ->
-                    repo.update(key) { it.copy(effort = eff) }
+                normalizeEffortValue(parseConfigOptions(arr).firstOrNull { it.id == "thought_level" }?.currentValue)?.let { eff ->
+                    repo.update(key) { st -> st.copy(effort = clampEffort(settings, st.providerId, st.model, eff)) }
                 }
             }
             "usage_update" -> {
-                val used = update.optLong("used", -1L)
-                val size = update.optLong("size", -1L).takeIf { it > 0L }
-                if (used >= 0L || size != null) {
-                    repo.update(key) { state ->
-                        val prev = state.tokenUsage
-                        state.copy(
-                            tokenUsage = TokenUsage(
-                                totalTokens = if (used >= 0L) used else (prev?.totalTokens ?: 0L),
-                                inputTokens = prev?.inputTokens ?: if (used >= 0L) used else 0L,
-                                cachedInputTokens = prev?.cachedInputTokens ?: 0L,
-                                cacheWriteTokens = prev?.cacheWriteTokens ?: 0L,
-                                outputTokens = prev?.outputTokens ?: 0L,
-                                reasoningTokens = prev?.reasoningTokens ?: 0L,
-                                contextWindow = size ?: prev?.contextWindow ?: inferModelContextWindow(state.model),
-                                sessionTotalTokens = prev?.sessionTotalTokens,
-                            ),
-                        )
-                    }
+                repo.update(key) { state ->
+                    val next = applyLiveUsageUpdate(
+                        state.tokenUsage,
+                        update,
+                        contextWindowFor(state.providerId, state.model) ?: inferModelContextWindow(state.model),
+                    )
+                    if (next == null || next == state.tokenUsage) state else state.copy(tokenUsage = next)
                 }
             }
             "available_models_update" -> {
@@ -2844,7 +3285,7 @@ class AgentHubController(val repo: ConversationRepository) {
         val artifactMeta = rawInput?.optJSONObject("ArtifactMetadata")
         val hasArtifactMeta = artifactMeta != null
         val lowerTitle = title.lowercase()
-        val isPlanTool = lowerTitle == "exitplanmode" || lowerTitle.contains("plan_artifact") || isPlanArtifactPath(path) ||
+        val isPlanTool = lowerTitle == "exitplanmode" || lowerTitle == "exit_plan_mode" || lowerTitle.contains("plan_artifact") || isPlanArtifactPath(path) ||
             (hasArtifactMeta && path?.endsWith(".md", ignoreCase = true) == true)
         if (!isPlanTool) return null
         val text = rawInput?.str("Content")
@@ -2881,9 +3322,51 @@ class AgentHubController(val repo: ConversationRepository) {
         }
         if (stepArray != null) {
             val steps = parsePlanSteps(stepArray)
-            val explanation = rawInput.str("explanation") ?: rawInput.str("summary") ?: "${key.engine.label} 执行步骤"
+            val explanation = rawInput.str("explanation") ?: rawInput.str("summary")
             repo.update(key) { it.copy(plan = steps, planExplanation = if (steps.isEmpty()) null else explanation) }
             return true
+        }
+        if (norm in setOf("todowrite", "todo_write")) {
+            val ompOps = rawInput.optJSONArray("ops")
+            val ompPhases = rawInput.optJSONArray("phases")
+            if (ompOps != null || ompPhases != null) {
+                val collected = mutableListOf<PlanStep>()
+                fun collectTasks(phaseList: JSONArray?) {
+                    phaseList?.objects()?.forEach { phase ->
+                        val tasks = phase.optJSONArray("tasks") ?: phase.optJSONArray("items")
+                        tasks?.objects()?.forEach { task ->
+                            val label = task.str("content") ?: task.str("title") ?: task.str("step") ?: return@forEach
+                            val st = when (task.optString("status").lowercase()) {
+                                "completed", "done" -> "completed"
+                                "in_progress", "active", "running" -> "in_progress"
+                                else -> "pending"
+                            }
+                            collected += PlanStep(step = label, status = st)
+                        }
+                    }
+                }
+                collectTasks(ompPhases)
+                ompOps?.objects()?.forEach { op ->
+                    when (op.optString("op").lowercase()) {
+                        "replace" -> {
+                            collected.clear()
+                            collectTasks(op.optJSONArray("phases"))
+                        }
+                        "add_phase" -> {
+                            val single = JSONArray().apply { put(op) }
+                            collectTasks(single)
+                        }
+                        "add_task" -> {
+                            val label = op.str("content") ?: op.str("title")
+                            if (!label.isNullOrBlank()) collected += PlanStep(step = label, status = "pending")
+                        }
+                    }
+                }
+                if (collected.isNotEmpty()) {
+                    repo.update(key) { it.copy(plan = collected) }
+                    return true
+                }
+            }
         }
         if (norm == "task_boundary") {
             val taskName = rawInput.str("TaskName") ?: return false
@@ -2898,51 +3381,8 @@ class AgentHubController(val repo: ConversationRepository) {
         return false
     }
 
-    private fun extractAcpFileDiffs(kind: String, rawInput: JSONObject?, contentBlocks: List<JSONObject>): List<FileDiff> {
-        val diffs = mutableListOf<FileDiff>()
-        for (block in contentBlocks) {
-            if (block.optString("type").equals("diff", ignoreCase = true)) {
-                val path = block.str("path") ?: continue
-                val precomputed = block.str("diff")
-                val oldText = block.optString("oldText", "")
-                val newText = block.optString("newText", "")
-                val editKind = block.str("kind")?.takeIf { it in setOf("add", "delete", "update") } ?: when {
-                    oldText.isEmpty() && newText.isNotEmpty() -> "add"
-                    newText.isEmpty() && oldText.isNotEmpty() -> "delete"
-                    else -> "update"
-                }
-                val diffBody = precomputed ?: unifiedDiff(path, oldText, newText)
-                diffs += FileDiff(path, editKind, diffBody)
-            }
-        }
-        if (diffs.isNotEmpty() || rawInput == null) return diffs
-        val path = rawInput.str("path") ?: rawInput.str("file_path") ?: rawInput.str("filePath")
-            ?: rawInput.str("Path") ?: rawInput.str("AbsolutePath") ?: rawInput.str("TargetFile") ?: return emptyList()
-        // Antigravity 大写别名：{Path, Content} / {Path, Edits:[{Target, Replacement}]}。
-        val edits = rawInput.optJSONArray("Edits")?.objects().orEmpty()
-        if (edits.isNotEmpty()) {
-            val body = edits.joinToString("\n") {
-                val target = it.str("Target") ?: it.str("target").orEmpty()
-                val replacement = it.str("Replacement") ?: it.str("replacement").orEmpty()
-                unifiedDiff(path, target, replacement)
-            }
-            return listOf(FileDiff(path, "update", body))
-        }
-        return when {
-            rawInput.has("old_string") || rawInput.has("new_string") ->
-                listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("old_string"), rawInput.optString("new_string"))))
-            rawInput.has("oldText") || rawInput.has("newText") ->
-                listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("oldText"), rawInput.optString("newText"))))
-            (kind == "write" || kind == "edit") && (rawInput.has("content") || rawInput.has("Content")) ->
-                listOf(FileDiff(path, "add", unifiedDiff(path, "", rawInput.optString("content").ifBlank { rawInput.optString("Content") })))
-            kind == "delete" ->
-                listOf(FileDiff(path, "delete", ""))
-            else -> emptyList()
-        }
-    }
-
-    private fun extractAcpOutputText(rawOutput: Any?, contentBlocks: List<JSONObject>): String? =
-        toolOutputText(rawOutput, JSONArray(contentBlocks))
+    private fun extractAcpOutputText(rawOutput: Any?, contentBlocks: List<JSONObject>, rawInput: JSONObject?): String? =
+        toolOutputTextWithoutInputEcho(rawOutput, JSONArray(contentBlocks), rawInput)
 
     /** Antigravity / 外部 Agent 的 `/usage` 本地实时统计与官方云端限额窗口查询。 */
     suspend fun usageReport(key: ConversationKey): EngineUsageReport {
@@ -3053,6 +3493,7 @@ class AgentHubController(val repo: ConversationRepository) {
         val newKey = key.newCopyKey(session.cleanStr("id"))
         updateSessionMetadata(newKey, session)
         val current = repo.state(key)
+        val (forkedMode, forkedBypass) = extractHubSessionPermissions(key.engine, session, current?.permissionMode ?: "default", current?.bypassPermissions == true)
         repo.update(newKey) {
             ConversationState(
                 summary = ConversationSummary(
@@ -3066,7 +3507,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 providerId = session.str("providerId") ?: current?.providerId,
                 model = session.str("model") ?: current?.model,
                 effort = session.str("effort") ?: current?.effort,
-                permissionMode = session.str("mode") ?: current?.permissionMode ?: "default",
+                permissionMode = forkedMode, bypassPermissions = forkedBypass,
                 additionalDirectories = session.arr("additionalDirectories").strings(),
             )
         }
@@ -3083,7 +3524,7 @@ class AgentHubController(val repo: ConversationRepository) {
         repo.notify("已添加工作目录 $dir，下次发送时生效")
     }
 
-    /** 同步原生 `agy` TUI 创建的持久化会话到 Solbraid 列表。 */
+    /** 同步原生 `agy` TUI 创建的持久化会话到 Galiais 列表。 */
     suspend fun syncAgyNativeSessions(cwd: String? = null, agentId: String = "antigravity"): Int {
         val res = runtime.hubRequest("sessions/syncAcp", jsonOf("agentId" to agentId, "cwd" to cwd), timeoutMs = 30_000)
         return res.optInt("imported", 0)
@@ -3152,6 +3593,77 @@ class AgentHubController(val repo: ConversationRepository) {
                 else -> customName ?: "子代理回复"
             }
             SubagentMessageEntry(role = roleName, title = title, body = body)
+        }
+    }
+
+    /** 列举 OpenCode / OMP 等 ACP Agent 的原生子代理会话（含克隆 Agent 的隔离目录）。 */
+    suspend fun listNativeSubagentDescriptors(key: ConversationKey): List<SubagentDescriptor> {
+        val remoteId = repo.state(key)?.remoteSessionId
+        val res = runtime.hubRequest(
+            "subagents/list",
+            jsonOf(
+                "agentId" to key.engine.id,
+                "sessionId" to key.id,
+                "remoteSessionId" to remoteId,
+                "limit" to 100,
+            ),
+            timeoutMs = 15_000,
+        )
+        return res.arr("subagents").objects().mapNotNull { item ->
+            val id = item.cleanStr("id") ?: return@mapNotNull null
+            val role = item.cleanStr("role")
+            val agentName = item.cleanStr("agentType")
+            val title = item.cleanStr("title") ?: role ?: id.take(12)
+            SubagentDescriptor(
+                id = id,
+                title = title,
+                role = role,
+                agentType = agentName,
+                status = item.cleanStr("status"),
+                preview = item.cleanStr("preview"),
+                promptPreview = item.cleanStr("promptPreview") ?: item.cleanStr("preview"),
+                toolCallId = item.cleanStr("toolCallId"),
+                remoteId = item.cleanStr("remoteId") ?: id,
+                updatedAt = item.optLong("updatedAt", 0L),
+            )
+        }
+    }
+
+    /** 读取 OpenCode / OMP 原生子代理的完整轨迹；缺少 ID 时由 hub 按角色或首条指令回退匹配。 */
+    suspend fun nativeSubagentMessages(
+        key: ConversationKey,
+        subagentId: String?,
+        role: String?,
+        prompt: String?,
+        title: String?,
+        includeThoughts: Boolean,
+    ): List<SubagentMessageEntry> {
+        val remoteId = repo.state(key)?.remoteSessionId
+        val params = jsonOf(
+            "agentId" to key.engine.id,
+            "sessionId" to key.id,
+            "remoteSessionId" to remoteId,
+            "includeThoughts" to includeThoughts,
+            "limit" to 240,
+        )
+        subagentId?.trim()?.takeIf(String::isNotBlank)?.let { params.put("subagentId", it) }
+        role?.trim()?.takeIf(String::isNotBlank)?.let { params.put("role", it) }
+        prompt?.trim()?.takeIf(String::isNotBlank)?.let { params.put("prompt", it.take(1600)) }
+        title?.trim()?.takeIf(String::isNotBlank)?.let { params.put("title", it) }
+        val res = runtime.hubRequest("subagents/messages", params, timeoutMs = 20_000)
+        return res.arr("messages").objects().mapNotNull { m ->
+            val roleName = m.cleanStr("role") ?: "assistant"
+            if (!includeThoughts && roleName == "thought") return@mapNotNull null
+            val body = m.optString("text").trim()
+            if (body.isEmpty()) return@mapNotNull null
+            val customName = m.cleanStr("name")
+            val entryTitle = when (roleName) {
+                "user" -> customName ?: "任务指令"
+                "thought" -> customName ?: "推理过程"
+                "tool" -> customName ?: "工具输出"
+                else -> customName ?: "子代理回复"
+            }
+            SubagentMessageEntry(role = roleName, title = entryTitle, body = body)
         }
     }
 
@@ -3320,13 +3832,14 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
             val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
             val resolvedParentKind = explicitParentKind ?: if (parentId != null && delegatedHint) ConversationParentKind.DELEGATION else null
+            val key = ConversationKey(kind, id)
             ConversationSummary(
-                key = ConversationKey(kind, id),
-                title = s.str("title") ?: "新会话",
-                preview = s.optString("preview"),
+                key = key,
+                title = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(s.str("title").orEmpty()).ifBlank { "新会话" },
+                preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(s.optString("preview")),
                 cwd = s.str("cwd") ?: DEFAULT_WORKSPACE,
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
-                running = s.optBoolean("running"),
+                running = hub.turnTracker.restoreRunning(key, s.optBoolean("running"), s.str("activeTurnId")) || hub.turnTracker.hasActiveTurn(key),
                 parent = parentId?.let { ConversationKey(kind, it) },
                 parentKind = resolvedParentKind,
             ).asIndependentCopy()
@@ -3343,15 +3856,16 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val providerId = session.str("providerId")
         val rawModel = session.str("model")
         val (model, splitEff) = if (kind.isAntigravityFamily && providerId == null) hub.splitAgyModelEffort(rawModel) else rawModel to null
-        val mode = session.str("mode") ?: if (kind.isAntigravityFamily) settings.state.value.antigravityPermissionMode else "default"
-        val effort = session.str("effort") ?: splitEff ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue
+        val mode = session.str("mode") ?: settings.state.value.defaultModeFor(kind)
+        val effort = normalizeEffortValue(session.str("effort") ?: splitEff ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue)
         hub.updateSessionMetadata(key, session)
-        val resolvedEffort = effort ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue
+        val resolvedEffort = normalizeEffortValue(effort ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue)
         val telem = session.optJSONObject("telemetry")
         val restoredContextUsed = session.optLong("lastContextUsed", 0L).takeIf { it > 0L }
             ?: telem?.optLong("contextUsed", 0L)?.takeIf { it > 0L }
         val restoredContextWindow = session.optLong("lastContextWindow", 0L).takeIf { it > 0L }
             ?: telem?.optLong("contextWindow", 0L)?.takeIf { it > 0L }
+        val capabilityWindow = contextWindowFor(providerId, model)
         val restoredUsage = if (restoredContextUsed != null && restoredContextUsed > 0L) {
             TokenUsage(
                 totalTokens = restoredContextUsed,
@@ -3359,31 +3873,35 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 cachedInputTokens = telem?.optLong("cachedInputTokens", 0L) ?: 0L,
                 cacheWriteTokens = telem?.optLong("cacheWriteTokens", 0L) ?: 0L,
                 outputTokens = telem?.optLong("totalOutputTokens", 0L) ?: 0L,
+                reasoningTokens = telem?.optLong("reasoningTokens", 0L) ?: 0L,
                 contextWindow = restoredContextWindow,
                 sessionTotalTokens = telem?.optLong("totalTokens", 0L)?.takeIf { it > 0L },
             )
         } else null
         repo.update(key, restoringHistory = true) { state ->
+            val (loadedMode, loadedBypass) = extractHubSessionPermissions(kind, session, mode, state.bypassPermissions)
             state.copy(
                 summary = state.summary.copy(
-                    // 本地首条预览/重命名优先，Hub 记录的占位或旧标题不得覆盖。
-                    title = if (before?.summary?.title == state.summary.title)
-                        mergeListedTitle(state.summary.title, session.str("title").orEmpty()) else state.summary.title,
+                    title = ConversationTitlePolicy.mergeTitle(session.str("title") ?: state.summary.title, before?.summary?.title, state.summary.title),
                     cwd = session.str("cwd") ?: state.summary.cwd,
                 ),
                 items = state.mergeHistoryItems(before, items),
-                historyCursor = mergeHistoryCursor(state.items, state.historyCursor, items, res.str("nextCursor")),
-                plan = if (before?.plan !== state.plan) state.plan else if (session.has("plan") || restoredSteps.isNotEmpty()) restoredSteps else state.plan,
-                planExplanation = if (before?.plan !== state.plan) state.planExplanation else if (session.has("plan")) restoredPlanExpl else restoredPlanExpl ?: state.planExplanation,
+                historyCursor = res.str("nextCursor"),
+                plan = if (before?.plan !== state.plan) state.plan else if (session.has("plan") || restoredSteps.isNotEmpty()) restoredSteps.takeUnless { it.hasEnded() }.orEmpty() else state.plan,
+                planExplanation = if (before?.plan !== state.plan) state.planExplanation else if (restoredSteps.hasEnded()) null else if (session.has("plan")) restoredPlanExpl else restoredPlanExpl ?: state.planExplanation,
                 loaded = true,
-                running = if (before?.running != state.running) state.running else session.optBoolean("running"),
+                running = if (before?.running != state.running) state.running else
+                    hub.turnTracker.restoreRunning(key, session.optBoolean("running"), session.str("activeTurnId"), session.str("activeUserMessageId")) || hub.turnTracker.hasActiveTurn(key),
                 providerId = providerId,
                 model = model,
-                effort = if (providerId != null) session.str("effort") else resolvedEffort,
-                permissionMode = mode,
+                effort = clampEffort(settings, providerId, model, if (providerId != null) normalizeEffortValue(session.str("effort")) else resolvedEffort),
+                permissionMode = loadedMode, bypassPermissions = loadedBypass,
                 remoteSessionId = session.str("remoteSessionId"),
                 additionalDirectories = session.arr("additionalDirectories").strings().ifEmpty { state.additionalDirectories },
-                tokenUsage = if (before?.tokenUsage !== state.tokenUsage && state.tokenUsage != null) state.tokenUsage else restoredUsage ?: state.tokenUsage,
+                tokenUsage = if (before?.tokenUsage !== state.tokenUsage && state.tokenUsage != null) state.tokenUsage
+                    else (restoredUsage ?: state.tokenUsage)?.let { usage ->
+                        if (usage.contextWindow == null && capabilityWindow != null) usage.copy(contextWindow = capabilityWindow) else usage
+                    } ?: capabilityWindow?.let { TokenUsage(totalTokens = 0, inputTokens = 0, contextWindow = it) },
             )
         }
     }
@@ -3428,11 +3946,16 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                                 val dk = d.optString("kind", "update")
                                 val diffText = d.str("diff") ?: unifiedDiff(p, d.optString("oldText"), d.optString("newText"))
                                 FileDiff(p, dk, diffText)
+                            }.ifEmpty {
+                                // Old Pi/OMP records predate diff forwarding: rebuild the card from the tool input.
+                                if (st == ItemStatus.COMPLETED) acpFileDiffs(kindStr, toolInputObject(m.str("input")), emptyList()) else emptyList()
                             }
                             val cmd = m.str("command")
+                            val historyInput = toolInputObject(m.str("input"))
+                            val historyHasScript = hasToolScriptInput(historyInput)
                             when {
                                 diffs.isNotEmpty() -> add(TimelineItem.FileEdit(id, diffs, st))
-                                !cmd.isNullOrBlank() || kindStr == "execute" -> add(TimelineItem.CommandRun(
+                                !cmd.isNullOrBlank() || (kindStr == "execute" && !historyHasScript) -> add(TimelineItem.CommandRun(
                                     id = id,
                                     command = cmd ?: toolName.ifBlank { "执行命令" },
                                     cwd = m.str("cwd"),
@@ -3495,28 +4018,23 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                         }
                     }
                 }
-                val existingPlanPaths = filterIsInstance<TimelineItem.Plan>().mapNotNull { it.filePath }.toSet()
+                val existingPlans = filterIsInstance<TimelineItem.Plan>()
+                val existingPlanPaths = existingPlans.mapNotNull { it.filePath?.trimEnd('/') }.toSet()
+                val existingPlanIds = existingPlans.mapTo(hashSetOf()) { it.id }
                 session.arr("brainPlans").objects().forEach { bp ->
-                    val p = bp.str("path")
+                    val p = bp.str("path")?.trimEnd('/')
+                    val bpId = bp.str("id") ?: p?.let { hub.sanitizeBrainPlanId(it) }
                     val md = bp.optString("markdown")
-                    if (md.isBlank() || (p != null && p in existingPlanPaths)) return@forEach
-                    val reqFb = bp.optBoolean("requestFeedback", false)
+                    if (md.isBlank() || (p != null && p in existingPlanPaths) || (bpId != null && bpId in existingPlanIds)) return@forEach
                     add(TimelineItem.Plan(
-                        id = bp.str("id") ?: p?.let { hub.sanitizeBrainPlanId(it) } ?: "brain-${newId()}",
-                        text = md,
-                        title = bp.str("title") ?: extractPlanTitle(md, p),
-                        streaming = false,
-                        filePath = p,
-                        status = ItemStatus.COMPLETED,
-                        requestFeedback = reqFb,
-                        summary = bp.str("summary"),
-                        artifactType = bp.str("artifactType") ?: "plan",
+                        id = bpId ?: "brain-${newId()}", text = md,
+                        title = bp.str("title") ?: extractPlanTitle(md, p), streaming = false, filePath = p,
+                        status = ItemStatus.COMPLETED, requestFeedback = bp.optBoolean("requestFeedback", false),
+                        summary = bp.str("summary"), artifactType = bp.str("artifactType") ?: "plan",
                     ))
                 }
             }
-            val steps = session.optJSONArray("plan")?.let(::parsePlanSteps)
-                ?: builtItems.filterIsInstance<TimelineItem.Plan>().lastOrNull { it.artifactType == "task" }?.text?.let(::parsePlanChecklist)
-                ?: emptyList()
+            val steps = session.optJSONArray("plan")?.let(::parsePlanSteps) ?: emptyList()
             normalizeSoftErrorTimelineItems(deduplicateTurnReasoningAndReplies(builtItems, allTurns = true), allTurns = true) to steps
         }
     override suspend fun create(cwd: String, options: CreateOptions): ConversationKey {
@@ -3535,46 +4053,65 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             require(!resolvedModel.isNullOrBlank()) { "请填写服务商的模型 ID" }
             repo.syncProvidersNow()
         }
-        repo.envSsh.syncBeforeLaunch()
+        val desktop = options.desktop
+        if (desktop == null) repo.envSsh.syncBeforeLaunch()
         val isAgy = kind.isAntigravityFamily
-        val directApiKey = if (resolvedProviderId == null && isAgy) settings.antigravityApiKey() else null
-        val defaultMode = options.permissionMode ?: if (isAgy) st.antigravityPermissionMode else null
-        val rawEffort = options.effort ?: if (!options.inheritConfiguration && isAgy) st.antigravityEffort else null
+        val directApiKey = if (desktop == null && resolvedProviderId == null && isAgy) settings.antigravityApiKey() else null
+        val defaultMode = options.permissionMode ?: if (desktop == null && !kind.isPiFamily) st.defaultModeFor(kind) else null
+        val rawEffort = options.effort ?: if (!options.inheritConfiguration) st.defaultEffortFor(kind) else null
         val defaultEffort = rawEffort?.takeIf { effort ->
             val provider = st.provider(resolvedProviderId)
-            if (provider == null) effort in REASONING_EFFORT_VALUES
+            if (provider == null) effort in REASONING_EFFORT_VALUES || effort in st.customReasoningEfforts
             else effort in provider.reasoningEffortsFor(resolvedModel.orEmpty(), extraCustomEfforts = st.customReasoningEfforts)
         }
         require(options.effort == null || defaultEffort == options.effort) { "当前模型不支持所选推理强度" }
+        val requestedBypass = options.bypassPermissions ||
+            defaultMode in setOf("bypass", "bypassPermissions") ||
+            (!options.inheritConfiguration && options.permissionMode == null && st.defaultBypassPermissionsFor(kind))
         val res = runtime.hubRequest("sessions/create", jsonOf(
             "agentId" to kind.id,
+            "botBinding" to options.botBinding,
+            "botSession" to options.botSession,
+            "isSubagent" to true.takeIf { options.parent != null },
             "cwd" to normCwd,
             "model" to resolvedModel,
             "mode" to defaultMode,
             "effort" to defaultEffort,
             "sandbox" to (isAgy && st.antigravitySandbox),
-            "bypassPermissions" to (isAgy && defaultMode == "bypass"),
-            "agentName" to if (isAgy) st.antigravityAgent else null,
-            "transport" to if (isAgy) st.antigravityTransport else "acp",
+            "bypassPermissions" to requestedBypass,
+            "remoteEndpointId" to desktop?.id,
+            "remoteUpdatedAt" to desktop?.updatedAt,
+            "agentName" to if (desktop == null && isAgy) st.antigravityAgent else null,
+            "transport" to if (desktop == null && isAgy) st.antigravityTransport else "acp",
             "allowDelegation" to options.allowDelegation,
             "provider" to hub.providerPayload(kind.id, resolvedProviderId, resolvedModel),
             "apiKey" to directApiKey,
         ))
         val session = res.getJSONObject("session")
+        if (desktop != null) check(session.optJSONObject("launchOpts")?.str("remoteEndpointId") == desktop.id &&
+            !session.str("remoteSessionId").isNullOrBlank()) { "未确认 Antigravity 桌面会话" }
+        if (options.botSession && options.botBinding == null && (kind.isOpenCodeFamily || kind.isOmpFamily)) {
+            check(session.str("mode") == defaultMode && !defaultMode.isNullOrBlank() &&
+                session.opt("bypassPermissions") == requestedBypass) { "未确认 Bot 会话权限，请更新引擎后重试" }
+        }
         val id = session.getString("id")
         val key = ConversationKey(kind, id)
         hub.updateSessionMetadata(key, session)
-        val initialEffort = session.str("effort") ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue ?: defaultEffort
+        val initialEffort = clampEffort(settings, resolvedProviderId, resolvedModel, normalizeEffortValue(session.str("effort")) ?: normalizeEffortValue(hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue) ?: defaultEffort)
+        val initialWindow = st.provider(resolvedProviderId)?.capabilityFor(resolvedModel.orEmpty())?.contextWindow
+        val (createdMode, createdBypass) = extractHubSessionPermissions(kind, session, defaultMode ?: "default", requestedBypass)
         repo.update(key) {
             ConversationState(
                 summary = ConversationSummary(key, session.str("title") ?: "新会话", "", normCwd, System.currentTimeMillis(), parent = options.parent, parentKind = options.parentKind),
                 loaded = true,
+                desktop = desktop,
                 providerId = resolvedProviderId,
                 model = session.str("model") ?: resolvedModel,
                 effort = initialEffort,
-                permissionMode = session.str("mode") ?: defaultMode ?: "default",
+                permissionMode = createdMode, bypassPermissions = createdBypass,
                 remoteSessionId = session.str("remoteSessionId"),
                 additionalDirectories = session.arr("additionalDirectories").strings(),
+                tokenUsage = initialWindow?.let { TokenUsage(totalTokens = 0, inputTokens = 0, contextWindow = it) },
             )
         }
         return key
@@ -3605,13 +4142,15 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             startTurn(key, text, attachments, preInsertedClientId = clientId)
             return
         }
-        val alreadyInserted = current.items.any { it.id == clientId }
+        hub.closeActiveStreamsForSteer(key)
+        hub.turnTracker.markPendingSteer(key, clientId)
+        val alreadyInserted = repo.state(key)?.items?.any { it.id == clientId } == true
         val outgoing = if (alreadyInserted) null else repo.retainSentImages(key, clientId, text, attachments)
         if (outgoing != null) repo.upsertItem(key, outgoing)
         val imagesArr = JSONArray().apply {
             attachments.forEach { put(jsonOf("mimeType" to it.mimeType, "base64" to it.base64)) }
         }
-        val directApiKey = if (current.providerId == null && kind.isAntigravityFamily) settings.antigravityApiKey() else null
+        val directApiKey = if (current.desktop == null && current.providerId == null && kind.isAntigravityFamily) settings.antigravityApiKey() else null
         try {
             hub.expectUserEcho(key, clientId, text)
             val res = runtime.hubRequest("sessions/steer", jsonOf(
@@ -3623,22 +4162,38 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 "provider" to hub.providerPayload(kind.id, current.providerId, current.model),
                 "apiKey" to directApiKey,
             ), timeoutMs = 30_000)
-            if (res.optBoolean("accepted", false)) {
-                hub.turnTracker.markAccepted(key, clientId, res.str("turnId"))
+            val mode = res.str("mode")
+            val resTurnId = res.str("turnId")
+            when {
+                res.optBoolean("accepted", false) -> {
+                    hub.turnTracker.markAccepted(key, clientId, resTurnId)
+                }
+                mode == "native" || mode == "followup" -> {
+                    hub.turnTracker.bindTurnUserMessage(key, resTurnId, clientId)
+                }
+                else -> {
+                    hub.turnTracker.clearPendingSteer(key, clientId)
+                }
             }
         } catch (e: Exception) {
+            hub.turnTracker.clearPendingSteer(key, clientId)
             if (outgoing != null) {
                 repo.update(key) { st -> st.copy(items = st.items.filterNot { it.id == clientId }) }
+            }
+            if (!hub.turnTracker.hasActiveTurn(key) && repo.state(key)?.running == true) {
+                hub.finishTurn(key, null)
             }
             throw e
         }
     }
 
-    override suspend fun runTask(key: ConversationKey, text: String): String {
+    override suspend fun runTask(key: ConversationKey, text: String): String = runTask(key, text, emptyList())
+
+    override suspend fun runTask(key: ConversationKey, text: String, attachments: List<ImageAttachment>): String {
         val waiter = CompletableDeferred<HubTurnOutcome>()
         check(hub.turnTracker.registerWaiter(key, waiter)) { "该会话已有任务正在等待完成" }
         try {
-            val immediate = startTurn(key, text, emptyList())
+            val immediate = startTurn(key, text, attachments)
             val outcome = immediate ?: waiter.await()
             check(outcome.stopReason == "end_turn") { "${kind.label} 任务未完成：${outcome.stopReason}" }
             if (isSoftAgentErrorMessage(outcome.text)) {
@@ -3670,9 +4225,10 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         try {
             val isSynthetic = isSyntheticNetworkContinuationPrompt(text)
             if (!alreadyInserted && !isSynthetic) {
-                val outgoing = repo.retainSentImages(key, clientId, text, attachments)
+                val visibleText = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(text)
+                val outgoing = repo.retainSentImages(key, clientId, visibleText, attachments)
                 repo.update(key) { st ->
-                    val preview = text.lineSequence().firstOrNull { it.isNotBlank() }?.take(60) ?: st.summary.title
+                    val preview = visibleText.lineSequence().firstOrNull { it.isNotBlank() }?.take(60) ?: st.summary.title
                     val existingIdx = st.items.indexOfLast { it.id == outgoing.id }
                     val nextItems = if (existingIdx >= 0) {
                         st.items.toMutableList().also { it[existingIdx] = outgoing }
@@ -3709,20 +4265,24 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             submission.checkPreparing()
             if (current?.providerId != null) repo.syncProvidersNow()
             submission.checkPreparing()
-            repo.envSsh.syncBeforeLaunch()
-            val directApiKey = if (current?.providerId == null && kind.isAntigravityFamily) settings.antigravityApiKey() else null
+            if (current?.desktop == null) repo.envSsh.syncBeforeLaunch()
+            val directApiKey = if (current?.desktop == null && current?.providerId == null && kind.isAntigravityFamily) settings.antigravityApiKey() else null
             val timeoutMs = resolvePromptHandshakeTimeoutMs(runtime.hubSupportsAsyncPrompt)
             submission.dispatch()
             hub.expectUserEcho(key, clientId, text)
             val res = runtime.hubRequest("sessions/prompt", jsonOf(
                 "agentId" to kind.id,
                 "sessionId" to key.id,
+                "expectedBotPermissions" to if (current != null && (kind.isOpenCodeFamily || kind.isOmpFamily)) {
+                    jsonOf("mode" to current.permissionMode, "bypassPermissions" to current.bypassPermissions)
+                } else null,
                 "clientMessageId" to clientId,
                 "text" to text,
                 "images" to imagesArr,
                 "provider" to hub.providerPayload(kind.id, current?.providerId, current?.model),
                 "apiKey" to directApiKey,
-                "async" to true,
+                "isSubagent" to true.takeIf { current?.summary?.parent != null },
+                "synthetic" to true.takeIf { isSynthetic }, "async" to true,
             ), timeoutMs = timeoutMs)
             if (res.optBoolean("accepted", false)) {
                 hub.turnTracker.markAccepted(key, clientId, res.str("turnId"))
@@ -3734,35 +4294,46 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val turnId = res.str("turnId")
             val stopReason = res.optString("stopReason", "end_turn")
             val finalText = res.optString("text")
-            if (stopReason != "cancelled" && isSoftAgentErrorMessage(finalText)) {
-                val cleanErr = formatAgyErrorNotice(finalText) ?: stripSoftErrorPrefix(finalText).ifBlank { "${kind.label} 执行失败" }
+            val textStreamed = res.optBoolean("textStreamed", false)
+            val supersededBySteer = res.optBoolean("supersededBySteer", false)
+            if (stopReason != "cancelled" && !supersededBySteer && isSoftAgentErrorMessage(finalText)) {
+                val cleanErr = stripSoftErrorPrefix(finalText).ifBlank { "${kind.label} 执行失败" }
                 repo.findItem(key, "")
                 repo.update(key) { st ->
-                    val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items, cleanErr)
+                    val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items, cleanErr, targetUserMessageId = clientId)
                     if (cleaned === st.items) st else st.copy(items = cleaned)
                 }
-                hub.finishTurn(key, res.str("turnDiff"))
-                hub.addTurnNotice(key, TimelineItem.Notice("hub-failure-${turnId ?: newId()}", cleanErr, error = true))
+                hub.finishTurn(key, res.str("turnDiff"), turnId = turnId, targetUserMessageId = clientId)
+                hub.addTurnNotice(key, TimelineItem.Notice("hub-failure-${turnId ?: newId()}", cleanErr, error = true), targetUserMessageId = clientId)
                 throw TurnFailedAfterDeliveryException(cleanErr, EngineException(-32000, cleanErr))
             }
             if (stopReason == "cancelled") {
                 repo.findItem(key, "")
                 repo.update(key) { st ->
-                    val cleaned = stripCurrentTurnInterruptAgentMessages(st.items)
+                    val cleaned = stripCurrentTurnInterruptAgentMessages(st.items, targetUserMessageId = clientId)
                     if (cleaned === st.items) st else st.copy(items = cleaned)
                 }
             }
             val suppressFinalText = isSyntheticInterruptMarkerText(finalText) ||
                 (stopReason == "cancelled" && isSoftAgentErrorMessage(finalText))
-            if (!suppressFinalText && shouldSynthesizeCompletedAgentMessage(repo.state(key)?.items.orEmpty(), finalText)) {
+            if (!suppressFinalText && shouldSynthesizeCompletedAgentMessage(
+                    items = repo.state(key)?.items.orEmpty(),
+                    finalText = finalText,
+                    targetUserMessageId = clientId,
+                    textStreamed = textStreamed,
+                    stopReason = stopReason,
+                    supersededBySteer = supersededBySteer,
+                )
+            ) {
+                val beforeItemId = hub.resolveInsertBeforeItemId(key, turnId, clientId)
                 normalizeSoftErrorAgentMessage("agent-" + newId(), finalText).forEach { synthesized ->
-                    if (synthesized is TimelineItem.Notice) hub.addTurnNotice(key, synthesized)
-                    else repo.upsertItem(key, synthesized)
+                    if (synthesized is TimelineItem.Notice) hub.addTurnNotice(key, synthesized, targetUserMessageId = clientId)
+                    else repo.upsertItem(key, synthesized, beforeItemId = beforeItemId)
                 }
             }
-            hub.finishTurn(key, res.str("turnDiff"))
-            if (stopReason == "cancelled") {
-                hub.addTurnNotice(key, TimelineItem.Notice("cancelled-" + (turnId ?: newId()), "已中断"))
+            hub.finishTurn(key, res.str("turnDiff"), turnId = turnId, targetUserMessageId = clientId, supersededBySteer = supersededBySteer)
+            if (stopReason == "cancelled" && !supersededBySteer) {
+                hub.addTurnNotice(key, TimelineItem.Notice("cancelled-" + (turnId ?: newId()), "已中断"), targetUserMessageId = clientId)
             }
             return HubTurnOutcome(turnId, stopReason, finalText)
         } catch (cancel: CancellationException) {
@@ -3821,7 +4392,17 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
 
     override suspend fun interrupt(key: ConversationKey) {
         if (pendingSubmits[key]?.cancelBeforeDispatch(waitForReceipt = runtime.hubSupportsAsyncPrompt) == true) return
-        runtime.hubRequest("sessions/cancel", jsonOf("agentId" to kind.id, "sessionId" to key.id))
+        val res = runCatching {
+            runtime.hubRequest("sessions/cancel", jsonOf("agentId" to kind.id, "sessionId" to key.id))
+        }.getOrElse { err ->
+            if (!runtime.snapshot.value.ready && repo.state(key)?.running == true) {
+                repo.update(key) { it.copy(running = false, turnStartedAt = null, focusText = null) }
+            }
+            throw err
+        }
+        if (res.optBoolean("cancelled", true) == false && repo.state(key)?.running == true) {
+            repo.update(key) { it.copy(running = false, turnStartedAt = null, focusText = null) }
+        }
     }
 
     internal data class HubRevertResult(
@@ -3894,24 +4475,40 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
     override suspend fun fork(key: ConversationKey): ConversationKey = hub.forkSession(key)
 
     override suspend fun startReview(key: ConversationKey, instructions: String?) {
-        val prompt = instructions?.takeIf { it.isNotBlank() } ?: "请审查当前工作区 git diff 的未提交改动并指出潜在问题。"
+        val raw = instructions?.trim().orEmpty()
+        val prompt = when {
+            raw.startsWith("baseBranch:") -> {
+                val branch = raw.removePrefix("baseBranch:").trim().ifEmpty { "main" }
+                "请对当前分支相对 `$branch` 的 git diff 变更进行全面代码审查，重点指出潜在 Bug、安全风险、边界条件与可改进之处。"
+            }
+            raw.startsWith("commit:") -> {
+                val sha = raw.removePrefix("commit:").trim()
+                "请审查提交 `$sha` 的改动（可通过 `git show $sha` 查看），重点指出潜在 Bug、回归风险与可改进之处。"
+            }
+            raw.isNotBlank() -> raw
+            else -> "请审查当前工作区 git diff 的未提交改动并指出潜在问题。"
+        }
         send(key, prompt)
     }
 
     override suspend fun commands(key: ConversationKey): List<SlashCommand> = hub.commandsOf(key)
 
     override suspend fun models(key: ConversationKey?): List<ModelOption> {
-        val pid = if (key != null) repo.state(key)?.providerId else settings.state.value.agentProviders[kind.id]
+        val st = settings.state.value
+        val pid = if (key != null) repo.state(key)?.providerId else st.defaultProviderIdFor(kind)
         if (pid != null) {
-            val p = settings.state.value.provider(pid)?.takeIf { it.enabled } ?: return emptyList()
-            return p.configuredModels()
+            val p = st.provider(pid)?.takeIf { it.enabled } ?: return emptyList()
+            return p.configuredModels(
+                extraCustomEfforts = st.customReasoningEfforts,
+                extraCustomTiers = st.customServiceTiers,
+            )
         }
         val fromHub = hub.modelsOf(key)
         if (fromHub.isNotEmpty()) return fromHub
-        if (kind.isAntigravityFamily) {
-            val cached = hub.globalModelsOf("antigravity")
+        if (kind.isAntigravityFamily || kind.isPiFamily || kind.isOpenCodeFamily || kind.isOmpFamily) {
+            val cached = hub.globalModelsOf(kind.id).ifEmpty { hub.globalModelsOf(kind.baseEngineId) }
             if (cached.isNotEmpty()) return cached
-            return runCatching { hub.fetchAgyCatalog() }.getOrDefault(emptyList())
+            return runCatching { hub.fetchAgentCatalog(kind.id) }.getOrDefault(emptyList())
         }
         return emptyList()
     }
@@ -3929,7 +4526,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val result = runtime.hubRequest("sessions/setProvider", jsonOf("agentId" to kind.id, "sessionId" to key.id,
             "providerId" to (providerId ?: JSONObject.NULL), "model" to (resolvedModel ?: JSONObject.NULL)))
         hub.clearSessionModelCache(key)
-        val nextWin = inferModelContextWindow(resolvedModel)
+        val nextWin = contextWindowFor(providerId, resolvedModel) ?: inferModelContextWindow(resolvedModel)
         repo.update(key) { st ->
             st.copy(
                 providerId = providerId,
@@ -3941,10 +4538,13 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         return key
     }
 
+    private fun contextWindowFor(providerId: String?, model: String?): Long? =
+        settings.state.value.provider(providerId)?.capabilityFor(model.orEmpty())?.contextWindow
+
     override suspend fun setModel(key: ConversationKey, model: String?) {
         val result = runtime.hubRequest("sessions/setModel", jsonOf("agentId" to kind.id, "sessionId" to key.id, "model" to model))
         val effectiveModel = if (result.has("model")) result.str("model") else model
-        val nextWin = inferModelContextWindow(effectiveModel)
+        val nextWin = contextWindowFor(repo.state(key)?.providerId, effectiveModel) ?: inferModelContextWindow(effectiveModel)
         repo.update(key) { st ->
             st.copy(
                 model = effectiveModel,
@@ -3976,7 +4576,10 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val probe = "${opt.category} ${opt.id} ${opt.name}".lowercase()
             "thought" in probe || "thinking" in probe || "effort" in probe || "reasoning" in probe
         }
-        val configId = target?.id ?: if (kind.isAntigravityFamily || kind.isPiFamily) "thought_level" else error("当前会话未暴露思考/推理强度配置项")
+        val configId = target?.id ?: when {
+            kind.isAntigravityFamily || kind.isPiFamily || kind.isOpenCodeFamily || kind.isOmpFamily -> "thought_level"
+            else -> error("当前会话未暴露思考/推理强度配置项")
+        }
         val value = effort ?: target?.options?.firstOrNull()?.value ?: "high"
         val previous = repo.state(key)?.effort
         repo.update(key) { it.copy(effort = value) }
@@ -3998,12 +4601,24 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         hub.updateConfigOptions(key, res.optJSONArray("configOptions"))
         if (configId == "thought_level") repo.update(key) { it.copy(effort = value) }
         else if (configId == "model") repo.update(key) { it.copy(model = value) }
-        else if (configId == "mode") repo.update(key) { it.copy(permissionMode = value) }
+        else if (configId == "mode") repo.update(key) {
+            val bypass = res.optBoolean("bypassPermissions", value == "bypass" || it.bypassPermissions)
+            it.copy(permissionMode = resolveAntigravityPermissionMode(kind, res.str("mode"), bypass, value), bypassPermissions = bypass)
+        }
     }
 
     suspend fun setMode(key: ConversationKey, mode: String) {
-        runtime.hubRequest("sessions/setMode", jsonOf("agentId" to kind.id, "sessionId" to key.id, "mode" to mode))
-        repo.update(key) { it.copy(permissionMode = mode) }
+        val result = runtime.hubRequest("sessions/setMode", jsonOf("agentId" to kind.id, "sessionId" to key.id, "mode" to mode))
+        result.optJSONArray("configOptions")?.let { hub.updateConfigOptions(key, it) }
+        repo.update(key) { st ->
+            val bypass = result.optBoolean("bypassPermissions", mode == "bypass" || st.bypassPermissions)
+            st.copy(permissionMode = resolveAntigravityPermissionMode(kind, result.str("mode"), bypass, mode), bypassPermissions = bypass)
+        }
+    }
+
+    override suspend fun setBypassPermissions(key: ConversationKey, enabled: Boolean) {
+        val result = runtime.hubRequest("sessions/setBypass", jsonOf("agentId" to kind.id, "sessionId" to key.id, "enabled" to enabled))
+        repo.update(key) { it.copy(permissionMode = resolveAntigravityPermissionMode(kind, result.str("mode") ?: it.permissionMode, enabled), bypassPermissions = enabled) }
     }
 
     override fun onEvent(event: EngineEvent) { /* 外部 Agent 事件由 AgentHubController 经 runtime.hubEvents 统一分发 */ }

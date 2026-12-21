@@ -25,9 +25,9 @@ func addRelayAuthHeaders(req *http.Request, secret, pairID, endpoint string) {
 	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	nonce := randomHex(12)
 	sig := computeHMAC(secret, fmt.Sprintf("%s.%s.%s.%s", ts, nonce, pairID, endpoint))
-	req.Header.Set("x-solbraid-relay-ts", ts)
-	req.Header.Set("x-solbraid-relay-nonce", nonce)
-	req.Header.Set("x-solbraid-relay-auth", sig)
+	req.Header.Set("x-galiais-relay-ts", ts)
+	req.Header.Set("x-galiais-relay-nonce", nonce)
+	req.Header.Set("x-galiais-relay-auth", sig)
 }
 
 func (a *DesktopAgent) runRelayLoop(ctx context.Context) {

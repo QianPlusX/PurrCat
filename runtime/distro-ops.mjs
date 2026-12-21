@@ -218,13 +218,19 @@ export function buildMirrorFiles(distro, preset = "tuna", customUrl = "") {
 /** 构造统一包管理执行命令（带包名合法性校验与受保护核心包拦截）。 */
 export function buildPackageCommand(pkgManager, action, packages = []) {
   const pm = String(pkgManager || "apt").toLowerCase();
-  const safePkgs = (Array.isArray(packages) ? packages : []).map(p => String(p || "").trim()).filter(Boolean);
+  if (!Array.isArray(packages)) throw new Error("软件包列表无效");
+  const safePkgs = packages.map(p => typeof p === "string" ? p.trim() : "");
+  if (["install","remove","search"].includes(action) && !safePkgs.length) throw new Error("请输入软件包名");
   for (const pkg of safePkgs) {
-    if (!/^[a-zA-Z0-9.+:@_-]{1,128}$/.test(pkg)) throw new Error(`非法软件包名: ${pkg}`);
+    const parts = pm === "emerge" ? pkg.split("/") : [pkg];
+    if (pkg.length > 128 || parts.length > 2 || parts.some(p => !/^[a-zA-Z0-9][a-zA-Z0-9.+:@_-]*$/.test(p)) ||
+        (pm === "apt" && ((action === "install" && pkg.endsWith("-")) || (action === "remove" && pkg.endsWith("+"))))) {
+      throw new Error("软件包名无效");
+    }
   }
   if (action === "remove") {
     const protectedSet = PROTECTED_PACKAGES_BY_PM[pm] || PROTECTED_PACKAGES_BY_PM.apt;
-    const hit = safePkgs.find(p => protectedSet.has(p));
+    const hit = safePkgs.find(p => protectedSet.has(p.split(/[:@]/)[0].toLowerCase()));
     if (hit) throw new Error(`禁止卸载系统核心保护包: ${hit}`);
   }
   const cmds = {
@@ -234,7 +240,7 @@ export function buildPackageCommand(pkgManager, action, packages = []) {
       install: ["apt-get", "install", "-y", "--no-install-recommends", ...safePkgs],
       remove: ["apt-get", "remove", "-y", ...safePkgs],
       search: ["apt-cache", "search", safePkgs[0] || ""],
-      clean: ["sh", "-c", "apt-get autoremove -y && apt-get clean && rm -rf /var/lib/apt/lists/*"],
+      clean: ["sh", "-c", "apt-get clean && rm -rf /var/lib/apt/lists/*"],
     },
     apk: {
       update: ["apk", "update"],
@@ -242,7 +248,7 @@ export function buildPackageCommand(pkgManager, action, packages = []) {
       install: ["apk", "add", "--no-cache", ...safePkgs],
       remove: ["apk", "del", ...safePkgs],
       search: ["apk", "search", safePkgs[0] || ""],
-      clean: ["sh", "-c", "rm -rf /var/cache/apk/*"],
+      clean: ["apk", "cache", "clean"],
     },
     pacman: {
       update: ["pacman", "-Sy", "--noconfirm"],
@@ -286,7 +292,7 @@ export function buildPackageCommand(pkgManager, action, packages = []) {
     },
   };
   const cmd = cmds[pm]?.[action];
-  if (!cmd) throw new Error(`不支持的包管理动作: ${pm}/${action}`);
+  if (!Array.isArray(cmd)) throw new Error(`不支持的包管理动作: ${pm}/${action}`);
   return cmd;
 }
 
@@ -298,7 +304,7 @@ export async function applyNetworkConfigFiles(rootPrefix, net = {}) {
     const lines = net.dnsServers.filter(s => /^[0-9a-fA-F.:]+$/.test(String(s).trim())).map(s => `nameserver ${s.trim()}`);
     if (lines.length) await fs.writeFile(path.join(etcDir, "resolv.conf"), lines.join("\n") + "\n", "utf8");
   }
-  const hostname = String(net.hostname || "").trim().replace(/[^a-zA-Z0-9.-]/g, "") || "solbraid";
+  const hostname = String(net.hostname || "").trim().replace(/[^a-zA-Z0-9.-]/g, "") || "galiais";
   await fs.writeFile(path.join(etcDir, "hostname"), hostname + "\n", "utf8");
   const baseHosts = [
     "127.0.0.1 localhost",
@@ -312,7 +318,7 @@ export async function applyNetworkConfigFiles(rootPrefix, net = {}) {
 }
 
 /** 容器内轻量后台服务管理器（启停/重启/日志查询，不依赖 systemd）。 */
-export function createServiceSupervisor(stateDir = "/tmp/solbraid-svcs") {
+export function createServiceSupervisor(stateDir = "/tmp/galiais-svcs") {
   const running = new Map(); // id -> {id, name, command, cwd, pid, startedAt, logFile, child}
 
   function validateId(id) {
@@ -330,39 +336,64 @@ export function createServiceSupervisor(stateDir = "/tmp/solbraid-svcs") {
     } finally { await dir.close(); }
   }
 
+  const pending = new Map();
+  function serial(id, work) {
+    const action = (pending.get(id) || Promise.resolve()).catch(() => {}).then(work);
+    pending.set(id, action);
+    return action.finally(() => { if (pending.get(id) === action) pending.delete(id); });
+  }
+
   async function startService(svc, env = process.env) {
-    if (!svc?.id || !svc?.command) throw new Error("服务配置无效");
+    if (!svc?.id || !svc?.command?.trim()) throw new Error("服务配置无效");
     validateId(svc.id);
-    const existing = running.get(svc.id);
-    if (existing && existing.child && existing.child.exitCode === null) {
-      return {ok: true, id: svc.id, pid: existing.pid, running: true};
-    }
-    await fs.mkdir(stateDir, {recursive: true});
-    const logFile = path.join(stateDir, `${svc.id}.log`);
-    const fh = await openLog(svc.id, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND);
-    const child = spawn("/bin/sh", ["-lc", svc.command], {
-      cwd: svc.cwd || "/home/agent",
-      env,
-      stdio: ["ignore", fh.fd, fh.fd],
-      detached: true,
+    return serial(svc.id,async () => {
+      const existing = running.get(svc.id);
+      if (existing && existing.child.exitCode === null && existing.child.signalCode === null) {
+        return {ok:true,id:svc.id,pid:existing.pid,running:true};
+      }
+      await fs.mkdir(stateDir, {recursive:true,mode:0o700});
+      const logFile = path.join(stateDir, `${svc.id}.log`);
+      const fh = await openLog(svc.id, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND);
+      try {
+        const cwd = svc.cwd || "/home/agent";
+        const child = spawn("/bin/sh", ["-lc",svc.command], {cwd,env,stdio:["ignore",fh.fd,fh.fd],detached:true});
+        const exited = new Promise(resolve => child.once("exit", () => {
+          if (running.get(svc.id)?.child === child) running.delete(svc.id);
+          resolve(true);
+        }));
+        await new Promise((resolve,reject) => {
+          child.once("error",reject);
+          child.once("spawn",resolve);
+        });
+        child.unref();
+        const rec = {id:svc.id,name:svc.name || svc.id,command:svc.command,cwd,pid:child.pid,startedAt:Date.now(),logFile,child,exited};
+        running.set(svc.id,rec);
+        if (svc.id === "purrcat_env_sshd") {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          if (!running.has(svc.id)) throw new Error("SSH 服务启动失败，请检查端口和密钥");
+        }
+        return {ok:true,id:svc.id,pid:child.pid,running:true,logFile};
+      } finally { await fh.close(); }
     });
-    child.unref();
-    await fh.close();
-    const rec = {id: svc.id, name: svc.name || svc.id, command: svc.command, cwd: svc.cwd || "/home/agent", pid: child.pid, startedAt: Date.now(), logFile, child};
-    running.set(svc.id, rec);
-    child.once("exit", () => {
-      if (running.get(svc.id)?.child === child) running.delete(svc.id);
-    });
-    return {ok: true, id: svc.id, pid: child.pid, running: true, logFile};
   }
 
   async function stopService(id) {
     validateId(id);
-    const rec = running.get(id);
-    if (!rec) return {ok: true, id, stopped: true};
-    running.delete(id);
-    try { process.kill(-rec.pid, "SIGTERM"); } catch { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
-    return {ok: true, id, stopped: true};
+    return serial(id,async () => {
+      const rec = running.get(id);
+      if (rec) {
+        const stop = async signal => {
+          try { process.kill(-rec.pid,signal); }
+          catch (err) { if (err.code !== "ESRCH") throw err; }
+          let timer;
+          try {
+            return await Promise.race([rec.exited,new Promise(resolve => { timer = setTimeout(resolve,2000,false); })]);
+          } finally { clearTimeout(timer); }
+        };
+        if (!await stop("SIGTERM") && !await stop("SIGKILL")) throw new Error("服务进程未退出");
+      }
+      return {ok:true,id,stopped:true};
+    });
   }
 
   async function readServiceLog(id, maxBytes = 32768) {

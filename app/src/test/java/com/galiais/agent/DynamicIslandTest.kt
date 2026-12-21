@@ -22,6 +22,7 @@ import com.galiais.agent.island.ISLAND_MODE_OVERLAY
 import com.galiais.agent.island.IslandCompletionBanner
 import com.galiais.agent.island.IslandPhase
 import com.galiais.agent.island.IslandRomFlavor
+import com.galiais.agent.island.matchesTask
 import com.galiais.agent.island.RomProbeInputs
 import com.galiais.agent.ui.searchSettingsDestinations
 import org.json.JSONObject
@@ -219,6 +220,9 @@ class DynamicIslandTest {
         assertEquals(IslandPhase.APPROVAL, approvalState.phase)
         assertEquals("待审批", approvalState.chipText)
         val action = requireNotNull(approvalState.approvalAction)
+        assertEquals(approvalReq.surfaceId, action.surfaceId)
+        assertTrue(approvalState.matchesTask(approvalState.copy(startedAtMs = approvalState.startedAtMs + 1)))
+        assertFalse(approvalState.matchesTask(approvalState.copy(approvalAction = action.copy(surfaceId = "replaced"))))
         assertEquals("req-42", action.requestId)
         assertTrue(action.allowOnceSupported)
 

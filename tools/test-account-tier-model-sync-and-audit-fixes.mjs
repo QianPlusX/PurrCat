@@ -9,7 +9,7 @@ import {spawnSync} from "node:child_process";
 import {fileURLToPath} from "node:url";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
-const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-tier-sync-audit-"));
+const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-tier-sync-audit-"));
 process.env.HOME = tmp;
 
 const {
@@ -108,7 +108,7 @@ async function testAccountPoolTierPersistenceAndBackupImport() {
     id_token_email: "ultra@example.com",
   }));
 
-  const store = new AccountPoolStore({home: userHome, dataDir: path.join(userHome, ".solbraid-pool")});
+  const store = new AccountPoolStore({home: userHome, dataDir: path.join(userHome, ".galiais-pool")});
   const saved = store.saveCurrentSnapshot("antigravity", {alias: "Ultra Slot"});
   assert.equal(saved.ok, true);
   const slotKey = saved.key;
@@ -136,7 +136,7 @@ async function testAccountPoolTierPersistenceAndBackupImport() {
   const exported = store.exportPoolBackup("antigravity");
   const importHome = path.join(tmp, "import-home");
   await fs.mkdir(importHome, {recursive: true});
-  const importStore = new AccountPoolStore({home: importHome, dataDir: path.join(importHome, ".solbraid-pool")});
+  const importStore = new AccountPoolStore({home: importHome, dataDir: path.join(importHome, ".galiais-pool")});
   const payload = JSON.parse(JSON.stringify(exported));
   payload.agents.antigravity.slots[0].tier = "g1-ultra-tier";
   const imported = importStore.importPoolBackup(payload, {activate: false});
@@ -325,12 +325,17 @@ async function testShellScriptFixes() {
   assert.ok(fnStart >= 0 && fnEnd > fnStart);
   const wdRun = spawnSync("bash", ["-eu", "-c", wdSrc.slice(fnStart, fnEnd) + `
     PKG=mock
+    user_id=0
     TX_ID=tx-1
     TARGET_VERSION=14
     HEARTBEAT_FILE="$PWD/hb.json"
     TIMEOUT_SEC=5
+    RUNTIME_TIMEOUT_SEC=5
+    REQUIRE_RUNTIME_HEALTH=0
     LOG_FILE="$PWD/wd.log"
     ACTIVITY=mock
+    log_line() { :; }
+    write_status() { :; }
     pidof() { echo $$; }
     expected_start=$(cut -d ' ' -f22 /proc/$$/stat)
     tick=0

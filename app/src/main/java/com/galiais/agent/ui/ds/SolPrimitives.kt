@@ -88,11 +88,9 @@ fun resolveSolHoldOutcome(
     completedHold: Boolean,
     releasedInside: Boolean,
     holdDurationMs: Long = 3_000L,
-): SolHoldOutcome = when {
-    completedHold || (releasedInside && heldMs >= holdDurationMs) -> SolHoldOutcome.HOLD_COMPLETED
-    releasedInside -> SolHoldOutcome.TAP
-    else -> SolHoldOutcome.CANCELLED
-}
+): SolHoldOutcome = SolHoldOutcome.valueOf(
+    com.galiais.sol.resolveHold(heldMs, completedHold, releasedInside, holdDurationMs).name,
+)
 
 /** 统一异步/任务生命周期语义状态（跨任务行、工具芯片、子代理状态通用）。 */
 enum class SolStatusKind {

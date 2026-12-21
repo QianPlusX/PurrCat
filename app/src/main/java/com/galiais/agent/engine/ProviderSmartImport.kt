@@ -395,7 +395,7 @@ fun isSameExactOrigin(urlA: String, urlB: String): Boolean {
 }
 
 /**
- * 安全解析 Deep-Link：`solbraid://provider/import?...` 或 `magpie://import?...`
+ * 安全解析 Deep-Link：`galiais://provider/import?...` 或 `magpie://import?...`
  * 安全红线：
  * 1. 拒绝从 URL 读取认证头/Cookie 等高敏 Header；
  * 2. 自定义 balanceUrl 必须与 baseUrl 精确同源（协议 + 主机 + 端口一致），防止跨源/子域/公共后缀钓鱼窃取 API Key；
@@ -403,7 +403,7 @@ fun isSameExactOrigin(urlA: String, urlB: String): Boolean {
  */
 fun parseProviderImportUri(rawUri: String): ParsedProviderDraft? {
     val trimmed = cleanPastedText(rawUri)
-    if (!trimmed.startsWith("solbraid://", true) && !trimmed.startsWith("magpie://", true)) return null
+    if (!trimmed.startsWith("galiais://", true) && !trimmed.startsWith("$PREVIOUS_NAMESPACE://provider/", true) && !trimmed.startsWith("magpie://", true)) return null
     val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
     val query = uri.rawQuery ?: return null
     val params = linkedMapOf<String, String>()
@@ -466,7 +466,7 @@ fun parseProviderImportUri(rawUri: String): ParsedProviderDraft? {
     )
 }
 
-/** 生成不含任何 API Key 或敏感请求头的安全分享链接 `solbraid://provider/import?...`。 */
+/** 生成不含任何 API Key 或敏感请求头的安全分享链接 `galiais://provider/import?...`。 */
 fun buildProviderShareUri(provider: CustomProvider): String {
     fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
     val pairs = mutableListOf<Pair<String, String>>()
@@ -490,7 +490,7 @@ fun buildProviderShareUri(provider: CustomProvider): String {
         if (provider.balanceConfig.jsonPath.isNotBlank()) pairs += "balancePath" to provider.balanceConfig.jsonPath
         pairs += "balanceCurrency" to provider.balanceConfig.currency
     }
-    return "solbraid://provider/import?" + pairs.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" }
+    return "galiais://provider/import?" + pairs.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" }
 }
 
 private fun parseFreeTextDraft(clean: String): ParsedProviderDraft? {

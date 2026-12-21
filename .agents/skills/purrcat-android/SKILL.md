@@ -5,7 +5,7 @@ description: 修改 PurrCat 的 Kotlin、Compose、文件管理、系统授权�
 
 # PurrCat Android 开发
 
-从[子系统索引](../../../docs/subsystems.md)找到入口。对照[设计规范](../../../docs/design/SOLBRAID_UI_SPEC.md)和[设备指南](../../../docs/device-testing.md)。
+从[子系统索引](../../../docs/subsystems.md)找到入口。对照[设计规范](../../../docs/design/GALIAIS_UI_SPEC.md)和[设备指南](../../../docs/device-testing.md)。
 
 ## 页面与组件
 

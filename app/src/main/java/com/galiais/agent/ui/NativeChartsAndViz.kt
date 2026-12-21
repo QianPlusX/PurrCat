@@ -126,11 +126,14 @@ fun NativeLineAreaChart(
     onSelectIndex: ((Int) -> Unit)? = null,
 ) {
     val palette = nativeChartPalette()
-    var hidden by remember(series) { mutableStateOf(emptySet<Int>()) }
-    var selectedIdx by remember(labels.size) { mutableIntStateOf((labels.lastIndex).coerceAtLeast(0)) }
+    val seriesNamesKey = remember(series) { series.map { it.name } }
+    var hidden by remember(seriesNamesKey) { mutableStateOf(emptySet<Int>()) }
     val active = series.mapIndexedNotNull { idx, s -> if (idx in hidden) null else (idx to s) }
     val count = maxOf(labels.size, series.maxOfOrNull { it.values.size } ?: 0)
     if (count == 0 || series.isEmpty()) return
+    var pinnedToTail by remember(seriesNamesKey) { mutableStateOf(true) }
+    var manualSelectedIdx by remember(seriesNamesKey) { mutableIntStateOf((count - 1).coerceAtLeast(0)) }
+    val selectedIdx = if (pinnedToTail) (count - 1).coerceAtLeast(0) else manualSelectedIdx.coerceIn(0, (count - 1).coerceAtLeast(0))
 
     val allVals = active.flatMap { it.second.values }.filter { it.isFinite() }
     val minV = minOf(0.0, allVals.minOrNull() ?: 0.0)
@@ -178,9 +181,15 @@ fun NativeLineAreaChart(
                 .height(height)
                 .pointerInput(count) {
                     detectTapGestures { pos ->
-                        if (count <= 1) { selectedIdx = 0; onSelectIndex?.invoke(0); return@detectTapGestures }
+                        if (count <= 1) {
+                            manualSelectedIdx = 0
+                            pinnedToTail = true
+                            onSelectIndex?.invoke(0)
+                            return@detectTapGestures
+                        }
                         val idx = ((pos.x / size.width.coerceAtLeast(1)) * (count - 1)).roundToInt().coerceIn(0, count - 1)
-                        selectedIdx = idx
+                        manualSelectedIdx = idx
+                        pinnedToTail = idx >= count - 1
                         onSelectIndex?.invoke(idx)
                     }
                 }
@@ -190,7 +199,8 @@ fun NativeLineAreaChart(
                         if (count <= 1) return@detectHorizontalDragGestures
                         val idx = ((change.position.x / size.width.coerceAtLeast(1)) * (count - 1)).roundToInt().coerceIn(0, count - 1)
                         if (idx != selectedIdx) {
-                            selectedIdx = idx
+                            manualSelectedIdx = idx
+                            pinnedToTail = idx >= count - 1
                             onSelectIndex?.invoke(idx)
                         }
                     }
@@ -381,6 +391,7 @@ fun NativeDonutChart(
     unit: String = "",
     centerLabel: String = "总计",
     size: Dp = 132.dp,
+    totalText: String? = null,
     onSelectSlice: ((NativePieSlice) -> Unit)? = null,
 ) {
     val palette = nativeChartPalette()
@@ -445,7 +456,7 @@ fun NativeDonutChart(
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    if (selected != null) "${((selected.value / total) * 100).roundToInt()}%" else formatChartCompactValue(total, unit),
+                    if (selected != null) "${((selected.value / total) * 100).roundToInt()}%" else totalText ?: formatChartCompactValue(total, unit),
                     style = SolTextRole.CodeHeading.style(),
                     fontWeight = FontWeight.Bold,
                     color = G.ink,

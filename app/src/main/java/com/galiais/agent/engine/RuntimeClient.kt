@@ -1,5 +1,8 @@
 package com.galiais.agent.engine
 
+import com.galiais.sol.SolOperation
+import com.galiais.sol.SolPhase
+import com.galiais.sol.SolRuntime
 import kotlinx.coroutines.flow.receiveAsFlow
 
 import androidx.compose.runtime.Immutable
@@ -36,6 +39,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
@@ -53,6 +57,8 @@ data class EngineKind(val id: String, val label: String) {
     val isClaudeFamily: Boolean get() = baseEngineId == "claude"
     val isAntigravityFamily: Boolean get() = baseEngineId == "antigravity"
     val isPiFamily: Boolean get() = baseEngineId == "pi"
+    val isOmpFamily: Boolean get() = baseEngineId == "omp"
+    val isOpenCodeFamily: Boolean get() = baseEngineId == "opencode2"
 
     override fun equals(other: Any?): Boolean = other is EngineKind && other.id == id
     override fun hashCode(): Int = id.hashCode()
@@ -81,12 +87,15 @@ data class RuntimeSnapshot(
     val stepTotal: Int = 0,
     val stepLabel: String = "",
     val firstTimeSetup: Boolean = false,
+    val operation: SolOperation? = null,
+    val revision: Long = 0L,
 ) {
-    val ready get() = state == "ready"
-    val standby get() = state == "standby"
-    val busy get() = state in setOf("preparing", "downloading", "starting-vm", "starting-engine", "backing-up", "stopping", "maintenance")
-    val maintenance get() = state in setOf("maintenance", "backing-up")
-    val idle get() = state == "stopped" || state == "standby" || state == "error"
+    val surface = SolRuntime(SolPhase.of(state), operation)
+    val ready get() = surface.phase == SolPhase.READY
+    val standby get() = surface.phase == SolPhase.STANDBY
+    val busy get() = surface.busy
+    val maintenance get() = surface.maintenance
+    val idle get() = surface.idle
 }
 
 /** 引擎发来的通知（无 id）或服务端请求（有 id，需要 respond/reject）。 */
@@ -121,6 +130,7 @@ class RuntimeClient(val app: Application) {
         private val target: Channel<T>,
         private val maxOverflow: Int,
         scope: CoroutineScope,
+        private val onDropped: ((T) -> Unit)? = null,
     ) {
         private val lock = Any()
         private val queue = ArrayDeque<T>()
@@ -147,33 +157,37 @@ class RuntimeClient(val app: Application) {
 
         fun offer(item: T) {
             if (pendingCount.get() == 0 && target.trySend(item).isSuccess) return
-            var droppedNow = false
+            var droppedItem: T? = null
+            var enqueued = true
             synchronized(lock) {
                 if (queue.isEmpty() && target.trySend(item).isSuccess) return
                 if (queue.size >= maxOverflow) {
                     // 保留队头（可能正处于 drainer send 中），丢弃次旧项维持严格内存上界
                     if (queue.size > 1) {
-                        queue.removeAt(1)
+                        droppedItem = queue.removeAt(1)
                         pendingCount.decrementAndGet()
-                        droppedNow = true
                     } else {
-                        droppedNow = true
-                        return
+                        droppedItem = item
+                        enqueued = false
                     }
                 }
-                queue.addLast(item)
-                pendingCount.incrementAndGet()
+                if (enqueued) {
+                    queue.addLast(item)
+                    pendingCount.incrementAndGet()
+                }
             }
-            if (droppedNow) {
+            if (droppedItem != null) {
                 val total = droppedCount.incrementAndGet()
                 if (total == 1 || total % 64 == 0) {
                     Log.w("GALIAIS", "$name 缓冲区已达上限 $maxOverflow，累计丢弃 $total 条旧事件")
                 }
+                onDropped?.invoke(droppedItem)
             }
-            wakeSignal.trySend(Unit)
+            if (enqueued) wakeSignal.trySend(Unit)
         }
     }
 
+    internal val replayCursor = com.galiais.agent.ReplayCursor()
     private val eventFlow = MutableSharedFlow<EngineEvent>(extraBufferCapacity = 4096, onBufferOverflow = BufferOverflow.SUSPEND)
     val events: SharedFlow<EngineEvent> = eventFlow.asSharedFlow()
     private val engineEventQueue = Channel<EngineEvent>(4096)
@@ -202,20 +216,28 @@ class RuntimeClient(val app: Application) {
     private val tcpFrames = Channel<JSONObject>(256)
     @Volatile internal var onTcpOverflow: ((String) -> Unit)? = null
     internal val tcpEvents = tcpFrames.receiveAsFlow()
-    private val hubEventOverflow = BoundedOverflowBridge("Agent Hub事件通道", hubEventQueue, maxOverflow = 2048, scope = scope)
-    private val engineEventOverflow = BoundedOverflowBridge("引擎事件通道", engineEventQueue, maxOverflow = 2048, scope = scope)
+    private val hubEventOverflow = BoundedOverflowBridge("Agent Hub事件通道", hubEventQueue, maxOverflow = 2048, scope = scope) { packet ->
+        (packet as? com.galiais.agent.DeliveredEvent)?.fail?.invoke("离线事件缓存溢出，请重新连接")
+    }
+    private val engineEventOverflow = BoundedOverflowBridge("引擎事件通道", engineEventQueue, maxOverflow = 2048, scope = scope) { event ->
+        (event.data as? com.galiais.agent.DeliveredEvent)?.fail?.invoke("离线事件缓存溢出，请重新连接")
+    }
     @Volatile private var lastAppForeground: Boolean = true
     private var inspectJob: Job? = null
     private var keepAliveInspectJob: Job? = null
     private var probeJob: Job? = null
     private val rootCheckMutex = Mutex()
     private val hubControlConsumerClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val primaryHubControlReady = MutableStateFlow(false)
     /** 保证同一 RuntimeClient 上仅有一个主控制器消费反向 RPC（agent/delegate、审批、手机操控等），防止重复执行。 */
     internal fun claimPrimaryHubControlConsumer(): Boolean = hubControlConsumerClaimed.compareAndSet(false, true)
+    /** 标记主反向 RPC 订阅者已在 hubEvents 上就绪，防止冷启动首帧反向请求在订阅前丢失。 */
+    internal fun markPrimaryHubControlSubscribed() { primaryHubControlReady.value = true }
     @Volatile private var service: VmRuntimeService? = null
     private var observer: AutoCloseable? = null
     @Volatile private var autoStartRequested = false
     @Volatile private var autoStartHandled = false
+    @Volatile private var forceRuntimeVerifyStart = false
     /** 用户主动停止/退出待命：失败自动恢复必须让位于手动停止。 */
     @Volatile private var userStopped = false
     private val recoveryAttempts = java.util.concurrent.atomic.AtomicInteger(0)
@@ -260,7 +282,10 @@ class RuntimeClient(val app: Application) {
             val runtime = (binder as VmRuntimeService.LocalBinder).runtime
             service = runtime
             observer?.close()
-            observer = runtime.observe(::receive)
+            lastStateSerial = -1L
+            observer = runtime.observe { packet ->
+                if (runtime === service) receive(packet)
+            }
             runtime.setAppForeground(lastAppForeground)
             maybeAutoStart()
         }
@@ -287,11 +312,18 @@ class RuntimeClient(val app: Application) {
         }
         scope.launch {
             for (packet in hubEventQueue) {
+                val isReverseRequest = packet.has("id") && packet.has("method")
+                if (isReverseRequest) {
+                    primaryHubControlReady.first { it }
+                } else if (packet is com.galiais.agent.DeliveredEvent) {
+                    hubEventFlow.subscriptionCount.first { it > 0 }
+                }
                 hubEventFlow.emit(packet)
             }
         }
         scope.launch {
             for (event in engineEventQueue) {
+                if (event.data is com.galiais.agent.DeliveredEvent) eventFlow.subscriptionCount.first { it > 0 }
                 eventFlow.emit(event)
             }
         }
@@ -302,9 +334,17 @@ class RuntimeClient(val app: Application) {
             snapshotFlow.value = RuntimeSnapshot("error", "无法连接本地运行服务")
     }
 
+    // A service rebind reuses the same pending request objects. Never execute one twice.
+    private val receivedRequests = java.util.Collections.newSetFromMap(java.util.WeakHashMap<JSONObject, Boolean>())
+
+    private var lastStateSerial = -1L
+
     private fun receive(packet: VmRuntimeService.RuntimePacket) {
         when (packet) {
             is VmRuntimeService.RuntimePacket.State -> {
+                // observe delivers a live snapshot before the old FIFO has drained.
+                if (packet.serial <= lastStateSerial) return
+                lastStateSerial = packet.serial
                 snapshotFlow.value = RuntimeSnapshot(
                     state = packet.state,
                     message = packet.message,
@@ -317,11 +357,14 @@ class RuntimeClient(val app: Application) {
                     stepTotal = packet.stepTotal,
                     stepLabel = packet.stepLabel,
                     firstTimeSetup = packet.firstTimeSetup,
+                    operation = packet.operation,
+                    revision = packet.revision,
                 )
             }
             is VmRuntimeService.RuntimePacket.Engine -> {
                 val engId = packet.engineName
                 val data = packet.data
+                if (data.has("id") && data.has("method") && !receivedRequests.add(data)) return
                 if (engId == "agent-hub" && data.optString("method") !in setOf("galiais/daemonRestarting", "galiais/daemonRecovered")) {
                     val method = data.optString("method")
                     if (method == "tcp/data" || method == "tcp/closed") {
@@ -356,10 +399,40 @@ class RuntimeClient(val app: Application) {
         if (probeJob?.isActive == true || requestingRootFlow.value) return
         probeJob = scope.launch {
             rootCheckMutex.withLock {
-                rootAvailableFlow.value = null
-                rootAccessFlow.value = null
+                if (!force && rootAvailableFlow.value != null) return@withLock
+                if (force) {
+                    rootAvailableFlow.value = null
+                    rootAccessFlow.value = null
+                }
                 checkRoot(8)
             }
+        }
+    }
+
+    /** 挂起等待设备 Root 权限探测完成；若已有进行中的探测或授权则直接复用，避免冷启动竞态误报。 */
+    suspend fun awaitRootProbe(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        if (!force && rootAvailableFlow.value == true) return@withContext true
+        if (!force) {
+            probeJob?.takeIf { it.isActive }?.join()
+            rootAvailableFlow.value?.let { return@withContext it }
+        }
+        rootCheckMutex.withLock {
+            if (!force) {
+                rootAvailableFlow.value?.let { return@withLock it }
+            }
+            if (force) {
+                rootAvailableFlow.value = null
+                rootAccessFlow.value = null
+            }
+            checkRoot(8)
+        }
+    }
+
+    /** 常驻 Root 通道实测拿到 uid=0 时回填状态，避免冷启动瞬时探针抖动导致 UI 与接口状态不一致。 */
+    internal fun markRootConfirmedFromDaemon() {
+        if (rootAvailableFlow.value != true) {
+            rootAccessFlow.value = RootAccessResult(RootAccessStatus.AVAILABLE)
+            rootAvailableFlow.value = true
         }
     }
 
@@ -391,9 +464,10 @@ class RuntimeClient(val app: Application) {
      * 由前台界面调用：用户选定运行模式后，已完整安装时按设置自动启动；
      * 若后台仍有常驻虚拟机则直接重新挂接。尚未选择模式或尚未安装时绝不自动下载。
      */
-    fun requestAutoStart() {
+    fun requestAutoStart(forceForUpdateVerify: Boolean = false) {
         autoStartRequested = true
         autoStartHandled = false
+        if (forceForUpdateVerify) forceRuntimeVerifyStart = true
         maybeAutoStart()
     }
 
@@ -402,12 +476,14 @@ class RuntimeClient(val app: Application) {
         if (!autoStartRequested || autoStartHandled) return
         val chosenMode = settingsState.runtimeMode ?: return
         autoStartHandled = true
+        val forceVerify = forceRuntimeVerifyStart
+        forceRuntimeVerifyStart = false
         scope.launch {
             val linux = LinuxRuntime(app, chosenMode)
             val installed = linux.ready && linux.vmProvisioned
             val detachedVm = installed && linux.hasAnyMuxArtifacts()
             val autoStart = settingsState.autoStartRuntime
-            if (installed && (autoStart || detachedVm) && runtime.state in setOf("stopped", "standby")) {
+            if (installed && (autoStart || detachedVm || forceVerify) && runtime.state in setOf("stopped", "standby")) {
                 withContext(Dispatchers.Main) {
                     try { start(restartUpdatedRuntime = true) } catch (error: Exception) { Log.w("GALIAIS", "自动启动运行环境失败", error) }
                 }
@@ -592,9 +668,9 @@ class RuntimeClient(val app: Application) {
         return msg
     }
 
-    /** 单引擎进程级热重载（仅重启 codex 或 claude 守护通道，不中断本地终端 PTY、SSH、SFTP 与其它引擎）。 */
-    suspend fun reloadSingleEngine(channel: String): JSONObject = try {
-        connected().reloadSingleEngine(channel).await()
+    /** 使用实例 ID 重启单个原生 Agent 或分身。 */
+    suspend fun reloadSingleEngine(channel: String, stopOnly: Boolean = false): JSONObject = try {
+        connected().reloadSingleEngine(channel, stopOnly).await()
     } catch (error: CliRpcException) {
         throw EngineException(error.code, error.message ?: "单引擎热重载失败")
     } catch (error: java.util.concurrent.CompletionException) {
@@ -604,8 +680,8 @@ class RuntimeClient(val app: Application) {
     }
 
     /** 停止并回收指定克隆 Agent 的独立守护通道（不影响基础三 Agent 及其他克隆）。 */
-    fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true) {
-        runCatching { service?.stopProfileConnection(profileId, stopDaemon) }
+    suspend fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true) {
+        service?.stopProfileConnection(profileId, stopDaemon)?.await()
     }
 
     private fun connected(): VmRuntimeService = service ?: throw EngineException(-32000, "本地运行服务未连接")
@@ -614,7 +690,11 @@ class RuntimeClient(val app: Application) {
         val trace = com.galiais.agent.engine.debug.DebugWiretap.enabled
         val started = if (trace) System.nanoTime() else 0L
         return try {
-            val future = connected().request(method, params, engine.id)
+            val service = connected()
+            val future = if (service.needsProfileConnection(engine.id)) {
+                // A cold profile connection waits for the CLI handshake.
+                withContext(Dispatchers.IO) { service.request(method, params, engine.id) }
+            } else service.request(method, params, engine.id)
             val res = try {
                 future.await()
             } catch (failure: Exception) {
@@ -829,7 +909,8 @@ class RuntimeClient(val app: Application) {
         app.startForegroundService(
             Intent(app, VmRuntimeService::class.java)
                 .setAction(VmRuntimeService.RESTART)
-                .putExtra(VmRuntimeService.EXTRA_MODE, modeOverride ?: settingsState.effectiveRuntimeMode),
+                .putExtra(VmRuntimeService.EXTRA_MODE, modeOverride ?: settingsState.effectiveRuntimeMode)
+                .putExtra(VmRuntimeService.EXTRA_FORCE_STOP, true),
         )
     }
 }

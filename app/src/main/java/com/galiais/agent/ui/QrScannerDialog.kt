@@ -203,7 +203,7 @@ private class Camera2QrController(
             delivered.set(false)
             gen = ++sessionGen
 
-            val bgThread = HandlerThread("solbraid-qr-cam").apply { start() }
+            val bgThread = HandlerThread("galiais-qr-cam").apply { start() }
             thread = bgThread
             bgHandler = Handler(bgThread.looper)
             handler = bgHandler
@@ -405,7 +405,7 @@ private class Camera2QrController(
  */
 @Composable
 fun QrScannerDialog(
-    title: String = "扫码连接电脑桌面端",
+    title: String = "扫码连接桌面 Agent",
     subtitle: String = "支持扫描 Claude 远控码、Codex WebSocket 码、SSH 链接或配对 JSON",
     onDismiss: () -> Unit,
     onScanned: (String) -> Unit,
@@ -485,10 +485,12 @@ fun QrScannerDialog(
         }
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(DarkOverlayTokens.backdrop)
         Box(
             modifier = Modifier
@@ -656,6 +658,7 @@ fun QrScannerDialog(
                     )
                 }
             }
+        }
         }
     }
 }

@@ -32,18 +32,22 @@ const optionalSubagentProperties = {
     type: "string",
     description: "可选：传入此前由本会话派生的子代理 session_id，以复用其完整上下文继续追问或迭代",
   },
+  read_only: {
+    type: "boolean",
+    description: "可选：设为 true 时强制子代理以只读/计划模式运行且不占用目录写锁，支持同目录并行评审与只读分析",
+  },
 };
 
 export const DELEGATE_TOOLS = [
   {
     name: "delegate_to_agent",
-    description: "在当前工作区委派独立子任务并返回结果，支持并行执行。省略 agent_id 或传 inherit 时，沿用父会话的 Agent、模型和推理强度或用户指定的默认子代理。可指定 codex、claude、antigravity 及 model、effort，或用 resume_session_id 继续已有任务。预计超过 2 分钟时，建议使用 delegate_start 和 delegate_wait，避免客户端超时。",
+    description: "在当前工作区委派独立子任务并返回结果，支持并行执行。省略 agent_id 或传 inherit 时，沿用父会话的 Agent、模型和推理强度或用户指定的默认子代理。可指定 codex、claude、antigravity、pi、opencode2、omp 及 model、effort，或用 resume_session_id 继续已有任务。预计超过 2 分钟时，建议使用 delegate_start 和 delegate_wait，避免客户端超时。",
     inputSchema: {
       type: "object",
       properties: {
         agent_id: {
           type: "string",
-          description: "目标 Agent 可选 codex、claude 或 antigravity。省略或传 inherit 时沿用父会话配置",
+          description: "目标 Agent 可选 codex、claude、antigravity、pi、opencode2 或 omp。省略或传 inherit 时沿用父会话配置",
         },
         task: {
           type: "string",
@@ -78,7 +82,7 @@ export const DELEGATE_TOOLS = [
       properties: {
         agent_id: {
           type: "string",
-          description: "目标 Agent 可选 codex、claude 或 antigravity。省略或传 inherit 时沿用父会话配置",
+          description: "目标 Agent 可选 codex、claude、antigravity、pi、opencode2 或 omp。省略或传 inherit 时沿用父会话配置",
         },
         task: {
           type: "string",
@@ -166,6 +170,11 @@ export function validateDelegateTaskArgs(name, args) {
   if (resumeSessionId !== undefined && !/^[a-zA-Z0-9._-]{1,128}$/.test(resumeSessionId)) {
     throw Object.assign(new Error("Invalid resume_session_id"), {code: -32602});
   }
+  const rawReadOnly = safeArgs.read_only !== undefined ? safeArgs.read_only : safeArgs.readOnly;
+  if (rawReadOnly !== undefined && typeof rawReadOnly !== "boolean") {
+    throw Object.assign(new Error("Invalid read_only: expected boolean"), {code: -32602});
+  }
+  const readOnly = rawReadOnly === true;
   return {
     targetAgent,
     task,
@@ -174,6 +183,7 @@ export function validateDelegateTaskArgs(name, args) {
     ...(rawEffort ? {effort: rawEffort} : {}),
     ...(rawServiceTier ? {serviceTier: rawServiceTier} : {}),
     ...(resumeSessionId ? {resumeSessionId} : {}),
+    ...(readOnly ? {readOnly: true} : {}),
   };
 }
 

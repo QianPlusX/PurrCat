@@ -14,6 +14,14 @@ import com.galiais.agent.launchPlatformProcess
 import com.galiais.agent.quote
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,7 +64,53 @@ internal fun stopEnvironmentProcesses(handles: List<ManagedProcess>, onClosed: (
     failure?.let { throw it }
 }
 
-/** 多 Linux 环境管理器（Root chroot + 免 Root PRoot，全发行版生命周期、快照、挂载、网络、换源与服务管控）。 */
+// The launcher has its own timeout. The guest may still stall after the launcher acknowledges.
+internal suspend fun awaitGuestStartLine(
+    reader: BufferedReader,
+    process: java.lang.Process,
+    timeoutMs: Long = 30_000,
+): String = withTimeoutOrNull(timeoutMs) {
+    val line = StringBuilder()
+    while (true) {
+        if (!reader.ready()) {
+            check(process.isAlive) { "环境进程在启动确认前退出" }
+            delay(25)
+            continue
+        }
+        val ch = reader.read()
+        check(ch >= 0) { "环境启动确认中断" }
+        if (ch == 10) break
+        check(line.length < 128) { "环境启动响应过长" }
+        line.append(ch.toChar())
+    }
+    line.toString().trimEnd('\r')
+} ?: error("等待环境启动确认超时")
+
+internal suspend fun startBootServices(
+    services: List<LinuxManagedService>,
+    running: (String) -> Boolean,
+    start: suspend (LinuxManagedService) -> Unit,
+    stop: suspend (String) -> Unit,
+) {
+    val started = mutableListOf<String>()
+    try {
+        for (service in services) {
+            if (!service.autoStart || running(service.id)) continue
+            // Register before suspension so cancellation after launch also rolls back.
+            started.add(service.id)
+            start(service)
+        }
+    } catch (failure: Exception) {
+        withContext(NonCancellable) {
+            for (id in started.asReversed()) {
+                try { stop(id) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+            }
+        }
+        throw failure
+    }
+}
+
+/** 管理 Linux 环境、快照、挂载、网络和服务。 */
 class LinuxEnvManager(
     private val app: Application,
     private val runtime: RuntimeClient,
@@ -64,11 +118,16 @@ class LinuxEnvManager(
     private val onNotify: (String) -> Unit,
 ) {
     private val restoreLock = Mutex()
+    private val idleSince = mutableMapOf<String, Long>()
     private val processes = mutableMapOf<String, MutableSet<ManagedProcess>>()
+    private val services = mutableMapOf<Pair<String, String>, ManagedProcess>()
 
     // All registration and cleanup run under restoreLock, including natural exits.
     private fun register(envId: String, managed: ManagedProcess) {
-        processes.getOrPut(envId) { mutableSetOf() }.add(managed)
+        val handles = processes.getOrPut(envId) { mutableSetOf() }
+        handles.add(managed)
+        idleSince.remove(envId)
+        updateEnvState(envId) { it.copy(activeProcesses = handles.size) }
         kotlin.concurrent.thread(isDaemon = true, name = "linux-env-$envId-exit") {
             managed.process.waitFor()
             scope.launch(Dispatchers.IO) {
@@ -87,8 +146,13 @@ class LinuxEnvManager(
     }
 
     private fun forget(envId: String, managed: ManagedProcess) {
+        services.entries.removeAll { it.key.first == envId && it.value === managed }
         processes[envId]?.remove(managed)
-        if (processes[envId]?.isEmpty() == true) processes.remove(envId)
+        if (processes[envId]?.isEmpty() == true) {
+            processes.remove(envId)
+            idleSince[envId] = android.os.SystemClock.elapsedRealtime()
+        }
+        updateEnvState(envId) { it.copy(activeProcesses = processes[envId]?.size ?: 0) }
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val statesFlow = MutableStateFlow<Map<String, LinuxEnvRuntimeState>>(emptyMap())
@@ -97,65 +161,148 @@ class LinuxEnvManager(
     private val activeTaskFlow = MutableStateFlow<String?>(null)
     val activeTask: StateFlow<String?> = activeTaskFlow.asStateFlow()
 
+    private val stats = LinuxEnvStats(
+        scope, statesFlow, { settings.state.value.linuxEnvs }, android.os.SystemClock::elapsedRealtime,
+        { LinuxEnvOps.installation(app, it) },
+        { env, source, checkpoint -> LinuxEnvOps.computeSafeDiskStats(app, env, source, checkpoint) },
+    )
+    // A null key represents the list. A detail page only needs its own environment.
+    private val viewers = mutableMapOf<String?, Int>()
+    private fun visible(id: String) = null in viewers || id in viewers
+    private var stopRefresh: kotlinx.coroutines.Job? = null
+
     init {
-        refreshAllStates()
-    }
-
-    fun getEnv(envId: String): LinuxEnvConfig =
-        settings.state.value.linuxEnvs.firstOrNull { it.id == envId }
-            ?: LinuxEnvConfig.defaultPrimary(settings.state.value.effectiveRuntimeMode)
-
-    fun refreshAllStates() {
-        scope.launch {
-            val envs = settings.state.value.linuxEnvs
-            val next = withContext(Dispatchers.IO) {
-                envs.associate { env ->
-                    val root = LinuxEnvOps.resolveEnvRoot(app, env)
-                    val installed = if (env.isPrimaryDefault) {
-                        File(root, ".galiais-ready").isFile
-                    } else {
-                        File(root, ".galiais-ready").isFile || File(root, "bin").isDirectory || File(root, "usr/bin").isDirectory
+        scope.launch(Dispatchers.IO) {
+            while (true) {
+                kotlinx.coroutines.delay(60_000)
+                for (env in settings.state.value.linuxEnvs) {
+                    if (activeTaskFlow.value != null) break
+                    try {
+                        maintainEnvironment(env)
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (e: Exception) {
+                        updateEnvStateIfPresent(env.id, e.message ?: "环境维护失败")
                     }
-                    val phase = when {
-                        env.isPrimaryDefault && runtime.snapshot.value.ready -> "running"
-                        !installed -> "stopped"
-                        else -> statesFlow.value[env.id]?.phase?.takeIf { it != "installing" } ?: "stopped"
-                    }
-                    val (disk, ws, cache) = if (installed) LinuxEnvOps.computeSafeDiskStats(app, env) else Triple(0L, 0L, 0L)
-                    env.id to LinuxEnvRuntimeState(
-                        envId = env.id,
-                        phase = phase,
-                        installed = installed,
-                        diskBytes = disk,
-                        workspaceBytes = ws,
-                        cacheBytes = cache,
-                    )
                 }
             }
-            statesFlow.value = next
+        }
+        scope.launch {
+            settings.state.map { it.linuxEnvs.map(LinuxEnvConfig::storageKey) }.distinctUntilChanged().collect(stats::prune)
+        }
+        scope.launch {
+            runtime.snapshot.map { it.state }.distinctUntilChanged().collect { status ->
+                val phase = when (status) {
+                    "ready" -> "running"
+                    "starting-vm", "starting-engine" -> "starting"
+                    "preparing", "downloading" -> "installing"
+                    "stopping", "maintenance", "backing-up", "error", "connecting" -> status
+                    else -> "stopped"
+                }
+                updateEnvState(DEFAULT_LINUX_ENV_ID) { it.copy(phase = phase) }
+                if (visible(DEFAULT_LINUX_ENV_ID) && status in setOf("ready", "stopped", "standby", "error")) {
+                    stats.refresh(DEFAULT_LINUX_ENV_ID)
+                }
+            }
+        }
+    }
+
+    private fun updateEnvStateIfPresent(id: String, error: String) {
+        statesFlow.update { all -> all[id]?.let { all + (id to it.copy(lastError = error)) } ?: all }
+    }
+
+    private suspend fun maintainEnvironment(env: LinuxEnvConfig) {
+        if (!env.isPrimaryDefault && env.idleSleepMinutes > 0 && statesFlow.value[env.id]?.phase == "running") {
+            restoreLock.withLock {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val last = idleSince[env.id] ?: return@withLock
+                if (processes[env.id].isNullOrEmpty() && settings.state.value.linuxEnv(env.id) == env &&
+                    now - last >= env.idleSleepMinutes * 60_000L) {
+                    val root = LinuxEnvOps.resolveEnvRoot(app, env)
+                    if (env.backend == RUNTIME_MODE_ROOT) {
+                        val script = LinuxEnvOps.buildSafeUnmountAndDeleteScript(root, false, idleOnly = true)
+                        if (LinuxEnvOps.runRootOneShot(script, 30).code != 0) return@withLock
+                    }
+                    checkRestoreIdle(root, env)
+                    idleSince.remove(env.id)
+                    updateEnvState(env.id) { it.copy(phase = "sleeping") }
+                }
+            }
+        }
+        if (!env.backup.enabled || settings.state.value.linuxEnv(env.id) != env) return
+        val root = LinuxEnvOps.resolveEnvRoot(app, env)
+        if (!File(root, ".galiais-ready").isFile) return
+        val latest = listSnapshots(env.id).firstOrNull()?.lastModified() ?: env.createdAt
+        val charging = !env.backup.chargingOnly || app.getSystemService(android.os.BatteryManager::class.java)?.isCharging == true
+        val network = app.getSystemService(android.net.ConnectivityManager::class.java)
+        val wifi = !env.backup.wifiOnly || network?.getNetworkCapabilities(network.activeNetwork)
+            ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+        if (env.backup.due(System.currentTimeMillis(), latest, charging, wifi)) {
+            exportSnapshot(env.id, automatic = true)
+        }
+    }
+
+    fun getEnv(envId: String): LinuxEnvConfig = settings.state.value.requireLinuxEnv(envId)
+
+    fun refreshAllStates() {
+        scope.launch { stats.refresh(force = true) }
+    }
+
+    fun refreshState(id: String) {
+        scope.launch { stats.refresh(id, force = true) }
+    }
+
+    // Keep a running scan across a list/detail transition. Leave no work running in the background.
+    internal suspend fun observeStates(id: String?) = withContext(Dispatchers.Main.immediate) {
+        stopRefresh?.cancel()
+        viewers[id] = viewers.getOrDefault(id, 0) + 1
+        try {
+            settings.state.map { state ->
+                if (id == null) state.linuxEnvs.map(LinuxEnvConfig::storageKey) else listOfNotNull(state.linuxEnv(id)?.storageKey())
+            }.distinctUntilChanged().collect { stats.refresh(id) }
+        } finally {
+            val remaining = viewers.getValue(id) - 1
+            if (remaining == 0) viewers.remove(id) else viewers[id] = remaining
+            if (viewers.isEmpty()) stopRefresh = scope.launch {
+                delay(500)
+                if (viewers.isEmpty()) stats.stop()
+            }
+        }
+    }
+
+    private fun storageChanged(id: String) {
+        scope.launch {
+            stats.invalidate(id)
+            if (visible(id)) stats.refresh(id)
         }
     }
 
     private fun updateEnvState(envId: String, transform: (LinuxEnvRuntimeState) -> LinuxEnvRuntimeState) {
-        val cur = statesFlow.value[envId] ?: LinuxEnvRuntimeState(envId = envId)
-        statesFlow.value = statesFlow.value + (envId to transform(cur))
+        statesFlow.update { it + (envId to transform(it[envId] ?: LinuxEnvRuntimeState(envId = envId))) }
     }
 
     /** 保存环境配置（自动同步自定义挂载清单与基础安全字段）。 */
     fun saveEnvConfig(config: LinuxEnvConfig): LinuxEnvConfig {
         val normalized = config.normalized()
-        LinuxEnvOps.writeExtraMountsFile(app, normalized)
+        normalized.network.sshService()
+        require(normalized.distroOps.services.none { it.id == "purrcat_env_sshd" }) { "服务编号已保留" }
+        val current = getEnv(normalized.id)
+        require(current.backend == normalized.backend) { "不能更改已安装环境的运行模式" }
+        LinuxEnvOps.validateMounts(normalized)
+        if (current.mounts != normalized.mounts) LinuxEnvOps.writeExtraMountsFile(app, normalized)
+        LinuxEnvTimezone.writeEnvTimezoneMarker(app.filesDir, normalized.id, normalized.tuning)
         settings.saveLinuxEnv(normalized)
-        refreshAllStates()
         return normalized
     }
 
-    /** 在线查询镜像站中指定发行版的全部可用版本号，供用户实时挑选历史版或最新版。 */
+    /** 查询发行版镜像目录。 */
     suspend fun listOnlineVersions(lxcDistroKey: String, mirrorPreset: String = "tuna"): List<String> = withContext(Dispatchers.IO) {
         if (runtime.hubAvailable) {
-            val res = runCatching {
+            val res = try {
                 runtime.hubRequest("linux/listDistroVersions", jsonOf("lxcDistroKey" to lxcDistroKey, "mirrorPreset" to mirrorPreset), timeoutMs = 15_000)
-            }.getOrNull()
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) { null }
             val arr = res?.optJSONArray("versions")
             if (arr != null && arr.length() > 0) {
                 return@withContext (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
@@ -168,12 +315,15 @@ class LinuxEnvManager(
         }
         var lastErr: Exception? = null
         for (base in bases) {
+            currentCoroutineContext().ensureActive()
+            var connection: HttpURLConnection? = null
             try {
                 val conn = (URL("$base/$lxcDistroKey/").openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = true
                     connectTimeout = 12_000
                     readTimeout = 12_000
                 }
+                connection = conn
                 if (conn.responseCode !in 200..299) {
                     lastErr = IllegalStateException("HTTP ${conn.responseCode}")
                     continue
@@ -186,20 +336,70 @@ class LinuxEnvManager(
                     .sortedWith(::compareVersionDesc)
                     .toList()
                 if (versions.isNotEmpty()) return@withContext versions
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
             } catch (err: Exception) {
                 lastErr = err
+            } finally {
+                connection?.disconnect()
             }
         }
-        error("获取在线版本列表失败：${lastErr?.message ?: "目录为空"}")
+        error("查询版本失败 · ${lastErr?.message ?: "目录为空"}")
     }
 
-    /** 创建并安装任意发行版与指定版本（优先镜像站 LXC / 直链，不存在时自动回退官方源或 OCI 镜像）。 */
+    private suspend fun installEnvironment(
+        config: LinuxEnvConfig,
+        recipe: LinuxEnvConfig? = null,
+        extract: suspend (File) -> Unit,
+    ): LinuxEnvConfig = withContext(Dispatchers.IO) {
+        LinuxEnvOps.validateMounts(config)
+        val root = checkedLocalChild(app.filesDir, LinuxEnvOps.resolveEnvRoot(app, config))
+        check(settings.state.value.linuxEnv(config.id) == null && !Files.exists(root.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            "环境编号已占用，请重试"
+        }
+        root.parentFile!!.mkdirs()
+        val stage = Files.createTempDirectory(root.parentFile!!.toPath(), ".install-").toFile()
+        activeTaskFlow.value = "正在准备 ${config.name}"
+        var moved = false
+        try {
+            extract(stage)
+            currentCoroutineContext().ensureActive()
+            validateGuestRoot(stage)
+            val detected = detectFiles(config, stage)
+            val selected = config.copy(
+                distroId = detected.getString("id"), distroVersion = detected.getString("version"),
+                distroLabel = detected.getString("prettyName"), isMusl = detected.getBoolean("isMusl"),
+                idleSleepMinutes = recipe?.idleSleepMinutes ?: config.idleSleepMinutes,
+                distroOps = recipe?.distroOps?.copy(mirrorPreset = "official") ?: config.distroOps,
+                tuning = recipe?.tuning?.copy(loginShell = config.tuning.loginShell) ?: config.tuning,
+            ).normalized()
+            if (selected.isMusl) LinuxEnvOps.ensureAlpineGlibcLayer(app)
+            provisionGuestBaseDirs(stage, selected)
+            currentCoroutineContext().ensureActive()
+            check(!Files.exists(root.toPath(), LinkOption.NOFOLLOW_LINKS)) { "环境目录已存在" }
+            Files.move(stage.toPath(), root.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            moved = true
+            settings.saveLinuxEnv(selected, creating = true)
+            updateEnvState(selected.id) { it.copy(phase = "stopped", installed = true, progressMessage = "") }
+            onNotify("已创建环境 ${selected.name}")
+            selected
+        } finally {
+            activeTaskFlow.value = null
+            if (settings.state.value.linuxEnv(config.id) == null) {
+                statesFlow.update { it - config.id }
+                val pending = if (moved) root else stage
+                if (Files.exists(pending.toPath(), LinkOption.NOFOLLOW_LINKS)) removeRestoreTree(pending, config)
+            }
+        }
+    }
+
     suspend fun createFromPreset(
         name: String,
         preset: LinuxDistroPreset,
         backend: String,
         mirrorPreset: String = "tuna",
-    ): LinuxEnvConfig {
+        recipe: LinuxEnvConfig? = null,
+    ): LinuxEnvConfig = restoreLock.withLock {
         val arch = LinuxEnvOps.hostArch()
         val id = LinuxEnvConfig.newShortEnvId()
         val config = LinuxEnvConfig(
@@ -214,83 +414,66 @@ class LinuxEnvManager(
             sourceRef = "${preset.distroId}:${preset.version}",
             isMusl = preset.isMusl,
             tuning = LinuxRuntimeTuning(loginShell = preset.defaultShell),
-            distroOps = LinuxDistroOpsConfig(mirrorPreset = mirrorPreset),
+            distroOps = LinuxDistroOpsConfig(mirrorPreset = "official"),
         ).normalized()
-        settings.saveLinuxEnv(config)
-        updateEnvState(config.id) { it.copy(phase = "installing", progressMessage = "准备下载 ${preset.label}…", lastError = "") }
-        activeTaskFlow.value = "正在安装 ${config.name}…"
-        return try {
-            val root = LinuxEnvOps.resolveEnvRoot(app, config)
-            withContext(Dispatchers.IO) {
-                if (config.isMusl) LinuxEnvOps.ensureAlpineGlibcLayer(app)
-                val primaryUrl = if (arch == "amd64") preset.rootfsUrlX86_64 else preset.rootfsUrlArm64
-                val fallbackDirect = if (arch == "amd64") preset.fallbackUrlX86_64 else preset.fallbackUrlArm64
-                val officialFallbackUrl = LinuxDistroCatalog.buildLxcIndexUrl(
-                    preset.lxcDistroKey,
-                    preset.lxcRelease,
-                    arch,
-                    "official",
-                    preset.lxcVariant,
-                )
-                val candidateUrls = listOf(primaryUrl, fallbackDirect, officialFallbackUrl)
-                    .filter { it.isNotBlank() }
-                    .distinct()
-                var downloaded = false
-                var lastErr: Exception? = null
-                val archive = File(app.cacheDir, "lx-dl-${config.id}.tar.archive")
-                try {
-                    for (cand in candidateUrls) {
-                        try {
-                            val resolved = if (cand.endsWith("/")) resolveLxcIndexUrl(cand) else cand
-                            updateEnvState(config.id) { it.copy(progressMessage = "正在下载 RootFS 镜像…") }
-                            downloadFile(resolved, archive)
-                            updateEnvState(config.id) { it.copy(progressMessage = "正在解压 RootFS…") }
-                            extractRootfsArchive(archive, root, config)
-                            downloaded = true
-                            break
-                        } catch (err: Exception) {
-                            lastErr = err
-                            archive.delete()
-                        }
+        val installed = installEnvironment(config, recipe) { root ->
+            val primaryUrl = if (arch == "amd64") preset.rootfsUrlX86_64 else preset.rootfsUrlArm64
+            val fallbackDirect = if (arch == "amd64") preset.fallbackUrlX86_64 else preset.fallbackUrlArm64
+            val officialFallbackUrl = LinuxDistroCatalog.buildLxcIndexUrl(
+                preset.lxcDistroKey,
+                preset.lxcRelease,
+                arch,
+                "official",
+                preset.lxcVariant,
+            )
+            val candidateUrls = listOf(primaryUrl, fallbackDirect, officialFallbackUrl)
+                .filter { it.isNotBlank() }
+                .distinct()
+            var downloaded = false
+            var lastErr: Exception? = null
+            val archive = File(app.cacheDir, "lx-dl-${config.id}.tar.archive")
+            try {
+                for (cand in candidateUrls) {
+                    try {
+                        val resolved = if (cand.endsWith("/")) resolveLxcIndexUrl(cand) else cand
+                        updateEnvState(config.id) { it.copy(progressMessage = "正在下载 RootFS 镜像…") }
+                        downloadFile(resolved, archive)
+                        updateEnvState(config.id) { it.copy(progressMessage = "正在解压 RootFS…") }
+                        extractRootfsArchive(archive, root, config)
+                        validateGuestRoot(root)
+                        downloaded = true
+                        break
+                    } catch (err: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        if (root.exists()) removeRestoreTree(root, config)
+                        check(root.mkdir()) { "重建暂存目录失败" }
+                        lastErr = err
+                        archive.delete()
                     }
-                    if (!downloaded) {
-                        if (runtime.hubAvailable && preset.defaultOciRef.isNotBlank()) {
-                            updateEnvState(config.id) { it.copy(progressMessage = "镜像站未命中，自动拉取 OCI 镜像 ${preset.defaultOciRef}…") }
-                            pullOciIntoRoot(preset.defaultOciRef, arch, root, config)
-                        } else {
-                            throw lastErr ?: IllegalStateException("未能下载 ${preset.label} 镜像")
-                        }
-                    }
-                    provisionGuestBaseDirs(root, config)
-                } finally {
-                    archive.delete()
                 }
-            }
-            val detected = runCatching { detectDistro(config.id) }.getOrNull()
-            val finalCfg = if (detected != null) {
-                saveEnvConfig(
-                    config.copy(
-                        isMusl = config.isMusl || detected.optBoolean("isMusl", false),
-                    ),
-                )
-            } else config
-            if (mirrorPreset != "official") {
-                runCatching { applyMirrors(finalCfg.id, mirrorPreset) }
-            }
-            updateEnvState(finalCfg.id) { it.copy(phase = "stopped", installed = true, progressMessage = "") }
-            refreshAllStates()
-            onNotify("已安装 ${finalCfg.name}")
-            finalCfg
-        } catch (err: Exception) {
-            updateEnvState(config.id) { it.copy(phase = "error", lastError = err.message ?: "安装失败", progressMessage = "") }
-            throw err
-        } finally {
-            activeTaskFlow.value = null
+                if (!downloaded) {
+                    if (runtime.hubAvailable && preset.defaultOciRef.isNotBlank()) {
+                        updateEnvState(config.id) { it.copy(progressMessage = "镜像站未命中，自动拉取 OCI 镜像 ${preset.defaultOciRef}…") }
+                        pullOciIntoRoot(preset.defaultOciRef, arch, root, config)
+                    } else {
+                        throw lastErr ?: IllegalStateException("未能下载 ${preset.label} 镜像")
+                    }
+                }
+            } finally { archive.delete() }
         }
+        if (mirrorPreset != "official") {
+            try {
+                applyMirrorsLocked(installed.id, mirrorPreset)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                onNotify("环境已安装，换源失败 ${e.message}")
+            }
+        }
+        getEnv(installed.id)
     }
 
     /** 通过 Docker / OCI Registry v2 直接拉取任意镜像作为独立 Linux 环境。 */
-    suspend fun createFromOci(name: String, imageRef: String, backend: String): LinuxEnvConfig {
+    suspend fun createFromOci(name: String, imageRef: String, backend: String, recipe: LinuxEnvConfig? = null): LinuxEnvConfig = restoreLock.withLock {
         val ref = imageRef.trim()
         require(ref.isNotEmpty()) { "请输入有效的镜像名称，例如 alpine:3.21 或 python:3.12-slim" }
         val arch = LinuxEnvOps.hostArch()
@@ -308,38 +491,11 @@ class LinuxEnvManager(
             sourceRef = ref,
             isMusl = isMusl,
         ).normalized()
-        settings.saveLinuxEnv(config)
-        updateEnvState(config.id) { it.copy(phase = "installing", progressMessage = "正在拉取 OCI 镜像 $ref…", lastError = "") }
-        activeTaskFlow.value = "正在拉取镜像 $ref…"
-        return try {
-            val root = LinuxEnvOps.resolveEnvRoot(app, config)
-            withContext(Dispatchers.IO) {
-                if (isMusl) LinuxEnvOps.ensureAlpineGlibcLayer(app)
-                pullOciIntoRoot(ref, arch, root, config)
-                provisionGuestBaseDirs(root, config)
-            }
-            val detected = runCatching { detectDistro(config.id) }.getOrNull()
-            val finalCfg = if (detected != null) saveEnvConfig(config.copy(
-                distroId = detected.optString("id", config.distroId),
-                distroVersion = detected.optString("version", config.distroVersion),
-                distroLabel = detected.optString("prettyName", config.distroLabel),
-                isMusl = detected.optBoolean("isMusl", config.isMusl),
-            )) else config
-            if (finalCfg.isMusl) withContext(Dispatchers.IO) { LinuxEnvOps.ensureAlpineGlibcLayer(app) }
-            updateEnvState(finalCfg.id) { it.copy(phase = "stopped", installed = true, progressMessage = "") }
-            refreshAllStates()
-            onNotify("已拉取 OCI 环境：${finalCfg.name}")
-            finalCfg
-        } catch (err: Exception) {
-            updateEnvState(config.id) { it.copy(phase = "error", lastError = err.message ?: "OCI 拉取失败", progressMessage = "") }
-            throw err
-        } finally {
-            activeTaskFlow.value = null
-        }
+        installEnvironment(config, recipe) { root -> pullOciIntoRoot(ref, arch, root, config) }
     }
 
     /** 从本地 `.tar.gz` / `.tar.xz` / `.tar.zst` rootfs 压缩包导入独立 Linux 环境。 */
-    suspend fun createFromLocalTar(name: String, uri: Uri, backend: String, distroHint: String = "custom"): LinuxEnvConfig {
+    suspend fun createFromLocalTar(name: String, uri: Uri, backend: String, distroHint: String = "custom"): LinuxEnvConfig = restoreLock.withLock {
         val id = LinuxEnvConfig.newShortEnvId()
         val isMusl = distroHint.equals("alpine", ignoreCase = true)
         val config = LinuxEnvConfig(
@@ -354,45 +510,22 @@ class LinuxEnvManager(
             sourceRef = uri.lastPathSegment ?: "local.tar",
             isMusl = isMusl,
         ).normalized()
-        settings.saveLinuxEnv(config)
-        updateEnvState(config.id) { it.copy(phase = "installing", progressMessage = "正在读取本地 RootFS 压缩包…") }
-        activeTaskFlow.value = "正在导入 ${config.name}…"
-        return try {
-            val root = LinuxEnvOps.resolveEnvRoot(app, config)
-            withContext(Dispatchers.IO) {
-                if (isMusl) LinuxEnvOps.ensureAlpineGlibcLayer(app)
-                val tmp = File(app.cacheDir, "lx-import-${config.id}.tar.archive")
-                try {
-                    app.contentResolver.openInputStream(uri)?.use { input ->
-                        tmp.outputStream().use { out -> input.copyTo(out) }
-                    } ?: error("无法读取所选 RootFS 文件")
-                    updateEnvState(config.id) { it.copy(progressMessage = "正在解压 RootFS…") }
-                    extractRootfsArchive(tmp, root, config)
-                    provisionGuestBaseDirs(root, config)
-                } finally { tmp.delete() }
-            }
-            val detected = runCatching { detectDistro(config.id) }.getOrNull()
-            val finalCfg = if (detected != null) saveEnvConfig(config.copy(
-                distroId = detected.optString("id", config.distroId),
-                distroVersion = detected.optString("version", config.distroVersion),
-                distroLabel = detected.optString("prettyName", config.distroLabel),
-                isMusl = detected.optBoolean("isMusl", config.isMusl),
-            )) else config
-            if (finalCfg.isMusl) withContext(Dispatchers.IO) { LinuxEnvOps.ensureAlpineGlibcLayer(app) }
-            updateEnvState(finalCfg.id) { it.copy(phase = "stopped", installed = true, progressMessage = "") }
-            refreshAllStates()
-            onNotify("已导入 Linux 环境：${finalCfg.name}")
-            finalCfg
-        } catch (err: Exception) {
-            updateEnvState(config.id) { it.copy(phase = "error", lastError = err.message ?: "导入失败", progressMessage = "") }
-            throw err
-        } finally { activeTaskFlow.value = null }
+        installEnvironment(config) { root ->
+            val archive = File.createTempFile("lx-import-", ".archive", app.cacheDir)
+            try {
+                app.contentResolver.openInputStream(uri)?.use { input ->
+                    archive.outputStream().use { out -> input.copyTo(out) }
+                } ?: error("无法读取所选根文件系统")
+                extractRootfsArchive(archive, root, config)
+            } finally { archive.delete() }
+        }
     }
 
     /** 完整克隆已有 Linux 环境（含全部已安装软件、源与系统配置，新分配短 ID）。 */
-    suspend fun cloneEnv(sourceEnvId: String, newName: String): LinuxEnvConfig {
+    suspend fun cloneEnv(sourceEnvId: String, newName: String): LinuxEnvConfig = restoreLock.withLock {
         val src = getEnv(sourceEnvId)
         val srcRoot = LinuxEnvOps.resolveEnvRoot(app, src)
+        check(processes[sourceEnvId].isNullOrEmpty()) { "请先关闭源环境的服务与终端" }
         check(srcRoot.isDirectory) { "源环境目录不存在" }
         val newId = LinuxEnvConfig.newShortEnvId()
         val copy = src.copy(
@@ -403,28 +536,56 @@ class LinuxEnvManager(
             sourceRef = src.id,
             createdAt = System.currentTimeMillis(),
         ).normalized()
-        LinuxEnvOps.validateMounts(copy)
-        settings.saveLinuxEnv(copy)
-        updateEnvState(copy.id) { it.copy(phase = "installing", progressMessage = "正在克隆 ${src.name}…") }
-        activeTaskFlow.value = "正在克隆 ${src.name}…"
-        return try {
-            val dstRoot = LinuxEnvOps.resolveEnvRoot(app, copy)
-            withContext(Dispatchers.IO) {
-                dstRoot.mkdirs()
-                val tarBin = resolveTarBinary()
-                val cmd = "cd ${quote(srcRoot.absolutePath)} && $tarBin --one-file-system --exclude='./proc/*' --exclude='./sys/*' --exclude='./dev/*' --exclude='./tmp/*' --exclude='./opt/solbraid-profiles/*' --exclude='./opt/solbraid-oci-stage/*' --exclude='./opt/galiais-codex/*' --exclude='./opt/galiais-native/*' --exclude='./opt/galiais-glibc/*' --exclude='./sdcard/*' -cf - . | $tarBin -xf - -C ${quote(dstRoot.absolutePath)}"
-                val res = if (src.backend == RUNTIME_MODE_ROOT) LinuxEnvOps.runRootOneShot(cmd, 300) else runLocalShell(cmd, 300)
-                if (res.code != 0) error("克隆失败：${res.stderr.ifBlank { res.stdout }}")
-                provisionGuestBaseDirs(dstRoot, copy)
+        check(File(srcRoot, ".galiais-ready").isFile) { "源环境尚未安装完成" }
+        installEnvironment(copy) { dstRoot ->
+            if (src.backend == RUNTIME_MODE_ROOT && copy.backend == RUNTIME_MODE_ROOT) {
+                streamCloneRootTree(src, srcRoot, dstRoot)
+            } else {
+                val archive = File.createTempFile("lx-clone-", ".tar", app.cacheDir)
+                try {
+                    createArchive(src, srcRoot, archive, snapshot = false)
+                    extractRootfsArchive(archive, dstRoot, copy)
+                } finally { archive.delete() }
             }
-            updateEnvState(copy.id) { it.copy(phase = "stopped", installed = true, progressMessage = "") }
-            refreshAllStates()
-            onNotify("已克隆 Linux 环境：${copy.name}")
-            copy
-        } catch (err: Exception) {
-            updateEnvState(copy.id) { it.copy(phase = "error", lastError = err.message ?: "克隆失败", progressMessage = "") }
-            throw err
-        } finally { activeTaskFlow.value = null }
+        }
+    }
+
+    private fun streamCloneRootTree(src: LinuxEnvConfig, srcRoot: File, dstRoot: File) {
+        LinuxEnvOps.validateMounts(src)
+        val excluded = LinuxEnvOps.excludedTrees(src).toMutableSet()
+        excluded += "tmp"
+        if (src.isPrimaryDefault) {
+            val list = File(app.filesDir, "workspace-mounts.list")
+            if (list.isFile) list.forEachLine { line ->
+                line.substringAfter('|', "").trim().removePrefix("/").takeIf { it.isNotEmpty() }?.let { excluded += it }
+            }
+        }
+        val options = excluded.joinToString(" ") { "--exclude=" + quote("./$it") }
+        val tar = resolveTarBinary()
+        dstRoot.mkdirs()
+        val cmd = "set -o pipefail; (cd ${quote(srcRoot.absolutePath)} && $tar --one-file-system $options -cf - .) | $tar -xf - -C ${quote(dstRoot.absolutePath)}"
+        val res = LinuxEnvOps.runRootOneShot(cmd, 300)
+        check(res.code == 0) { "流式克隆失败 ${res.stderr.ifBlank { res.stdout }}" }
+    }
+
+    private fun createArchive(env: LinuxEnvConfig, root: File, target: File, snapshot: Boolean) {
+        LinuxEnvOps.validateMounts(env)
+        val excluded = LinuxEnvOps.excludedTrees(env).toMutableSet()
+        if (!snapshot || !env.backup.includeCache) excluded += "tmp"
+        if (snapshot && !env.backup.includeCache) excluded += "var/cache"
+        if (snapshot && !env.backup.includeWorkspace) excluded += "home/*/workspace"
+        if (env.isPrimaryDefault) {
+            val list = File(app.filesDir, "workspace-mounts.list")
+            if (list.isFile) list.forEachLine { line ->
+                line.substringAfter('|', "").trim().removePrefix("/").takeIf { it.isNotEmpty() }?.let { excluded += it }
+            }
+        }
+        val options = excluded.joinToString(" ") { "--exclude=" + quote("./$it") }
+        val tar = resolveTarBinary()
+        val cmd = "cd ${quote(root.absolutePath)} && $tar --one-file-system $options " +
+            (if (snapshot) "-czf " else "-cf ") + quote(target.absolutePath) + " ."
+        val res = if (env.backend == RUNTIME_MODE_ROOT) LinuxEnvOps.runRootOneShot(cmd, 300) else runLocalShell(cmd, 300)
+        check(res.code == 0 && target.length() > 0L) { "归档失败 ${res.stderr.ifBlank { res.stdout }}" }
     }
 
     /** 启动或唤醒环境（执行启动前/后 Hook、自动写入网络配置、启动自启后台服务）。 */
@@ -434,25 +595,39 @@ class LinuxEnvManager(
         val env = getEnv(envId)
         LinuxEnvOps.validateMounts(env)
         if (env.isPrimaryDefault) {
-            withContext(Dispatchers.IO) { LinuxEnvOps.writeExtraMountsFile(app, env) }
+            withContext(Dispatchers.IO) {
+                LinuxEnvOps.writeExtraMountsFile(app, env)
+                LinuxEnvTimezone.writeEnvTimezoneMarker(app.filesDir, env.id, env.tuning)
+            }
             runtime.start()
             return
         }
-        updateEnvState(envId) { it.copy(phase = "starting", progressMessage = "正在准备挂载与环境…", lastError = "") }
+        if (statesFlow.value[envId]?.phase == "running") {
+            if (processes[envId].isNullOrEmpty()) idleSince[envId] = android.os.SystemClock.elapsedRealtime()
+            return
+        }
+        updateEnvState(envId) { it.copy(phase = "starting", progressMessage = "正在准备环境…", lastError = "") }
         try {
             if (env.isMusl) withContext(Dispatchers.IO) { LinuxEnvOps.ensureAlpineGlibcLayer(app) }
             if (env.distroOps.preStartHook.isNotBlank()) {
-                LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-lc", env.distroOps.preStartHook), 60)
+                val result = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-lc", env.distroOps.preStartHook), 60)
+                check(result.code == 0) { result.stderr.ifBlank { "启动脚本失败，退出码 ${result.code}" } }
             }
-            applyNetworkConfig(envId)
+            applyNetworkLocked(envId)
+            applyTimezoneLocked(envId)
             val probe = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-c", "uname -a"), 30)
             if (probe.code != 0) error(probe.stderr.ifBlank { probe.stdout }.ifBlank { "环境自检失败" })
             if (env.distroOps.postStartHook.isNotBlank()) {
-                LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-lc", env.distroOps.postStartHook), 60)
+                val result = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-lc", env.distroOps.postStartHook), 60)
+                check(result.code == 0) { result.stderr.ifBlank { "启动脚本失败，退出码 ${result.code}" } }
             }
-            for (svc in env.distroOps.services.filter { it.autoStart }) {
-                runCatching { startServiceLocked(envId, svc) }
-            }
+            startBootServices(
+                env.distroOps.services,
+                running = { services[envId to it]?.process?.isAlive == true },
+                start = { startServiceLocked(envId, it) },
+                stop = { stopServiceLocked(envId, it) },
+            )
+            if (processes[envId].isNullOrEmpty()) idleSince[envId] = android.os.SystemClock.elapsedRealtime()
             updateEnvState(envId) { it.copy(phase = "running", installed = true, progressMessage = "") }
             onNotify("已启动环境：${env.name}")
         } catch (err: Exception) {
@@ -487,21 +662,22 @@ class LinuxEnvManager(
         withContext(Dispatchers.IO) {
             if (env.backend == RUNTIME_MODE_ROOT) {
                 val stopped = LinuxEnvOps.runRootOneShot(LinuxEnvOps.buildSafeUnmountAndDeleteScript(root, deleteAfterUnmount = false), 30)
-                check(stopped.code == 0) { "停止客体失败：${stopped.stderr}" }
+                check(stopped.code == 0) { "停止环境失败：${stopped.stderr}" }
             }
             checkRestoreIdle(root, env)
         }
-        updateEnvState(envId) { it.copy(phase = "stopped", activeProcesses = 0, progressMessage = "") }
+        idleSince.remove(envId)
+        updateEnvState(envId) { it.copy(phase = "stopped", activeProcesses = 0, progressMessage = "", lastError = "") }
         onNotify("已停止环境：${env.name}")
     }
 
-    /** Fail-Closed 彻底删除非默认 Linux 环境（硬校验零残余挂载后才执行 rm -rf，保护 /sdcard 与 /shared）。 */
+    /** Fail-Closed 彻底删除独立 Linux 环境（硬校验零残余挂载后才执行 rm -rf，保护 /sdcard 与 /shared）。 */
     suspend fun deleteEnv(envId: String) = restoreLock.withLock {
         val env = getEnv(envId)
-        require(!env.isPrimaryDefault) { "不能直接删除默认主环境，请在运行环境维护中使用重置/卸载" }
+        require(!env.isPrimaryDefault) { "请在「本地运行环境」中删除主环境" }
         val root = LinuxEnvOps.resolveEnvRoot(app, env)
         stopEnvLocked(envId)
-        activeTaskFlow.value = "正在安全卸载并删除 ${env.name}…"
+        activeTaskFlow.value = "正在删除 ${env.name}…"
         try {
             withContext(Dispatchers.IO) {
                 if (env.backend == RUNTIME_MODE_ROOT) {
@@ -515,36 +691,46 @@ class LinuxEnvManager(
                 }
                 File(app.filesDir, "lx-mounts-${env.id}.list").delete()
                 File(app.filesDir, "lx-env-${env.id}.env").delete()
+                File(app.filesDir, "lx-network-$envId.json").delete()
+                LinuxEnvTimezone.deleteEnvTimezoneMarker(app.filesDir, env.id)
                 File(app.filesDir, ".linux-mount-${env.id}.lock").delete()
                 deleteManagedTree(app.filesDir, LinuxEnvOps.stageDir(app, env.id))
                 deleteManagedTree(app.filesDir, File(app.filesDir, "lx-backups/${env.id}"))
             }
             settings.deleteLinuxEnv(envId)
-            statesFlow.value = statesFlow.value - envId
+            idleSince.remove(envId)
+            statesFlow.update { it - envId }
             onNotify("已删除环境 ${env.name}")
         } finally { activeTaskFlow.value = null }
     }
 
     /** 导出环境快照（`.tar.gz`）并自动按保留策略修剪旧备份。 */
-    suspend fun exportSnapshot(envId: String, destFile: File? = null): File {
+    suspend fun exportSnapshot(envId: String, destFile: File? = null, automatic: Boolean = false): File = restoreLock.withLock {
         val env = getEnv(envId)
+        if (automatic) check(env.backup.enabled) { "自动快照已关闭" }
         val root = LinuxEnvOps.resolveEnvRoot(app, env)
-        check(root.isDirectory) { "环境目录不存在" }
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
-        val target = destFile ?: File(LinuxEnvOps.backupsDir(app, env.id), "${env.id}-$stamp.tar.gz")
+        check(File(root, ".galiais-ready").isFile) { "环境尚未安装完成" }
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT).format(Date())
+        val target = destFile ?: File(LinuxEnvOps.backupsDir(app, env.id, create = true), "${env.id}-$stamp.tar.gz")
         activeTaskFlow.value = "正在导出 ${env.name} 快照…"
-        return try {
+        try {
             withContext(Dispatchers.IO) {
-                target.parentFile?.mkdirs()
-                val tarBin = resolveTarBinary()
-                val excludeWs = if (!env.backup.includeWorkspace) "--exclude='./home/*/workspace/*'" else ""
-                val excludeCache = if (!env.backup.includeCache) "--exclude='./var/cache/*' --exclude='./tmp/*'" else ""
-                val cmd = "cd ${quote(root.absolutePath)} && $tarBin --one-file-system --exclude='./proc/*' --exclude='./sys/*' --exclude='./dev/*' --exclude='./opt/solbraid-profiles/*' --exclude='./opt/solbraid-oci-stage/*' --exclude='./opt/galiais-codex/*' --exclude='./opt/galiais-native/*' --exclude='./opt/galiais-glibc/*' --exclude='./sdcard/*' $excludeWs $excludeCache -czf ${quote(target.absolutePath)} ."
-                val res = if (env.backend == RUNTIME_MODE_ROOT) LinuxEnvOps.runRootOneShot(cmd, 300) else runLocalShell(cmd, 300)
-                if (res.code != 0) error("快照导出失败：${res.stderr.ifBlank { res.stdout }}")
-                pruneOldBackups(env)
+                val parent = target.absoluteFile.parentFile!!
+                parent.mkdirs()
+                check(!parent.canonicalFile.toPath().startsWith(root.canonicalFile.toPath())) { "快照不能写入源环境内" }
+                check(!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) { "快照文件已存在" }
+                val pending = File.createTempFile(".snapshot-", ".part", parent)
+                try {
+                    createArchive(env, root, pending, snapshot = true)
+                    currentCoroutineContext().ensureActive()
+                    Files.move(pending.toPath(), target.toPath())
+                } finally { pending.delete() }
+                if (destFile == null) {
+                    pruneOldBackups(env)
+                    updateEnvState(env.id) { it.copy(snapshotRevision = it.snapshotRevision + 1) }
+                }
             }
-            onNotify("已导出快照：${target.name}")
+            if (!automatic) onNotify("已导出快照 ${target.name}")
             target
         } finally { activeTaskFlow.value = null }
     }
@@ -553,7 +739,7 @@ class LinuxEnvManager(
     suspend fun restoreSnapshot(envId: String, snapshotFile: File) = restoreLock.withLock {
         val env = getEnv(envId)
         require(!env.isPrimaryDefault) { "请先克隆或创建新环境后再恢复快照" }
-        check(snapshotFile.isFile) { "快照文件不存在" }
+        check(Files.isRegularFile(snapshotFile.toPath(), LinkOption.NOFOLLOW_LINKS)) { "快照文件不存在" }
         activeTaskFlow.value = "正在从快照恢复 ${env.name}…"
         try {
             val root = LinuxEnvOps.resolveEnvRoot(app, env)
@@ -568,12 +754,13 @@ class LinuxEnvManager(
                     journal.writeText("preparing $tx\n")
                     check(stage.mkdir())
                     extractRootfsArchive(snapshotFile, stage, env)
-                    check(Files.isDirectory(File(stage, "etc").toPath(), LinkOption.NOFOLLOW_LINKS) &&
-                        (File(stage, "usr/bin").isDirectory || File(stage, "bin").isDirectory)) { "快照缺少基本系统目录" }
+                    validateGuestRoot(stage)
                     provisionGuestBaseDirs(stage, env)
                     stopEnvLocked(envId)
+                    currentCoroutineContext().ensureActive()
                     journal.writeText("switching $tx\n")
                     switchSnapshotRoot(root, stage, backup)
+                    File(app.filesDir, "lx-network-$envId.json").delete()
                     journal.writeText("committed $tx\n")
                     removeRestoreTree(backup, env)
                 } finally {
@@ -581,7 +768,7 @@ class LinuxEnvManager(
                     if (!backup.exists() && root.isDirectory) journal.delete()
                 }
             }
-            refreshAllStates()
+            storageChanged(envId)
             onNotify("已恢复快照：${env.name}")
         } finally { activeTaskFlow.value = null }
     }
@@ -614,40 +801,60 @@ class LinuxEnvManager(
         check(result.code == 0) { "环境仍有活跃进程或挂载，无法切换根目录" }
     }
 
-    fun listSnapshots(envId: String): List<File> =
-        LinuxEnvOps.backupsDir(app, envId).listFiles { f -> f.isFile && f.name.endsWith(".tar.gz") }
-            ?.sortedByDescending { it.lastModified() }.orEmpty()
+    fun listSnapshots(envId: String): List<File> {
+        val directory = LinuxEnvOps.backupsDir(app, envId)
+        if (Files.notExists(directory.toPath(), LinkOption.NOFOLLOW_LINKS)) return emptyList()
+        val files = directory.listFiles { file ->
+            file.name.startsWith("$envId-") && file.name.endsWith(".tar.gz") &&
+                Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+        } ?: error("无法读取快照目录")
+        return files.map { it to it.lastModified() }.sortedByDescending { it.second }.map { it.first }
+    }
 
     private fun pruneOldBackups(env: LinuxEnvConfig) {
         val keep = env.backup.maxKeep.coerceAtLeast(1)
         listSnapshots(env.id).drop(keep).forEach { runCatching { it.delete() } }
     }
 
-    /** 一键清理该环境包管理器缓存与 `/tmp`（不影响项目与配置）。 */
-    suspend fun clearEnvCache(envId: String) {
+    /** 仅清理软件包缓存。 */
+    suspend fun clearEnvCache(envId: String) = restoreLock.withLock {
         val env = getEnv(envId)
-        val cmd = "rm -rf /tmp/* /var/cache/apt/archives/*.deb /var/cache/apk/* /var/cache/pacman/pkg/* /var/cache/dnf/* 2>/dev/null || true"
-        LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-c", cmd), 30)
-        refreshAllStates()
-        onNotify("已清理 ${env.name} 缓存")
+        val result = pkgExecLocked(env, "clean", emptyList())
+        check(result.optBoolean("ok")) { result.optString("stderr").ifBlank { "软件包缓存清理失败" } }
+        storageChanged(envId)
+        onNotify("已清理 ${env.name} 的软件包缓存")
     }
 
     fun exportRecipeJson(envId: String): String = getEnv(envId).toRecipeJson()
 
-    fun importRecipeJson(rawJson: String): LinuxEnvConfig {
+    suspend fun importRecipeJson(rawJson: String, backend: String): LinuxEnvConfig {
         val parsed = LinuxEnvConfig.fromRecipeJson(rawJson)
-        return saveEnvConfig(parsed)
+        return when (parsed.sourceKind) {
+            "builtin" -> {
+                val family = LinuxDistroCatalog.findFamily(parsed.distroId) ?: error("此发行版没有内置镜像")
+                val mirror = parsed.distroOps.mirrorPreset
+                val preset = LinuxDistroCatalog.resolveCustomVersion(family, parsed.distroVersion, mirror)
+                createFromPreset(parsed.name, preset, backend, mirror, parsed)
+            }
+            "oci" -> createFromOci(parsed.name, parsed.sourceRef, backend, parsed)
+            "tar" -> error("请从本地导入并重新选择镜像文件")
+            else -> error("克隆环境请使用快照迁移")
+        }
     }
 
-    /** 自动识别发行版 `/etc/os-release` 与包管理器（主环境走 Hub，子环境直接读宿主机 RootFS 避免 chroot 路径越界）。 */
+    /** 主环境优先通过 Hub 检测发行版，独立环境读取系统文件。 */
     suspend fun detectDistro(envId: String): JSONObject = withContext(Dispatchers.IO) {
         val env = getEnv(envId)
         if (env.isPrimaryDefault && runtime.hubAvailable) {
             return@withContext runtime.hubRequest("linux/detectDistro", jsonOf("rootDir" to "/"), timeoutMs = 10_000)
         }
-        val root = LinuxEnvOps.resolveEnvRoot(app, env)
+        detectFiles(env, LinuxEnvOps.resolveEnvRoot(app, env))
+    }
+
+    private fun detectFiles(env: LinuxEnvConfig, root: File): JSONObject {
         val osReleaseFile = File(root, "etc/os-release")
-        val rawText = runCatching {
+        val inside = osReleaseFile.canonicalFile.toPath().startsWith(root.canonicalFile.toPath())
+        val rawText = if (!inside) "" else runCatching {
             if (osReleaseFile.canRead()) osReleaseFile.readText(Charsets.UTF_8) else null
         }.getOrNull() ?: if (env.backend == RUNTIME_MODE_ROOT) {
             LinuxEnvOps.runRootOneShot("cat ${quote(osReleaseFile.absolutePath)} 2>/dev/null || true", 10).stdout
@@ -670,7 +877,7 @@ class LinuxEnvManager(
             dir.listFiles()?.any { it.name.startsWith("ld-musl-") } == true
         }
         val isMusl = env.isMusl || id == "alpine" || id == "openwrt" || hasMuslLib
-        JSONObject()
+        return JSONObject()
             .put("id", id)
             .put("version", version)
             .put("versionId", version)
@@ -680,16 +887,24 @@ class LinuxEnvManager(
             .put("isMusl", isMusl)
     }
 
-    /** 一键换源（官方 / 清华 TUNA / 中科大 USTC / 阿里云 / 自定义 URL），主子环境均精准写入目标 RootFS。 */
-    suspend fun applyMirrors(envId: String, preset: String, customUrl: String = ""): JSONObject = withContext(Dispatchers.IO) {
+    /** 更新指定环境的软件源。 */
+    suspend fun applyMirrors(envId: String, preset: String, customUrl: String = ""): JSONObject =
+        restoreLock.withLock { applyMirrorsLocked(envId, preset, customUrl) }
+
+    private suspend fun applyMirrorsLocked(envId: String, preset: String, customUrl: String = ""): JSONObject = withContext(Dispatchers.IO) {
         val env = getEnv(envId)
-        val updated = saveEnvConfig(env.copy(distroOps = env.distroOps.copy(mirrorPreset = preset, customMirrorUrl = customUrl)))
-        if (updated.isPrimaryDefault && runtime.hubAvailable) {
-            return@withContext runtime.hubRequest(
+        check(runtime.hubAvailable) { "请先启动主环境" }
+        if (preset == "custom") require(customUrl.matches(Regex("https?://[^\\s]+"))) { "软件源地址无效" }
+        val updated = env.copy(distroOps = env.distroOps.copy(mirrorPreset = preset, customMirrorUrl = customUrl))
+        if (updated.isPrimaryDefault) {
+            val result = runtime.hubRequest(
                 "linux/applyMirrors",
                 jsonOf("rootDir" to "/", "distroId" to updated.distroId, "preset" to preset, "customUrl" to customUrl, "version" to updated.distroVersion),
                 timeoutMs = 15_000,
             )
+            check(result.optBoolean("ok") && result.getJSONArray("written").length() > 0) { "未写入软件源" }
+            saveEnvConfig(updated)
+            return@withContext result
         }
         val detected = runCatching { detectDistro(updated.id) }.getOrNull()
         val distroId = detected?.optString("id")?.ifBlank { null } ?: updated.distroId
@@ -718,32 +933,27 @@ class LinuxEnvManager(
         } else {
             emptyList()
         }
+        check(files.isNotEmpty()) { "未生成可用的软件源配置" }
         val root = LinuxEnvOps.resolveEnvRoot(app, updated)
         val written = JSONArray()
         for ((relPath, content) in files) {
             writeGuestFile(root, updated.backend, relPath, content)
             written.put(relPath)
         }
+        saveEnvConfig(updated)
         JSONObject().put("ok", true).put("written", written)
     }
 
     /** 统一多包管理器执行（apt / apk / pacman / dnf / zypper / xbps / emerge），内置核心依赖防误删护栏。 */
-    suspend fun pkgExec(envId: String, action: String, packages: List<String> = emptyList()): JSONObject {
-        val env = getEnv(envId)
+    suspend fun pkgExec(envId: String, action: String, packages: List<String> = emptyList()): JSONObject = restoreLock.withLock {
+        pkgExecLocked(getEnv(envId), action, packages).also {
+            if (action != "search") storageChanged(envId)
+        }
+    }
+
+    private suspend fun pkgExecLocked(env: LinuxEnvConfig, action: String, packages: List<String>): JSONObject {
         val pm = LinuxDistroCatalog.pkgManagerFor(env.distroId)
-        if (env.isPrimaryDefault && runtime.hubAvailable) {
-            return runtime.hubRequest("linux/pkgExec", jsonOf("pm" to pm, "action" to action, "packages" to JSONArray(packages)), timeoutMs = 300_000)
-        }
-        val safePkgs = packages.map { it.trim() }.filter { Regex("^[a-zA-Z0-9.+:@/_-]{1,128}$").matches(it) }
-        if (action == "remove") {
-            val protectedSet = setOf(
-                "base-files", "bash", "libc6", "libc-bin", "coreutils", "dpkg", "apt", "dash", "glibc",
-                "musl", "musl-utils", "busybox", "alpine-baselayout", "apk-tools", "pacman", "dnf", "rpm",
-                "zypper", "xbps", "ca-certificates", "openssl",
-            )
-            val hit = safePkgs.firstOrNull { it in protectedSet }
-            if (hit != null) error("禁止卸载系统核心保护包：$hit")
-        }
+        val safePkgs = checkedPackages(pm, action, packages)
         val joined = safePkgs.joinToString(" ") { quote(it) }
         val first = safePkgs.firstOrNull()?.let { quote(it) } ?: "''"
         val cmd = when (pm) {
@@ -753,7 +963,7 @@ class LinuxEnvManager(
                 "install" -> "apk add --no-cache $joined"
                 "remove" -> "apk del $joined"
                 "search" -> "apk search $first"
-                "clean" -> "rm -rf /var/cache/apk/*"
+                "clean" -> "apk cache clean"
                 else -> "apk info"
             }
             "pacman" -> when (action) {
@@ -807,29 +1017,112 @@ class LinuxEnvManager(
                 "install" -> "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $joined"
                 "remove" -> "DEBIAN_FRONTEND=noninteractive apt-get remove -y $joined"
                 "search" -> "apt-cache search $first"
-                "clean" -> "apt-get clean && apt-get autoremove -y"
+                "clean" -> "apt-get clean"
                 else -> "dpkg -l"
             }
         }
-        val res = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-c", cmd), 300)
+        val res = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-c", cmd), 300, administration = action != "search")
         return JSONObject().put("ok", res.code == 0).put("code", res.code).put("stdout", res.stdout).put("stderr", res.stderr)
     }
 
     /** 将独立 DNS / `/etc/hosts` / hostname 写入指定环境。 */
-    suspend fun applyNetworkConfig(envId: String) {
+    suspend fun applyNetworkConfig(envId: String) = restoreLock.withLock {
+        val env = getEnv(envId)
+        val ssh = env.network.sshService()
+        if (ssh != null) {
+            require(settings.state.value.linuxEnvs.none {
+                it.id != envId && it.network.sshdEnabled && it.network.sshdPort == env.network.sshdPort
+            }) { "SSH 端口已被其他环境占用" }
+            val probe = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-c",
+                "test -x /usr/sbin/sshd && test -s ~/.ssh/authorized_keys && test -s ~/.ssh/ssh_host_ed25519_key"), 15)
+            check(probe.code == 0) { "请先安装 OpenSSH 并配置授权公钥和主机密钥" }
+        }
+        applyNetworkLocked(envId)
+        val id = "purrcat_env_sshd"
+        if (!env.isPrimaryDefault || runtime.hubAvailable) stopServiceLocked(envId, id)
+        if (ssh != null) startServiceLocked(envId, ssh)
+    }
+
+    private suspend fun applyNetworkLocked(envId: String) {
         val env = getEnv(envId)
         val root = LinuxEnvOps.resolveEnvRoot(app, env)
+        val net = env.network
         withContext(Dispatchers.IO) {
-            if (env.network.dnsMode == "custom" && env.network.dnsServers.isNotEmpty()) {
-                val content = env.network.dnsServers.joinToString("\n") { "nameserver $it" } + "\n"
-                runCatching { writeGuestFile(root, env.backend, "/etc/resolv.conf", content) }
+            check(File(root, ".galiais-ready").isFile) { "环境尚未安装完成" }
+            val hostname = net.hostname.ifBlank { "galiais" }
+            require(Regex("[A-Za-z0-9][A-Za-z0-9.-]{0,252}").matches(hostname)) { "主机名无效" }
+            val hosts = net.hostsEntries.map { it.trim() }
+            require(hosts.none { '\n' in it || '\r' in it || '\u0000' in it }) { "Hosts 记录无效" }
+            val dns = if (net.dnsMode == "custom") {
+                require(net.dnsServers.isNotEmpty() && net.dnsServers.all { isNumericDnsAddress(it) }) { "DNS 地址无效" }
+                net.dnsServers.joinToString("\n", postfix = "\n") { "nameserver $it" }
+            } else null
+            val marker = File(app.filesDir, "lx-network-$envId.json")
+            val previous = if (marker.isFile) JSONObject(marker.readText()) else JSONObject()
+            val next = JSONObject()
+            fun apply(relative: String, value: String?) {
+                val file = File(root, relative)
+                val original = previous.optString(relative).takeIf { previous.has(relative) }
+                if (value == null && original == null) return
+                if (value != null) {
+                    checkedLocalChild(root, file)
+                    val saved = original ?: if (file.exists()) {
+                        require(file.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()) && file.length() <= 1_048_576)
+                        file.readText()
+                    } else ""
+                    next.put(relative, saved)
+                }
+                writeGuestFile(root, env.backend, relative, value ?: original.orEmpty())
             }
-            if (env.network.hostsEntries.isNotEmpty()) {
-                val base = "127.0.0.1 localhost ${env.network.hostname.ifBlank { "solbraid" }}\n::1 localhost\n"
-                runCatching { writeGuestFile(root, env.backend, "/etc/hosts", base + env.network.hostsEntries.joinToString("\n") + "\n") }
+            apply("etc/resolv.conf", dns)
+            apply("etc/hosts", if (hosts.isEmpty() && net.hostname.isBlank()) null else
+                "127.0.0.1 localhost $hostname\n::1 localhost\n" + hosts.joinToString("\n", postfix = "\n"))
+            apply("etc/hostname", net.hostname.takeIf { it.isNotBlank() }?.plus("\n"))
+            if (next.length() > 0) {
+                val tmp = File.createTempFile("net-", ".tmp", app.filesDir)
+                try {
+                    tmp.writeText(next.toString())
+                    android.system.Os.rename(tmp.path, marker.path)
+                } finally { tmp.delete() }
+            } else if (marker.exists()) check(marker.delete()) { "清理网络配置失败" }
+        }
+    }
+
+    /** 将指定 Linux 环境的时区配置写入容器 `/etc/timezone`、`/etc/localtime` 与宿主标记文件，立即对新进程生效。 */
+    suspend fun applyTimezoneConfig(envId: String): String = restoreLock.withLock {
+        applyTimezoneLocked(envId)
+    }
+
+    private suspend fun applyTimezoneLocked(envId: String): String {
+        val env = getEnv(envId)
+        val effectiveTz = resolveEffectiveLinuxTimezone(env.tuning)
+        withContext(Dispatchers.IO) {
+            LinuxEnvTimezone.writeEnvTimezoneMarker(app.filesDir, env.id, env.tuning)
+            if (env.isPrimaryDefault) {
+                val activeBackend = settings.state.value.effectiveRuntimeMode
+                val linux = LinuxRuntime(app, activeBackend)
+                if (linux.ready) linux.syncTimezone(RunControl(), effectiveTz)
+                return@withContext
             }
-            if (env.network.hostname.isNotBlank()) {
-                runCatching { writeGuestFile(root, env.backend, "/etc/hostname", env.network.hostname + "\n") }
+            val root = LinuxEnvOps.resolveEnvRoot(app, env)
+            if (!File(root, ".galiais-ready").isFile) return@withContext
+            if (env.backend == RUNTIME_MODE_ROOT) {
+                val res = LinuxEnvOps.runRootOneShot(LinuxEnvTimezone.buildRootfsSyncScript(root, effectiveTz), 15)
+                check(res.code == 0) { "写入时区失败：${res.stderr.ifBlank { res.stdout }}" }
+            } else {
+                LinuxEnvTimezone.syncProotRootfsDirect(app.filesDir, root, effectiveTz)
+            }
+        }
+        return effectiveTz
+    }
+
+    /** Android 系统时区切换时，自动重新对齐所有配置为「跟随本机时间」的已安装 Linux 环境。 */
+    fun syncHostAlignedTimezonesAsync() {
+        scope.launch(Dispatchers.IO) {
+            runCatching { LinuxEnvTimezone.writeHostTimezoneMarker(app.filesDir) }
+            val envs = settings.state.value.linuxEnvs.filter { it.tuning.timezoneMode == LINUX_TIMEZONE_MODE_HOST }
+            for (env in envs) {
+                runCatching { applyTimezoneConfig(env.id) }
             }
         }
     }
@@ -840,24 +1133,55 @@ class LinuxEnvManager(
     private suspend fun startServiceLocked(envId: String, service: LinuxManagedService): JSONObject {
         requireServiceId(service.id)
         val env = getEnv(envId)
-        if (env.isPrimaryDefault && runtime.hubAvailable) {
+        check(service.command.isNotBlank()) { "请输入服务启动命令" }
+        check(service == env.network.sshService() || env.distroOps.services.any { it == service }) { "请先保存服务配置" }
+        if (env.isPrimaryDefault) {
+            check(runtime.hubAvailable) { "请先启动主环境" }
             return runtime.hubRequest("linux/services", jsonOf("action" to "start", "service" to service.toJson()), timeoutMs = 15_000)
+                .also { check(it.optBoolean("running")) { "服务启动失败" } }
         }
-        val logPath = "/tmp/solbraid-svc-${service.id}.log"
+        val key = envId to service.id
+        services[key]?.let { handle ->
+            if (handle.process.isAlive) return JSONObject().put("ok", true).put("running", true)
+            closeRegistered(envId, handle)
+        }
+        val logPath = "/tmp/galiais-svc-${service.id}.log"
         return withContext(Dispatchers.IO) {
             val script = File(app.filesDir, "vm-runtime/" + if (env.backend == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh")
-            val cmd = "cd ${quote(service.cwd)} && exec 3>&1 >${quote(logPath)} 2>&1 && echo \$\$ >&3 && exec 3>&- && exec /bin/sh -lc ${quote(service.command)}"
+            val cmd = "cd ${quote(service.cwd)} && umask 077 && test ! -L ${quote(logPath)} && exec 3>&1 >>${quote(logPath)} 2>&1 && echo \$\$ >&3 && exec 3>&- && exec /bin/sh -lc ${quote(service.command)}"
             val managed = launchPlatformProcess(app, env.backend, script, listOf("/bin/sh", "-c", cmd), LinuxEnvOps.buildEnvVars(app, env))
             register(envId, managed)
             try {
                 val reader = managed.process.inputStream.bufferedReader()
                 managed.acknowledge(reader)
-                val pid = reader.readLine()?.toIntOrNull() ?: error("服务启动失败")
-                JSONObject().put("ok", true).put("pid", pid)
+                val pid = awaitGuestStartLine(reader, managed.process).toIntOrNull()?.takeIf { it > 0 }
+                    ?: error("服务启动失败")
+                if (managed.process.waitFor(200, java.util.concurrent.TimeUnit.MILLISECONDS)) error("服务已退出，请查看日志")
+                services[key] = managed
+                updateEnvState(envId) {
+                    if (it.phase == "starting") it else it.copy(phase = "running", installed = true, lastError = "")
+                }
+                JSONObject().put("ok", true).put("pid", pid).put("running", true)
             } catch (err: Exception) {
                 closeRegistered(envId, managed)
                 throw err
             }
+        }
+    }
+
+    suspend fun stopService(envId: String, serviceId: String) = restoreLock.withLock {
+        stopServiceLocked(envId, serviceId)
+    }
+
+    private suspend fun stopServiceLocked(envId: String, serviceId: String) {
+        requireServiceId(serviceId)
+        val env = getEnv(envId)
+        if (env.isPrimaryDefault) {
+            check(runtime.hubAvailable) { "请先启动主环境" }
+            val result = runtime.hubRequest("linux/services", jsonOf("action" to "stop", "id" to serviceId))
+            check(result.optBoolean("stopped")) { "服务尚未停止" }
+        } else {
+            services[envId to serviceId]?.let { handle -> withContext(Dispatchers.IO) { closeRegistered(envId, handle) } }
         }
     }
 
@@ -868,17 +1192,19 @@ class LinuxEnvManager(
             val res = runtime.hubRequest("linux/services", jsonOf("action" to "logs", "id" to serviceId), timeoutMs = 10_000)
             return res.optString("logs", "")
         }
-        val res = LinuxEnvOps.execInEnv(app, env, listOf("tail", "-n", "120", "/tmp/solbraid-svc-${serviceId}.log"), 15)
+        val res = LinuxEnvOps.execInEnv(app, env, listOf("tail", "-n", "120", "/tmp/galiais-svc-${serviceId}.log"), 15)
+        check(res.code == 0) { res.stderr.ifBlank { "读取日志失败" } }
         return res.stdout
     }
 
-    /** 为非默认 Linux 环境拉起一次性本地回环 PTY 桥接器，返回 (port, token) 供统一多标签终端直连。 */
+    /** 为独立 Linux 环境拉起一次性本地回环 PTY 桥接器，返回 (port, token) 供统一多标签终端直连。 */
     suspend fun spawnEnvTerminalBridge(envId: String, cwd: String, cols: Int, rows: Int): Pair<Int, String> =
         restoreLock.withLock { spawnBridgeLocked(envId, cwd, cols, rows) }
 
     private suspend fun spawnBridgeLocked(envId: String, cwd: String, cols: Int, rows: Int): Pair<Int, String> = withContext(Dispatchers.IO) {
         val env = getEnv(envId)
-        if (env.isMusl) LinuxEnvOps.ensureAlpineGlibcLayer(app)
+        check(!env.isPrimaryDefault) { "主环境请使用本地终端" }
+        startEnvLocked(envId)
         val token = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "").take(16)
         val scriptName = if (env.backend == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
         val script = File(app.filesDir, "vm-runtime/$scriptName")
@@ -897,12 +1223,9 @@ class LinuxEnvManager(
         try {
             val reader = BufferedReader(InputStreamReader(managed.process.inputStream, Charsets.UTF_8))
             managed.acknowledge(reader)
-            val line = reader.readLine()
-            if (line == null) {
-                val errText = runCatching { managed.process.errorStream.bufferedReader(Charsets.UTF_8).readText().trim() }.getOrDefault("")
-                error(if (errText.isNotBlank()) "目标环境终端桥接启动失败：$errText" else "目标环境终端桥接启动失败")
-            }
-            val port = line.removePrefix("READY ").trim().toIntOrNull()
+            val line = awaitGuestStartLine(reader, managed.process)
+            check(line.startsWith("READY ")) { "终端握手失败" }
+            val port = line.removePrefix("READY ").trim().toIntOrNull()?.takeIf { it in 1..65535 }
                 ?: error("目标环境终端桥接返回无效端口：$line")
             updateEnvState(envId) { it.copy(phase = "running", installed = true) }
             port to token
@@ -957,12 +1280,12 @@ class LinuxEnvManager(
         conn.inputStream.use { input -> dest.outputStream().use { out -> input.copyTo(out) } }
     }
 
-    /** 通过主环境共享暂存卷 `/opt/solbraid-oci-stage` 拉取 OCI 镜像并原子迁入目标 RootFS 目录。 */
+    /** 通过主环境共享暂存卷 `/opt/galiais-oci-stage` 拉取 OCI 镜像并原子迁入目标 RootFS 目录。 */
     private suspend fun pullOciIntoRoot(imageRef: String, arch: String, targetRoot: File, config: LinuxEnvConfig) {
-        check(runtime.hubAvailable) { "拉取 OCI 镜像需要先启动主运行环境" }
+        check(runtime.hubAvailable) { "拉取 OCI 镜像需要先启动主环境" }
         val stageHostDir = newExchangeDirectory()
         try {
-            val guestStageDir = "/opt/solbraid-oci-stage/${stageHostDir.name}"
+            val guestStageDir = "/opt/galiais-oci-stage/${stageHostDir.name}"
             val res = runtime.hubRequest(
                 "linux/pullOci",
                 jsonOf("ref" to imageRef, "arch" to arch, "targetDir" to guestStageDir),
@@ -1021,7 +1344,7 @@ class LinuxEnvManager(
                 else -> "$tarBin -xf $qArc -C $qRoot"
             }
             if (directCmd != null) {
-                val res = LinuxEnvOps.runRootOneShot(directCmd, 300)
+                val res = LinuxEnvOps.runRootOneShot("set -o pipefail; $directCmd", 300)
                 if (res.code == 0) return
                 if (!runtime.hubAvailable) error("解压 RootFS 失败：${res.stderr.ifBlank { res.stdout }}")
             }
@@ -1048,9 +1371,9 @@ class LinuxEnvManager(
                 val res = runLocalShell("$command -dc ${quote(archive.absolutePath)} > ${quote(raw.absolutePath)}", 300)
                 check(res.code == 0) { "解压 $kind 失败：${res.stderr}" }
             } else {
-                check(runtime.hubAvailable) { "请启动主运行环境以提供 $decoder 解压器" }
+                check(runtime.hubAvailable) { "请启动主环境以提供 $decoder 解压器" }
                 archive.copyTo(File(stage, "input"))
-                val guest = "/opt/solbraid-oci-stage/${stage.name}"
+                val guest = "/opt/galiais-oci-stage/${stage.name}"
                 val cmd = "cd ${quote(guest)} && exec $decoder -dc input > rootfs.tar"
                 val primary = getEnv(DEFAULT_LINUX_ENV_ID)
                 val res = LinuxEnvOps.execInEnv(app, primary, listOf("/bin/sh", "-c", cmd), 300)
@@ -1069,7 +1392,7 @@ class LinuxEnvManager(
         return Files.createTempDirectory(base.toPath(), "rootfs-").toFile()
     }
 
-    /** 优先调用默认主环境内置的离线 xz / bzip2 二进制（经 glibc 动态加载器直跑）解压 .tar.xz / .tar.bz2。 */
+    /** 优先调用主环境内置的离线 xz / bzip2 二进制（经 glibc 动态加载器直跑）解压 .tar.xz / .tar.bz2。 */
     private fun buildHostDecompressPipeCmd(kind: String, quotedArchive: String, tarPipeCmd: String): String {
         val toolName = if (kind == "xz") "xz" else "bzip2"
         val primaryRoot = File(app.filesDir, "linux")
@@ -1095,7 +1418,7 @@ class LinuxEnvManager(
     }
 
     private suspend fun extractArchiveViaStage(archive: File, targetRoot: File, config: LinuxEnvConfig) {
-        check(runtime.hubAvailable) { "当前压缩格式需要主运行环境提供解包支持，请先启动主运行环境" }
+        check(runtime.hubAvailable) { "请先启动主环境以解压此文件" }
         val exchange = newExchangeDirectory()
         val stageArc = File(exchange, "input.tar")
         val stageOut = File(exchange, "output")
@@ -1104,8 +1427,8 @@ class LinuxEnvManager(
             val res = runtime.hubRequest(
                 "linux/extractArchive",
                 jsonOf(
-                    "archivePath" to "/opt/solbraid-oci-stage/${exchange.name}/${stageArc.name}",
-                    "destDir" to "/opt/solbraid-oci-stage/${exchange.name}/${stageOut.name}",
+                    "archivePath" to "/opt/galiais-oci-stage/${exchange.name}/${stageArc.name}",
+                    "destDir" to "/opt/galiais-oci-stage/${exchange.name}/${stageOut.name}",
                 ),
                 timeoutMs = 600_000,
             )
@@ -1130,16 +1453,18 @@ class LinuxEnvManager(
         val resolvContent = if (env.network.dnsMode == "custom" && env.network.dnsServers.isNotEmpty()) {
             env.network.dnsServers.joinToString("\n") { "nameserver $it" } + "\n"
         } else hostResolv
-        val hostName = env.network.hostname.trim().ifBlank { "solbraid" }
+        val hostName = env.network.hostname.trim().ifBlank { "galiais" }
         val hostsContent = "127.0.0.1 localhost $hostName\n::1 localhost\n" +
             env.network.hostsEntries.filter { it.isNotBlank() }.joinToString("\n").let { if (it.isEmpty()) "" else "$it\n" }
+        val effectiveTz = resolveEffectiveLinuxTimezone(env.tuning)
+        LinuxEnvTimezone.writeEnvTimezoneMarker(app.filesDir, env.id, env.tuning)
 
         if (env.backend == RUNTIME_MODE_ROOT) {
             val qRoot = quote(root.absolutePath)
             val qUser = quote(user)
             val script = buildString {
                 append("set -e\n")
-                val directories = listOf("", "etc", "tmp", "opt", "opt/solbraid-profiles", "opt/galiais-codex",
+                val directories = listOf("", "etc", "tmp", "opt", "opt/galiais-profiles", "opt/galiais-codex",
                     "opt/galiais-native", "opt/galiais-glibc", "home", "home/$user", "home/$user/workspace")
                 for (relative in directories) {
                     val dir = quote(File(root, relative).absolutePath)
@@ -1149,7 +1474,7 @@ class LinuxEnvManager(
                     val file = quote(File(root, relative).absolutePath)
                     appendLine("test ! -L $file && { test ! -e $file || test -f $file; } || exit 1")
                 }
-                append("mkdir -p $qRoot/etc $qRoot/tmp $qRoot/opt/solbraid-profiles $qRoot/opt/galiais-codex $qRoot/opt/galiais-native")
+                append("mkdir -p $qRoot/etc $qRoot/tmp $qRoot/opt/galiais-profiles $qRoot/opt/galiais-codex $qRoot/opt/galiais-native")
                 if (env.isMusl) append(" $qRoot/opt/galiais-glibc")
                 if (user != "root") append(" $qRoot/home/$qUser/workspace")
                 append("\n")
@@ -1172,10 +1497,11 @@ class LinuxEnvManager(
                 append("printf '%s' ${quote(hostsContent)} > $qRoot/etc/hosts\n")
                 append("if [ -L $qRoot/etc/resolv.conf ]; then rm -f $qRoot/etc/resolv.conf; fi\n")
                 append("printf '%s' ${quote(resolvContent)} > $qRoot/etc/resolv.conf\n")
+                appendLine(LinuxEnvTimezone.buildRootfsSyncScript(root, effectiveTz).removePrefix("set -eu\n"))
                 append("printf 'multi-env-v1\\n' > $qRoot/.galiais-ready\n")
             }
             val res = LinuxEnvOps.runRootOneShot(script, 30)
-            check(res.code == 0) { "初始化客体用户或网络配置失败：${res.stderr}" }
+            check(res.code == 0) { "初始化用户或网络失败：${res.stderr}" }
             return
         }
         fun guestFile(relative: String): File {
@@ -1185,7 +1511,7 @@ class LinuxEnvManager(
         }
         if (user != "root") guestFile("home/$user/workspace").mkdirs()
         guestFile("etc").mkdirs()
-        guestFile("opt/solbraid-profiles").mkdirs()
+        guestFile("opt/galiais-profiles").mkdirs()
         guestFile("opt/galiais-codex").mkdirs()
         guestFile("opt/galiais-native").mkdirs()
         if (env.isMusl) guestFile("opt/galiais-glibc").mkdirs()
@@ -1206,26 +1532,32 @@ class LinuxEnvManager(
         Files.deleteIfExists(resolvFile.toPath())
         resolvFile.writeText(resolvContent, Charsets.UTF_8)
         guestFile("etc/hosts").writeText(hostsContent, Charsets.UTF_8)
+        LinuxEnvTimezone.syncProotRootfsDirect(app.filesDir, root, effectiveTz)
         guestFile(".galiais-ready").writeText("multi-env-v1\n", Charsets.UTF_8)
     }
 
     private fun writeGuestFile(root: File, backend: String, relPath: String, content: String) {
         val cleanRel = relPath.trimStart('/')
         require(cleanRel.isNotEmpty() && !cleanRel.contains("..")) { "非法目标路径：$relPath" }
-        val target = File(root, cleanRel)
+        val target = checkedLocalChild(app.filesDir, File(root, cleanRel))
+        check(!Files.isSymbolicLink(root.toPath())) { "环境目录无效" }
         if (backend == RUNTIME_MODE_ROOT) {
             val qParent = quote(target.parentFile?.absolutePath ?: root.absolutePath)
             val qTarget = quote(target.absolutePath)
+            val tmp = quote(target.absolutePath + "." + UUID.randomUUID() + ".tmp")
             val res = LinuxEnvOps.runRootOneShot(
-                "mkdir -p $qParent && if [ -L $qTarget ]; then rm -f $qTarget; fi && printf '%s' ${quote(content)} > $qTarget",
+                "set -e; mkdir -p $qParent; test ! -d $qTarget; set -C; printf '%s' ${quote(content)} > $tmp; chmod 644 $tmp; mv -f $tmp $qTarget",
                 15,
             )
             if (res.code != 0) error("写入文件失败 $relPath：${res.stderr}")
         } else {
             checkedLocalChild(app.filesDir, target)
             target.parentFile?.mkdirs()
-            if (Files.isSymbolicLink(target.toPath())) Files.delete(target.toPath())
-            target.writeText(content, Charsets.UTF_8)
+            val pending = File.createTempFile(".env-", ".tmp", target.parentFile)
+            try {
+                pending.writeText(content)
+                android.system.Os.rename(pending.path, target.path)
+            } finally { pending.delete() }
         }
     }
 
@@ -1310,4 +1642,60 @@ internal fun rootPasswdUpdate(directory: File, user: String, uid: Int, shell: St
             mv -f "${'$'}tmp" passwd
         )
     """.trimIndent()
+}
+
+internal fun validateGuestRoot(root: File) {
+    val base = root.canonicalFile.toPath()
+    require(Files.isDirectory(root.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+        Files.isDirectory(File(root, "etc").toPath(), LinkOption.NOFOLLOW_LINKS) &&
+        listOf("bin/sh", "usr/bin/sh").any {
+            val shell = File(root, it).canonicalFile
+            shell.toPath().startsWith(base) && shell.isFile
+        }) { "镜像缺少系统目录或可用的 Shell" }
+}
+
+internal fun checkedPackages(pm: String, action: String, packages: List<String>): List<String> {
+    require(action in setOf("update", "install", "remove", "upgrade", "search", "clean")) { "包管理操作无效" }
+    if (action !in setOf("install", "remove", "search")) return emptyList()
+    require(packages.isNotEmpty()) { "请输入软件包名" }
+    val pattern = Regex("[a-zA-Z0-9][a-zA-Z0-9.+:@_-]*")
+    val protected = setOf(
+        "base-files", "bash", "libc6", "libc-bin", "coreutils", "dpkg", "apt", "dash", "glibc", "util-linux",
+        "musl", "musl-utils", "busybox", "alpine-baselayout", "alpine-keys", "apk-tools", "pacman", "dnf", "dnf5",
+        "rpm", "zypper", "xbps", "ca-certificates", "openssl", "base", "basesystem", "filesystem", "ssl_client",
+        "sys-apps/baselayout", "sys-libs/glibc", "app-shells/bash", "sys-apps/portage",
+    )
+    return packages.map { it.trim() }.onEach { pkg ->
+        val parts = if (pm == "emerge") pkg.split('/') else listOf(pkg)
+        require(pkg.length <= 128 && parts.size <= 2 && parts.all { pattern.matches(it) } &&
+            !(pm == "apt" && (action == "install" && pkg.endsWith('-') || action == "remove" && pkg.endsWith('+')))) {
+            "软件包名无效"
+        }
+        val name = pkg.substringBefore(':').substringBefore('@').lowercase()
+        if (action == "remove") require(name !in protected && !(pm == "apt" && name in setOf("curl", "git"))) {
+            "禁止卸载系统核心保护包 $pkg"
+        }
+    }
+}
+
+internal fun LinuxBackupPolicy.due(now: Long, lastSnapshot: Long, charging: Boolean, wifi: Boolean): Boolean =
+    enabled && (!chargingOnly || charging) && (!wifiOnly || wifi) && now >= lastSnapshot &&
+        now - lastSnapshot >= intervalHours.coerceIn(1, 720) * 3_600_000L
+
+internal fun isNumericDnsAddress(raw: String): Boolean {
+    if (':' in raw) return raw.matches(Regex("[0-9a-fA-F:.]{2,45}")) &&
+        runCatching { java.net.InetAddress.getByName(raw) is java.net.Inet6Address }.getOrDefault(false)
+    val parts = raw.split('.')
+    return parts.size == 4 && parts.all { it.length in 1..3 && it.all(Char::isDigit) && it.toInt() <= 255 }
+}
+
+internal fun LinuxNetworkConfig.sshService(): LinuxManagedService? {
+    if (!sshdEnabled) return null
+    require(sshdPort in 1024..65535) { "SSH 端口须在 1024 至 65535 之间" }
+    return LinuxManagedService(
+        id = "purrcat_env_sshd", name = "SSH", cwd = "/",
+        command = "exec /usr/sbin/sshd -D -e -f /dev/null -p $sshdPort -h ~/.ssh/ssh_host_ed25519_key " +
+            "-o ListenAddress=127.0.0.1 -o AuthenticationMethods=publickey -o PasswordAuthentication=no " +
+            "-o KbdInteractiveAuthentication=no -o PermitRootLogin=no -o PidFile=none",
+    )
 }

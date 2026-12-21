@@ -235,7 +235,7 @@ class DevFloatingToolsController(private val app: GaliaisApplication) {
     }
 
     private suspend fun readLayout(): List<WidgetBox> = withContext(Dispatchers.IO) {
-        val service = SolbraidAccessibilityService.instance
+        val service = GaliaisAccessibilityService.instance
         if (service != null) {
             return@withContext withContext(Dispatchers.Main.immediate) {
                 val root = checkNotNull(service.rootInActiveWindow) { "无法获取当前窗口" }
@@ -257,7 +257,7 @@ class DevFloatingToolsController(private val app: GaliaisApplication) {
                 nodes
             }
         }
-        val tmp = "/data/local/tmp/solbraid-inspect-" + UUID.randomUUID() + ".xml"
+        val tmp = "/data/local/tmp/galiais-inspect-" + UUID.randomUUID() + ".xml"
         val cmd = "trap 'rm -f $tmp' EXIT; uiautomator dump $tmp >/dev/null && cat $tmp"
         val output = app.mobileUse.runDebugPrivilegedCommand(cmd, 25) ?: error("采集布局需要无障碍、Root 或 Shizuku")
         check(output.exitCode == 0) { "无法导出当前布局" }
@@ -318,7 +318,7 @@ class DevFloatingToolsController(private val app: GaliaisApplication) {
 
 
     private suspend fun captureFrame(): Bitmap {
-        val service = SolbraidAccessibilityService.instance
+        val service = GaliaisAccessibilityService.instance
         if (service != null && Build.VERSION.SDK_INT >= 30) return service.captureScreenshotBitmap()
         return withContext(Dispatchers.IO) {
             withPrivateScreenshotFile(app.cacheDir) { file ->

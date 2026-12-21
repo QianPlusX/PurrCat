@@ -54,11 +54,11 @@ import com.galiais.agent.ui.D
 import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.StatusGlyph
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 import kotlin.math.roundToInt
 
 /**
- * Solbraid 扩展包 B（Part 2）：多 Agent 拓扑与时间轴画布组件。
+ * Galiais 扩展包 B（Part 2）：多 Agent 拓扑与时间轴画布组件。
  * 吸收 affectUI `Agent Branches / Agent Checkpoints / Trace Waterfall` 与 Beautiful UI `16 Flowchart`。
  */
 
@@ -435,7 +435,7 @@ fun SolFlowchartCanvas(
     val g = G
     val d = D
     val density = LocalDensity.current.density
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     var viewport by remember { mutableStateOf(SolCanvasViewport()) }
     val (scale, offsetX, offsetY) = viewport
     fun adjust(zoom: Float = 1f, x: Float = 0f, y: Float = 0f): Boolean {

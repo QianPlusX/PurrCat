@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <instrumentation android:name="com.galiais.agent.displaytest.DisplayIsolationTest" android:targetPackage="com.galiais.agent" />
+    <instrumentation android:name="com.galiais.agent.displaytest.DisplayIsolationTest" android:targetPackage="com.galiais.agent.acceptance" />
     <application android:label="PurrCat UI Tests" android:usesCleartextTraffic="true">
-        <activity android:name="com.galiais.agent.displaytest.InputActivity" android:exported="true" android:resizeableActivity="true" android:windowSoftInputMode="stateAlwaysHidden">
+        <activity android:name="com.galiais.agent.displaytest.InputActivity" android:exported="true" android:resizeableActivity="true" android:windowSoftInputMode="stateUnchanged">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

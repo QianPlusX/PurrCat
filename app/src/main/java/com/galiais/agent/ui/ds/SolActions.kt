@@ -41,7 +41,7 @@ import com.galiais.agent.ui.D
 import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisColors
 import com.galiais.agent.ui.LocalReducedMotion
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 
 internal enum class SolActionFeedback { Silent, Tick, Select, Confirm, Reject }
 internal enum class SolButtonLayout { Standard, Compact, Primary, Secondary }
@@ -83,7 +83,7 @@ internal fun SolActionSurface(
     alignment: Alignment.Horizontal = Alignment.CenterHorizontally,
     content: @Composable RowScope.(State<Color>) -> Unit,
 ) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val duration = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, LocalReducedMotion.current)
@@ -124,6 +124,7 @@ internal fun SolActionSurface(
                 if (!state.interactive) disabled()
                 if (state.loading) stateDescription = "处理中"
             }
+            .solFocusIndicator(interaction, shape, colors.content, state.interactive)
             .then(behavior)
             .then(visualModifier)
             .solPressScale(interaction, enabled = state.interactive, pressedScale = pressedScale)

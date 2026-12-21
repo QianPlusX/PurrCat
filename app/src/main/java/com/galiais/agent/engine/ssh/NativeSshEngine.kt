@@ -537,9 +537,9 @@ class NativeSshEngine(
         require(pubKey.isNotBlank()) { "公钥内容为空" }
         val escaped = pubKey.replace("'", "'\\''")
         val script = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && " +
-            "(grep -qxF '$escaped' ~/.ssh/authorized_keys || printf '%s\\n' '$escaped' >> ~/.ssh/authorized_keys) && echo SOLBRAID_KEY_OK"
+            "(grep -qxF '$escaped' ~/.ssh/authorized_keys || printf '%s\\n' '$escaped' >> ~/.ssh/authorized_keys) && echo GALIAIS_KEY_OK"
         val res = execCommand(host, allHosts, script, interactive = true, timeoutMs = 20_000)
-        check(res.exitCode == 0 && res.stdout.contains("SOLBRAID_KEY_OK")) { "部署公钥失败：${res.stderr.ifBlank { res.stdout }}" }
+        check(res.exitCode == 0 && res.stdout.contains("GALIAIS_KEY_OK")) { "部署公钥失败：${res.stderr.ifBlank { res.stdout }}" }
     }
 
     // ── 原生 Android SSH 密钥与 known_hosts 管理（不依赖本地 Linux） ──────────────
@@ -610,7 +610,7 @@ class NativeSshEngine(
         seen.values.sortedByDescending { it.isDefault }
     }
 
-    suspend fun generateKey(name: String, type: String = "ed25519", comment: String = "solbraid-mobile", passphrase: String = ""): SshKeyInfo = withContext(Dispatchers.IO) {
+    suspend fun generateKey(name: String, type: String = "ed25519", comment: String = "galiais-mobile", passphrase: String = ""): SshKeyInfo = withContext(Dispatchers.IO) {
         val safe = name.trim()
         require(SAFE_KEY_NAME_RE.matches(safe)) { "密钥名称须以字母或数字开头，长度为 1 至 48 个字符，仅支持字母、数字、点、下划线和连字符" }
         val privFile = File(keysDir, safe)
@@ -648,7 +648,7 @@ class NativeSshEngine(
             writePrivateKeyAtomic0600(privFile, privText.toByteArray(Charsets.UTF_8))
             val pubFile = File(keysDir, "$safe.pub")
             if (publicKey.isNotBlank()) pubFile.writeText(publicKey.trim() + "\n", Charsets.UTF_8)
-            else kp.writePublicKey(pubFile.absolutePath, "solbraid-imported")
+            else kp.writePublicKey(pubFile.absolutePath, "galiais-imported")
         } finally {
             kp.dispose()
         }

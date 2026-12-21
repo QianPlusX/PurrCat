@@ -164,7 +164,7 @@ internal fun SuperAgentPlanTabContent(
                 TagPill("总控 · $orchName", fg = G.accent, bg = G.accentContainer)
             }
             Text(
-                "输入一个完整目标，由总控只读分析当前项目并拆解为可并行或按序执行的子工单，确认后再统一派发。",
+                "输入目标，由总控只读分析并拆解为子工单，确认后派发",
                 style = SolTheme.typography.bodySmall,
                 color = G.inkMuted,
             )
@@ -387,16 +387,18 @@ internal fun SuperAgentTicketCard(
                     fg = G.inkMuted,
                     bg = G.surfaceSubtle,
                 )
-                Spacer(Modifier.weight(1f))
                 if (ticket.isolated && ticket.branch != null) {
                     Text(
-                        ticket.branch.removePrefix("solbraid/"),
+                        ticket.branch.removePrefix("galiais/"),
                         style = SolTextRole.CodeCaption.style(),
                         color = G.inkSubtle,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                        modifier = Modifier.weight(1f),
                     )
+                } else {
+                    Spacer(Modifier.weight(1f))
                 }
             }
             Text(ticket.title, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)

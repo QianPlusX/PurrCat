@@ -107,9 +107,16 @@ jobs:
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platforms;android-36 build-tools;36.0.0'
+      - name: 准备 ARM64 Linux 插件隔离组件编译器
+        if: hashFiles('runtime/plugin-sandbox.c') != ''
+        run: |
+          if ! command -v aarch64-linux-gnu-gcc >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          fi
       - name: 下载 arm64 构建输入
         env:
-          COMPONENTS_URL: ${{ vars.SOLBRAID_COMPONENTS_URL }}
+          COMPONENTS_URL: ${{ vars.GALIAIS_COMPONENTS_URL || vars.SOLBRAID_COMPONENTS_URL }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -123,27 +130,38 @@ jobs:
       - name: 构建并校验 arm64 Release APK
         id: package
         env:
-          KEYSTORE_BASE64: ${{ secrets.SOLBRAID_RELEASE_KEYSTORE_BASE64 }}
-          SIGNING_PROPERTIES: ${{ secrets.SOLBRAID_RELEASE_SIGNING_PROPERTIES }}
+          KEYSTORE_BASE64: ${{ secrets.GALIAIS_RELEASE_KEYSTORE_BASE64 || secrets.SOLBRAID_RELEASE_KEYSTORE_BASE64 }}
+          SIGNING_PROPERTIES: ${{ secrets.GALIAIS_RELEASE_SIGNING_PROPERTIES || secrets.SOLBRAID_RELEASE_SIGNING_PROPERTIES }}
         run: |
-          : "${KEYSTORE_BASE64:?缺少 SOLBRAID_RELEASE_KEYSTORE_BASE64}"
-          : "${SIGNING_PROPERTIES:?缺少 SOLBRAID_RELEASE_SIGNING_PROPERTIES}"
+          : "${KEYSTORE_BASE64:?缺少 GALIAIS_RELEASE_KEYSTORE_BASE64}"
+          : "${SIGNING_PROPERTIES:?缺少 GALIAIS_RELEASE_SIGNING_PROPERTIES}"
           umask 077
-          signing_dir=$(mktemp -d "$RUNNER_TEMP/solbraid-signing.XXXXXX")
+          signing_dir=$(mktemp -d "$RUNNER_TEMP/galiais-signing.XXXXXX")
           trap 'rm -f -- "$signing_dir/release.keystore" "$signing_dir/release.properties"; rmdir -- "$signing_dir"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$signing_dir/release.keystore"
           printf '%s\nstoreFile=%s\n' "$SIGNING_PROPERTIES" "$signing_dir/release.keystore" > "$signing_dir/release.properties"
           unset KEYSTORE_BASE64 SIGNING_PROPERTIES
-          export SOLBRAID_RELEASE_SIGNING_PROPERTIES="$signing_dir/release.properties"
-          # 单测和打包复用同一份 Release 编译结果。
-          bash gradlew :app:testReleaseUnitTest :app:assembleRelease \
-            -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false -PsolbraidAbis=arm64-v8a \
+          export GALIAIS_RELEASE_SIGNING_PROPERTIES="$signing_dir/release.properties"
+          abi_flag=-PgaliaisAbis=arm64-v8a
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] && ! grep -q 'galiaisAbis' app/build.gradle.kts; then
+            export SOLBRAID_RELEASE_SIGNING_PROPERTIES="$GALIAIS_RELEASE_SIGNING_PROPERTIES"
+            abi_flag=-PsolbraidAbis=arm64-v8a
+          fi
+          # 单测与主包/面板 Release 打包复用同一份编译结果（app 已关闭 checkReleaseBuilds，不存在 lintVitalRelease 任务）。
+          bash gradlew :app:testReleaseUnitTest :app:assembleRelease :panel:assembleRelease \
+            -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false "$abi_flag" \
             --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' --stacktrace --console=plain
           # Older tags may predate the repository regression checker.
           if [[ "$GITHUB_EVENT_NAME" == push || -f tools/regressions.py ]]; then
             python3 tools/regressions.py report Release
           fi
           apk=app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          if [[ -f runtime/plugin-sandbox.c ]]; then
+            runtime=assets/galiais/runtime
+            guard=plugin-sandbox-arm64.node
+            unzip -p "$apk" "$runtime/guest-runtime.list" | grep -Fx "$guard"
+            unzip -p "$apk" "$runtime/$guard" | cmp - "app/build/generated/runtimeAssets/galiais/runtime/$guard"
+          fi
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/apksigner" verify --min-sdk-version 23 --verbose --print-certs "$apk" > "$RUNNER_TEMP/apk-signatures"
           for scheme in 1 2 3; do

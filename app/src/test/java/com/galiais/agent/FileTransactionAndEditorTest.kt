@@ -76,7 +76,7 @@ class FileTransactionAndEditorTest {
 
     @Test
     fun readTextPage_alignsUtf8MultibyteAndLinesWithExactLineNumbersAndSearch() {
-        val tmp = Files.createTempFile("solbraid-large-utf8-", ".txt").toFile()
+        val tmp = Files.createTempFile("galiais-large-utf8-", ".txt").toFile()
         try {
             val sb = StringBuilder()
             for (i in 1..4000) {
@@ -117,7 +117,7 @@ class FileTransactionAndEditorTest {
 
     @Test
     fun editorDraftStore_saveLoadClearAndPruneLru() {
-        val dir = Files.createTempDirectory("solbraid-drafts-").toFile()
+        val dir = Files.createTempDirectory("galiais-drafts-").toFile()
         try {
             val ref1 = FileRef(FileScope.LINUX_WORKSPACE, "/home/agent/workspace/a.kt")
             val ref2 = FileRef(FileScope.LINUX_WORKSPACE, "/home/agent/workspace/b.kt")
@@ -184,25 +184,25 @@ class FileTransactionAndEditorTest {
     }
 
     @Test
-    fun describeToolCall_rendersSolbraidFileToolsAsNativeNotMcp() {
-        val readMeta = com.galiais.agent.ui.describeToolCall("mcp__solbraid_plugin_ctl__solbraid_file_read", """{"path":"/home/agent/workspace/app.kt"}""")
+    fun describeToolCall_rendersGaliaisFileToolsAsNativeNotMcp() {
+        val readMeta = com.galiais.agent.ui.describeToolCall("mcp__galiais_plugin_ctl__galiais_file_read", """{"path":"/home/agent/workspace/app.kt"}""")
         assertEquals(com.galiais.agent.ui.ToolCallKind.READ_FILE, readMeta.kind)
         assertEquals("读取文件", readMeta.badge)
         assertEquals("app.kt", readMeta.summary)
 
-        val editMeta = com.galiais.agent.ui.describeToolCall("mcp__solbraid_plugin_ctl__solbraid_file_edit", """{"path":"src/Main.kt"}""")
+        val editMeta = com.galiais.agent.ui.describeToolCall("mcp__galiais_plugin_ctl__galiais_file_edit", """{"path":"src/Main.kt"}""")
         assertEquals(com.galiais.agent.ui.ToolCallKind.EDIT_FILE, editMeta.kind)
         assertEquals("编辑文件", editMeta.badge)
 
-        val createMeta = com.galiais.agent.ui.describeToolCall("solbraid_file_create", """{"path":"scripts/run.sh"}""")
+        val createMeta = com.galiais.agent.ui.describeToolCall("galiais_file_create", """{"path":"scripts/run.sh"}""")
         assertEquals(com.galiais.agent.ui.ToolCallKind.EDIT_FILE, createMeta.kind)
         assertEquals("创建文件", createMeta.badge)
 
-        val searchMeta = com.galiais.agent.ui.describeToolCall("mcp__solbraid_plugin_ctl__solbraid_file_search", """{"path":"huge.log","query":"ERROR"}""")
+        val searchMeta = com.galiais.agent.ui.describeToolCall("mcp__galiais_plugin_ctl__galiais_file_search", """{"path":"huge.log","query":"ERROR"}""")
         assertEquals(com.galiais.agent.ui.ToolCallKind.SEARCH_CODE, searchMeta.kind)
         assertEquals("搜索文件", searchMeta.badge)
 
-        val revertMeta = com.galiais.agent.ui.describeToolCall("mcp__solbraid_plugin_ctl__solbraid_file_revert", """{"path":"src/Main.kt"}""")
+        val revertMeta = com.galiais.agent.ui.describeToolCall("mcp__galiais_plugin_ctl__galiais_file_revert", """{"path":"src/Main.kt"}""")
         assertEquals(com.galiais.agent.ui.ToolCallKind.EDIT_FILE, revertMeta.kind)
         assertEquals("撤回文件", revertMeta.badge)
     }

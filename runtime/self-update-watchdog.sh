@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Solbraid 独立 Root 启动看门狗与原子自更新回滚脚本
+# Galiais 独立 Root 启动看门狗与原子自更新回滚脚本
 # 脱离 com.galiais.agent 进程树运行：清理孤儿事务 → 空间/完整性预检 → 备份当前已安装的完整 APK 集合 →
 # 通过匿名管道流式安装候选包（避免 /data/adb SELinux adb_data_file 跨 Binder 拒写）→ 启动 MainActivity →
 # 检测首帧健康心跳（self-update-healthy.json）与存活稳定性；若崩溃或未就绪则自动回滚旧版 APK 并拉起。
@@ -11,20 +11,32 @@ case ":${PATH:-}:" in
 esac
 export PATH
 
-PKG="com.galiais.agent"
-ACTIVITY="com.galiais.agent/.MainActivity"
-WORK_DIR="/data/adb/solbraid-self-update"
+script_dir=$(cd "$(dirname "$0")" && pwd)
+base="${GALIAIS_APP_FILES:?缺少应用目录}"
+. "$script_dir/host-identity.sh"
+ACTIVITY="$PKG/com.galiais.agent.MainActivity"
+WORK_DIR="/data/adb/galiais-self-update$host_suffix"
 BACKUP_APK="$WORK_DIR/last-known-good.apk"
 STATUS_FILE="$WORK_DIR/status.json"
 LOG_FILE="$WORK_DIR/watchdog.log"
-HEARTBEAT_FILE="${SOLBRAID_APP_FILES:-/data/user/0/$PKG/files}/self-update-healthy.json"
+HEARTBEAT_FILE="$base/self-update-healthy.json"
 LOCK_DIR="$WORK_DIR/update.lock"
-TIMEOUT_SEC="${SOLBRAID_WATCHDOG_TIMEOUT:-20}"
+TIMEOUT_SEC="${GALIAIS_WATCHDOG_TIMEOUT:-20}"
 case "$TIMEOUT_SEC" in
     ''|*[!0-9]*) TIMEOUT_SEC=20 ;;
 esac
 [ "$TIMEOUT_SEC" -lt 10 ] && TIMEOUT_SEC=10
 [ "$TIMEOUT_SEC" -gt 120 ] && TIMEOUT_SEC=120
+REQUIRE_RUNTIME_HEALTH="${GALIAIS_REQUIRE_RUNTIME_HEALTH:-false}"
+[ "$REQUIRE_RUNTIME_HEALTH" = "true" ] || REQUIRE_RUNTIME_HEALTH="false"
+RUNTIME_TIMEOUT_SEC="${GALIAIS_RUNTIME_TIMEOUT:-90}"
+case "$RUNTIME_TIMEOUT_SEC" in
+    ''|*[!0-9]*) RUNTIME_TIMEOUT_SEC=90 ;;
+esac
+[ "$RUNTIME_TIMEOUT_SEC" -lt 30 ] && RUNTIME_TIMEOUT_SEC=30
+[ "$RUNTIME_TIMEOUT_SEC" -gt 180 ] && RUNTIME_TIMEOUT_SEC=180
+CURRENT_HEALTHY="${GALIAIS_CURRENT_HEALTHY:-true}"
+[ "$CURRENT_HEALTHY" = "false" ] || CURRENT_HEALTHY="true"
 
 umask 077
 
@@ -70,7 +82,7 @@ begin_transaction() {
     mkdir "$TX_DIR" || exit 1
     CANDIDATE_APK="$TX_DIR/candidate.apk"
     CANDIDATE_DM="$TX_DIR/candidate.dm"
-    TARGET_VERSION=${SOLBRAID_TARGET_VERSION:-0}
+    TARGET_VERSION=${GALIAIS_TARGET_VERSION:-0}
     BACKUP_STAGE="$TX_DIR/backup"
     GENERATION="$WORK_DIR/backup-$LOCK_TX"
     case "$TARGET_VERSION" in ''|*[!0-9]*) exit 1 ;; esac
@@ -136,8 +148,8 @@ release_update_lock() {
 }
 
 worker_lock() {
-    if [ -z "${SOLBRAID_HANDOFF:-}" ]; then acquire_update_lock; return; fi
-    LOCK_TX=$SOLBRAID_HANDOFF
+    if [ -z "${GALIAIS_HANDOFF:-}" ]; then acquire_update_lock; return; fi
+    LOCK_TX=$GALIAIS_HANDOFF
     # The worker inherits the parent's locked open file description.
     [ "$WORK_DIR" -ef /proc/self/fd/9 ] && flock -nx 9 9<&9 &&
         read -r boot pid start tx < "$LOCK_DIR/owner" && [ "$tx" = "$LOCK_TX" ] || return 1
@@ -209,11 +221,11 @@ backup_current_apk() {
     mkdir "$BACKUP_STAGE" || { LAST_ERR="无法创建备份暂存目录"; return 1; }
     # 通过匿名管道捕获 pm/cmd 输出并关闭锁 fd 9，避免将 /data/adb (adb_data_file) FD
     # 跨 Binder 传入 system_server 触发 SELinux avc denied。
-    paths_out=$({ pm path "$PKG" </dev/null 2>&1; } 9<&-) || paths_out=""
+    paths_out=$({ pm path --user "$user_id" "$PKG" </dev/null 2>&1; } 9<&-) || paths_out=""
     case "$paths_out" in
         *package:/*) ;;
         *)
-            paths_alt=$({ cmd package path "$PKG" </dev/null 2>&1; } 9<&-) || paths_alt=""
+            paths_alt=$({ cmd package path --user "$user_id" "$PKG" </dev/null 2>&1; } 9<&-) || paths_alt=""
             case "$paths_alt" in
                 *package:/*) paths_out="$paths_alt" ;;
                 *)
@@ -222,13 +234,13 @@ backup_current_apk() {
             esac
             ;;
     esac
-    if [ -z "$paths_out" ] && [ -n "${SOLBRAID_CURRENT_APK:-}" ]; then
-        case "$SOLBRAID_CURRENT_APK" in
+    if [ -z "$paths_out" ] && [ -n "${GALIAIS_CURRENT_APK:-}" ]; then
+        case "$GALIAIS_CURRENT_APK" in
             /data/app/*.apk|/system/*.apk|/product/*.apk|/vendor/*.apk)
-                if [ -f "$SOLBRAID_CURRENT_APK" ] && [ ! -L "$SOLBRAID_CURRENT_APK" ]; then
-                    paths_out="package:$SOLBRAID_CURRENT_APK"
-                    if [ -n "${SOLBRAID_CURRENT_SPLIT_APKS:-}" ]; then
-                        paths_out=$(printf '%s\n%s\n' "$paths_out" "$SOLBRAID_CURRENT_SPLIT_APKS")
+                if [ -f "$GALIAIS_CURRENT_APK" ] && [ ! -L "$GALIAIS_CURRENT_APK" ]; then
+                    paths_out="package:$GALIAIS_CURRENT_APK"
+                    if [ -n "${GALIAIS_CURRENT_SPLIT_APKS:-}" ]; then
+                        paths_out=$(printf '%s\n%s\n' "$paths_out" "$GALIAIS_CURRENT_SPLIT_APKS")
                     fi
                 fi
                 ;;
@@ -271,7 +283,7 @@ backup_current_apk() {
         LAST_ERR="计算旧版本备份 SHA-256 清单失败"
         return 1
     fi
-    cur_ver="${SOLBRAID_CURRENT_VERSION:-0}"
+    cur_ver="${GALIAIS_CURRENT_VERSION:-0}"
     case "$cur_ver" in ''|*[!0-9]*) cur_ver=0 ;; esac
     if [ "$cur_ver" = "0" ] && command -v dumpsys >/dev/null 2>&1; then
         det_ver=$({ dumpsys package "$PKG" </dev/null 2>&1; } 9<&- | sed -n 's/.*versionCode=\([0-9][0-9]*\).*/\1/p' | head -n 1 || true)
@@ -297,6 +309,29 @@ publish_backup() {
     if [ -f "$WORK_DIR/last-known-good.apk" ] && [ ! -L "$WORK_DIR/last-known-good.apk" ]; then
         rm -f -- "$WORK_DIR/last-known-good.apk" || true
     fi
+    snapshot_recovery_scripts || true
+}
+
+snapshot_recovery_scripts() {
+    [ -n "${script_dir:-}" ] && [ -f "$script_dir/self-update-watchdog.sh" ] && [ -f "$script_dir/host-identity.sh" ] || return 0
+    rec_dir="$WORK_DIR/recovery"
+    if [ ! -e "$rec_dir" ] && [ ! -L "$rec_dir" ]; then
+        mkdir -m 700 "$rec_dir" || return 1
+    fi
+    trusted_directory "$rec_dir" || return 1
+    copy_regular "$script_dir/self-update-watchdog.sh" "$rec_dir/self-update-watchdog.sh" &&
+        copy_regular "$script_dir/host-identity.sh" "$rec_dir/host-identity.sh" &&
+        chmod 700 "$rec_dir/self-update-watchdog.sh" &&
+        chmod 600 "$rec_dir/host-identity.sh"
+}
+
+can_preserve_verified_backup() {
+    [ "${CURRENT_HEALTHY:-true}" = "false" ] || return 1
+    _existing=$(current_backup 2>/dev/null || true)
+    [ -n "$_existing" ] && [ -f "$_existing" ] && [ ! -L "$_existing" ] || return 1
+    _edir=$(dirname "$_existing")
+    [ "$_edir" != "$WORK_DIR" ] && [ -f "$_edir/manifest.sha256" ] && [ ! -L "$_edir/manifest.sha256" ] || return 1
+    (cd "$_edir" && sha256sum -c manifest.sha256 >/dev/null 2>&1)
 }
 
 current_backup() {
@@ -315,7 +350,7 @@ restore_backup() (
     dir=$(dirname "$1")
     if [ "$dir" = "$WORK_DIR" ]; then pm_install_stream "$1" -r -d -t; exit; fi
     cd "$dir" && sha256sum -c manifest.sha256 || exit 1
-    out=$({ pm install-create -r -d -t </dev/null 2>&1; } 9<&-) || { printf '%s\n' "$out"; exit 1; }
+    out=$({ pm install-create --user "$user_id" -r -d -t </dev/null 2>&1; } 9<&-) || { printf '%s\n' "$out"; exit 1; }
     sid=$(printf '%s' "$out" | sed -n 's/.*\[\([0-9][0-9]*\)\].*/\1/p' | head -n 1)
     [ -n "$sid" ] || { printf '%s\n' "$out"; exit 1; }
     trap '({ pm install-abandon "$sid" </dev/null >/dev/null 2>&1; } 9<&-) || true' EXIT
@@ -337,7 +372,7 @@ restore_backup() (
             ({ pm install-abandon "$sid" </dev/null >/dev/null 2>&1; } 9<&-) || true
             trap - EXIT
             sz=$(stat -c %s "$dir/base.apk" 2>/dev/null || wc -c < "$dir/base.apk")
-            fb_out=$({ cat "$dir/base.apk" | pm install -r -d -t -S "$sz" 2>&1; } 9<&-) || { printf '%s\n' "$fb_out"; exit 1; }
+            fb_out=$({ cat "$dir/base.apk" | pm install --user "$user_id" -r -d -t -S "$sz" 2>&1; } 9<&-) || { printf '%s\n' "$fb_out"; exit 1; }
             printf '%s\n' "$fb_out"
             case "$fb_out" in *Failure*|*FAILURE*|*INSTALL_FAILED*|*Exception*|*Error:*) exit 1 ;; esac
             exit 0
@@ -356,7 +391,7 @@ pm_install_stream() {
     apk_size=$(stat -c %s "$apk_file" 2>/dev/null || wc -c < "$apk_file")
     [ -n "$apk_size" ] && [ "$apk_size" -gt 0 ] || return 1
     # 通过匿名管道流式喂给 pm install，防止将 /data/adb (adb_data_file) FD 传给 system_server。
-    stream_out=$({ cat "$apk_file" | pm install "$@" -S "$apk_size" 2>&1; } 9<&-) || {
+    stream_out=$({ cat "$apk_file" | pm install --user "$user_id" "$@" -S "$apk_size" 2>&1; } 9<&-) || {
         printf '%s\n' "$stream_out"
         return 1
     }
@@ -379,7 +414,7 @@ pm_install_with_optional_dm() {
     if [ -n "$dm_file" ] && [ -s "$dm_file" ]; then
         apk_size=$(stat -c %s "$apk_file" 2>/dev/null || wc -c < "$apk_file")
         dm_size=$(stat -c %s "$dm_file" 2>/dev/null || wc -c < "$dm_file")
-        create_out=$({ pm install-create "$@" </dev/null 2>&1; } 9<&- || true)
+        create_out=$({ pm install-create --user "$user_id" "$@" </dev/null 2>&1; } 9<&- || true)
         sid=$(printf '%s' "$create_out" | sed -n 's/.*\[\([0-9][0-9]*\)\].*/\1/p' | head -n 1)
         if [ -n "$sid" ]; then
             write_ok=1
@@ -425,7 +460,7 @@ heartbeat_instance() {
         case " $live_pids " in *" $pid "*) ;; *) return 1 ;; esac
     else
         # 仅当 pidof 不可用或返回空时回退校验 /proc/$pid/cmdline
-        cmd_name=$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n 1 || true)
+        cmd_name=$(dd if="/proc/$pid/cmdline" bs=4096 count=1 2>/dev/null | tr '\000' '\n' | head -n 1 || true)
         [ "$cmd_name" = "$PKG" ] || return 1
     fi
     stat_line=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
@@ -435,8 +470,17 @@ heartbeat_instance() {
     printf '%s:%s' "$pid" "$start"
 }
 
+heartbeat_json_str() {
+    _key="$1"
+    [ ! -L "$HEARTBEAT_FILE" ] && [ -f "$HEARTBEAT_FILE" ] || return 0
+    _hb=$(head -c 4096 "$HEARTBEAT_FILE" 2>/dev/null || true)
+    printf '%s' "$_hb" | sed -n "s/.*\"${_key}\":\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
 launch_and_verify() {
+    verify_rt="${1:-0}"
     VERIFY_FAIL_REASON=""
+    VERIFY_RUNTIME_CONFIRMED=0
     rm -f "$HEARTBEAT_FILE" || { VERIFY_FAIL_REASON="无法清理旧心跳文件"; return 1; }
     am_attempt=0
     am_launched=0
@@ -444,7 +488,11 @@ launch_and_verify() {
     while [ "$am_attempt" -lt 3 ]; do
         am_attempt=$((am_attempt + 1))
         am_ok=1
-        am_out=$({ am start -S -n "$ACTIVITY" --es solbraidUpdateTx "$TX_ID" </dev/null 2>&1; } 9<&-) || am_ok=0
+        if [ "$verify_rt" = "1" ]; then
+            am_out=$({ am start --user "$user_id" -n "$ACTIVITY" --es galiaisUpdateTx "$TX_ID" --ez galiaisVerifyRuntime true </dev/null 2>&1; } 9<&-) || am_ok=0
+        else
+            am_out=$({ am start --user "$user_id" -n "$ACTIVITY" --es galiaisUpdateTx "$TX_ID" </dev/null 2>&1; } 9<&-) || am_ok=0
+        fi
         case "$am_out" in *Error*|*Exception*|*SecurityException*|*Failure*) am_ok=0 ;; esac
         if [ -n "$am_out" ] && [ -n "${LOG_FILE:-}" ]; then
             printf '%s\n' "$am_out" >>"$LOG_FILE" 2>/dev/null || true
@@ -461,13 +509,15 @@ launch_and_verify() {
     fi
     elapsed=0
     saw_heartbeat=0
+    ui_verified=0
     while [ "$elapsed" -lt "$TIMEOUT_SEC" ]; do
         if [ -f "$HEARTBEAT_FILE" ]; then
             if instance=$(heartbeat_instance); then
                 saw_heartbeat=1
                 sleep 2
                 if post_pid=$(heartbeat_instance) && [ "$instance" = "$post_pid" ]; then
-                    return 0
+                    ui_verified=1
+                    break
                 fi
                 VERIFY_FAIL_REASON="收到首帧心跳后进程异常退出或重启 · 原实例 $instance"
             fi
@@ -475,13 +525,71 @@ launch_and_verify() {
         sleep 1
         elapsed=$((elapsed + 1))
     done
-    if [ -z "$VERIFY_FAIL_REASON" ]; then
-        if [ "$saw_heartbeat" -eq 1 ]; then
-            VERIFY_FAIL_REASON="首帧后进程稳定性检查未通过"
-        else
-            VERIFY_FAIL_REASON="超过 ${TIMEOUT_SEC}s 未检测到新版本首帧健康心跳"
+    if [ "$ui_verified" -ne 1 ]; then
+        if [ -z "$VERIFY_FAIL_REASON" ]; then
+            if [ "$saw_heartbeat" -eq 1 ]; then
+                VERIFY_FAIL_REASON="首帧后进程稳定性检查未通过"
+            else
+                VERIFY_FAIL_REASON="超过 ${TIMEOUT_SEC}s 未检测到新版本首帧健康心跳"
+            fi
         fi
+        return 1
     fi
+    if [ "$verify_rt" != "1" ]; then
+        return 0
+    fi
+    rt_state=$(heartbeat_json_str "runtimeState")
+    if [ -z "$rt_state" ] || [ "$rt_state" = "skipped" ]; then
+        command -v log_line >/dev/null 2>&1 && log_line "Runtime health check skipped (state=${rt_state:-legacy})"
+        return 0
+    fi
+    if command -v write_status >/dev/null 2>&1; then
+        write_status "verifying_runtime" "false" "false" "首帧已就绪，正在验证运行环境与引擎启动 · 超时 ${RUNTIME_TIMEOUT_SEC} 秒"
+    fi
+    rt_elapsed=0
+    rt_err=""
+    while [ "$rt_elapsed" -lt "${RUNTIME_TIMEOUT_SEC:-90}" ]; do
+        cur_inst=$(heartbeat_instance 2>/dev/null || true)
+        if [ -z "$cur_inst" ] || [ "$cur_inst" != "$instance" ]; then
+            VERIFY_FAIL_REASON="运行环境启动期间应用进程异常退出或重启 · 原实例 $instance"
+            return 1
+        fi
+        rt_state=$(heartbeat_json_str "runtimeState")
+        rt_err=$(heartbeat_json_str "runtimeError")
+        case "$rt_state" in
+            ready)
+                sleep 2
+                post_pid=$(heartbeat_instance 2>/dev/null || true)
+                rt_state2=$(heartbeat_json_str "runtimeState")
+                if [ "$post_pid" = "$instance" ] && [ "$rt_state2" = "ready" ]; then
+                    VERIFY_RUNTIME_CONFIRMED=1
+                    return 0
+                fi
+                rt_err2=$(heartbeat_json_str "runtimeError")
+                if [ "$rt_state2" = "error" ] || [ "$rt_state2" = "degraded" ]; then
+                    VERIFY_FAIL_REASON="运行环境就绪后异常退出${rt_err2:+ · $rt_err2}"
+                else
+                    VERIFY_FAIL_REASON="运行环境就绪后进程稳定性检查未通过"
+                fi
+                return 1
+                ;;
+            skipped)
+                command -v log_line >/dev/null 2>&1 && log_line "Runtime health check skipped dynamically"
+                return 0
+                ;;
+            error)
+                VERIFY_FAIL_REASON="新版本运行环境启动失败${rt_err:+ · $rt_err}"
+                return 1
+                ;;
+            degraded)
+                VERIFY_FAIL_REASON="新版本运行组件启动失败并退回安全模式${rt_err:+ · $rt_err}"
+                return 1
+                ;;
+        esac
+        sleep 1
+        rt_elapsed=$((rt_elapsed + 1))
+    done
+    VERIFY_FAIL_REASON="超过 ${RUNTIME_TIMEOUT_SEC:-90}s 未检测到新版本运行环境就绪${rt_err:+ · $rt_err}"
     return 1
 }
 
@@ -556,9 +664,12 @@ check_free_space_for_update() {
     _cand_sz=$(stat -c %s "$_cand_path" 2>/dev/null || wc -c < "$_cand_path" 2>/dev/null || echo 0)
     case "$_cand_sz" in ''|*[!0-9]*) _cand_sz=0 ;; esac
     _avail_mb=$(free_disk_mb "$WORK_DIR")
-    [ "$_avail_mb" -gt 0 ] || return 0
-    # 备份旧包 + 暂存候选包 + 64MB 安全余量
-    _req_mb=$(( (_cand_sz * 2) / 1048576 + 64 ))
+    if [ "$_avail_mb" -le 0 ]; then
+        LAST_ERR="无法确认剩余存储空间或空间已耗尽"
+        return 1
+    fi
+    # 备份旧包 + 暂存候选包 + 66MB 安全余量（先除后乘防 32 位 mksh 溢出）
+    _req_mb=$(( (_cand_sz / 1048576) * 2 + 66 ))
     if [ "$_avail_mb" -lt "$_req_mb" ]; then
         LAST_ERR="存储空间不足，可用 ${_avail_mb} MB，至少需要 ${_req_mb} MB"
         return 1
@@ -580,11 +691,11 @@ verify_candidate_apk() {
         LAST_ERR="候选 APK 文件头非 ZIP/APK 格式"
         return 1
     fi
-    if [ -n "${SOLBRAID_CANDIDATE_SHA256:-}" ]; then
-        case "$SOLBRAID_CANDIDATE_SHA256" in
+    if [ -n "${GALIAIS_CANDIDATE_SHA256:-}" ]; then
+        case "$GALIAIS_CANDIDATE_SHA256" in
             *[!0-9a-fA-F]*) LAST_ERR="预期 SHA-256 参数格式无效"; return 1 ;;
         esac
-        _exp=$(printf '%s' "$SOLBRAID_CANDIDATE_SHA256" | tr 'A-F' 'a-f')
+        _exp=$(printf '%s' "$GALIAIS_CANDIDATE_SHA256" | tr 'A-F' 'a-f')
         _act=$(sha256sum "$_apk" 2>/dev/null | awk '{print $1}' | tr 'A-F' 'a-f' || true)
         if [ -z "$_act" ] || [ "$_act" != "$_exp" ]; then
             LAST_ERR="候选 APK SHA-256 校验不一致"
@@ -628,7 +739,7 @@ read_log_tail_escaped() {
 }
 
 relaunch_app_safe() {
-    _r_out=$({ am start -n "$ACTIVITY" </dev/null 2>&1; } 9<&- || true)
+    _r_out=$({ am start --user "$user_id" -n "$ACTIVITY" </dev/null 2>&1; } 9<&- || true)
     [ -n "$_r_out" ] && log_line "relaunch: $_r_out"
 }
 
@@ -645,7 +756,7 @@ do_rollback() {
             bak_ver=$(read_meta_num "$bak_meta" BACKUP_VERSION_CODE)
             TARGET_VERSION=$(detect_installed_version_code "$bak_ver")
             write_status "verifying_rollback" "false" "true" "已恢复旧版 v${TARGET_VERSION}，正在验证首帧"
-            if ! launch_and_verify; then
+            if ! launch_and_verify 0; then
                 log_line "Rollback verification failed: ${VERIFY_FAIL_REASON:-unknown}"
                 write_status "rollback_launch_failed" "false" "true" "已恢复旧版，未能确认首帧状态 · ${VERIFY_FAIL_REASON:-超时}"
                 exit 3
@@ -683,19 +794,24 @@ do_apply() {
         exit 1
     fi
 
-    log_line "=== Self-update apply start: tx=$TX_ID target=$TARGET_VERSION timeout=${TIMEOUT_SEC}s src=$src_apk ==="
+    log_line "=== Self-update apply start: tx=$TX_ID target=$TARGET_VERSION timeout=${TIMEOUT_SEC}s verifyRuntime=$REQUIRE_RUNTIME_HEALTH rtTimeout=${RUNTIME_TIMEOUT_SEC}s currentHealthy=$CURRENT_HEALTHY src=$src_apk ==="
     write_status "preparing" "false" "false" "正在检查磁盘空间、备份当前稳定版本并校验候选 APK"
     if ! check_free_space_for_update "$src_apk"; then
         log_line "Disk space preflight failed: $LAST_ERR"
         write_status "insufficient_space" "false" "false" "${LAST_ERR}，已取消安装"
         exit 1
     fi
-    if ! backup_current_apk; then
+    PRESERVE_EXISTING_BACKUP=0
+    if can_preserve_verified_backup; then
+        PRESERVE_EXISTING_BACKUP=1
+        log_line "Current build is unhealthy; preserving existing verified backup: $BACKUP_APK"
+    elif ! backup_current_apk; then
         log_line "backup_current_apk failed: ${LAST_ERR:-unknown}"
         write_status "backup_failed" "false" "false" "旧版本备份失败，已取消安装 · ${LAST_ERR:-未知原因}"
         exit 1
+    else
+        log_line "Current APK backed up to $BACKUP_STAGE"
     fi
-    log_line "Current APK backed up to $BACKUP_STAGE"
 
     if ! copy_regular "$src_apk" "$CANDIDATE_APK"; then
         log_line "Stage candidate APK copy failed: $src_apk"
@@ -735,18 +851,28 @@ do_apply() {
         *"dmSubmitted=true"*) dmSubmitted=true ;;
         *) dmSubmitted=false ;;
     esac
-    publish_backup || { BACKUP_APK="$BACKUP_STAGE/base.apk"; [ -f "$BACKUP_APK" ] || BACKUP_APK="$GENERATION/base.apk"; do_rollback "发布回滚点失败"; }
-    BACKUP_APK="$GENERATION/base.apk"
+    if [ "$PRESERVE_EXISTING_BACKUP" -ne 1 ]; then
+        publish_backup || { BACKUP_APK="$BACKUP_STAGE/base.apk"; [ -f "$BACKUP_APK" ] || BACKUP_APK="$GENERATION/base.apk"; do_rollback "发布回滚点失败"; }
+        BACKUP_APK="$GENERATION/base.apk"
+    else
+        snapshot_recovery_scripts || true
+    fi
     rm -f "$CANDIDATE_APK" "$CANDIDATE_DM" 2>/dev/null || true
     log_line "pm install output: $install_out"
     if [ "$TARGET_VERSION" = "0" ]; then
         TARGET_VERSION=$(detect_installed_version_code 0)
     fi
 
+    verify_rt=0
+    [ "$REQUIRE_RUNTIME_HEALTH" = "true" ] && verify_rt=1
     write_status "verifying" "false" "false" "已安装，等待新版本首帧响应 · 超时 ${TIMEOUT_SEC} 秒"
-    if launch_and_verify; then
-        log_line "Health verification passed: instance=$post_pid dmSubmitted=$dmSubmitted"
-        write_status "healthy" "true" "false" "新版本首帧与进程稳定性检查通过 · $post_pid"
+    if launch_and_verify "$verify_rt"; then
+        log_line "Health verification passed: instance=$post_pid dmSubmitted=$dmSubmitted runtimeConfirmed=$VERIFY_RUNTIME_CONFIRMED"
+        if [ "$VERIFY_RUNTIME_CONFIRMED" -eq 1 ]; then
+            write_status "healthy" "true" "false" "新版本首帧与运行环境启动检查通过 · $post_pid"
+        else
+            write_status "healthy" "true" "false" "新版本首帧与进程稳定性检查通过 · $post_pid"
+        fi
         (
             exec 9<&-
             sleep 25
@@ -771,14 +897,18 @@ do_install_direct() {
         echo "ERROR: APK not found: $src_apk" >&2
         exit 1
     fi
-    log_line "=== Self-update direct install (watchdog disabled): tx=$TX_ID src=$src_apk ==="
+    log_line "=== Self-update direct install (watchdog disabled): tx=$TX_ID currentHealthy=$CURRENT_HEALTHY src=$src_apk ==="
     write_status "preparing" "false" "false" "启动保护已关闭，正在备份当前版本并准备安装"
     if ! check_free_space_for_update "$src_apk"; then
         log_line "Disk space preflight failed: $LAST_ERR"
         write_status "insufficient_space" "false" "false" "${LAST_ERR}，已取消安装"
         exit 1
     fi
-    if ! backup_current_apk; then
+    PRESERVE_EXISTING_BACKUP=0
+    if can_preserve_verified_backup; then
+        PRESERVE_EXISTING_BACKUP=1
+        log_line "Current build is unhealthy; preserving existing verified backup: $BACKUP_APK"
+    elif ! backup_current_apk; then
         log_line "backup_current_apk failed: ${LAST_ERR:-unknown}"
         write_status "backup_failed" "false" "false" "旧版本备份失败，已取消安装 · ${LAST_ERR:-未知原因}"
         exit 1
@@ -819,8 +949,12 @@ do_install_direct() {
         *"dmSubmitted=true"*) dmSubmitted=true ;;
         *) dmSubmitted=false ;;
     esac
-    publish_backup || { BACKUP_APK="$BACKUP_STAGE/base.apk"; [ -f "$BACKUP_APK" ] || BACKUP_APK="$GENERATION/base.apk"; do_rollback "发布回滚点失败"; }
-    BACKUP_APK="$GENERATION/base.apk"
+    if [ "$PRESERVE_EXISTING_BACKUP" -ne 1 ]; then
+        publish_backup || { BACKUP_APK="$BACKUP_STAGE/base.apk"; [ -f "$BACKUP_APK" ] || BACKUP_APK="$GENERATION/base.apk"; do_rollback "发布回滚点失败"; }
+        BACKUP_APK="$GENERATION/base.apk"
+    else
+        snapshot_recovery_scripts || true
+    fi
     rm -f "$CANDIDATE_APK" "$CANDIDATE_DM" 2>/dev/null || true
     log_line "pm install direct output: $install_out"
     relaunch_app_safe
@@ -839,19 +973,19 @@ case "$cmd" in
         fi
         acquire_update_lock || exit 1
         trap release_update_lock EXIT
-        export SOLBRAID_HANDOFF="$LOCK_TX"
+        export GALIAIS_HANDOFF="$LOCK_TX"
         sub_flag="--apply"
-        if [ "${SOLBRAID_WATCHDOG_ENABLED:-true}" = "false" ]; then
+        if [ "${GALIAIS_WATCHDOG_ENABLED:-true}" = "false" ]; then
             sub_flag="--install-direct"
         fi
         if command -v setsid >/dev/null 2>&1; then
-            SOLBRAID_WATCHDOG_TIMEOUT="$TIMEOUT_SEC" setsid /system/bin/sh "$0" "$sub_flag" "$apk" </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
+            GALIAIS_WATCHDOG_TIMEOUT="$TIMEOUT_SEC" GALIAIS_REQUIRE_RUNTIME_HEALTH="$REQUIRE_RUNTIME_HEALTH" GALIAIS_RUNTIME_TIMEOUT="$RUNTIME_TIMEOUT_SEC" GALIAIS_CURRENT_HEALTHY="$CURRENT_HEALTHY" setsid /system/bin/sh "$0" "$sub_flag" "$apk" </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
         else
-            SOLBRAID_WATCHDOG_TIMEOUT="$TIMEOUT_SEC" nohup /system/bin/sh "$0" "$sub_flag" "$apk" </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
+            GALIAIS_WATCHDOG_TIMEOUT="$TIMEOUT_SEC" GALIAIS_REQUIRE_RUNTIME_HEALTH="$REQUIRE_RUNTIME_HEALTH" GALIAIS_RUNTIME_TIMEOUT="$RUNTIME_TIMEOUT_SEC" GALIAIS_CURRENT_HEALTHY="$CURRENT_HEALTHY" nohup /system/bin/sh "$0" "$sub_flag" "$apk" </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
         fi
         await_worker "$!" || exit 1
-        printf '{"ok":true,"spawned":true,"txId":"%s","watchdogEnabled":%s,"timeoutSec":%s,"apk":"%s","statusFile":"%s","logFile":"%s"}\n' \
-            "$(json_escape "$LOCK_TX")" "$([ "$sub_flag" = "--apply" ] && echo true || echo false)" "$TIMEOUT_SEC" "$(json_escape "$apk")" "$(json_escape "$STATUS_FILE")" "$(json_escape "$LOG_FILE")"
+        printf '{"ok":true,"spawned":true,"txId":"%s","watchdogEnabled":%s,"verifyRuntime":%s,"timeoutSec":%s,"runtimeTimeoutSec":%s,"apk":"%s","statusFile":"%s","logFile":"%s"}\n' \
+            "$(json_escape "$LOCK_TX")" "$([ "$sub_flag" = "--apply" ] && echo true || echo false)" "$REQUIRE_RUNTIME_HEALTH" "$TIMEOUT_SEC" "$RUNTIME_TIMEOUT_SEC" "$(json_escape "$apk")" "$(json_escape "$STATUS_FILE")" "$(json_escape "$LOG_FILE")"
         ;;
     --apply)
         worker_lock || exit 1
@@ -873,7 +1007,7 @@ case "$cmd" in
         fi
         acquire_update_lock || exit 1
         trap release_update_lock EXIT
-        export SOLBRAID_HANDOFF="$LOCK_TX"
+        export GALIAIS_HANDOFF="$LOCK_TX"
         if command -v setsid >/dev/null 2>&1; then
             setsid /system/bin/sh "$0" --rollback </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
         else

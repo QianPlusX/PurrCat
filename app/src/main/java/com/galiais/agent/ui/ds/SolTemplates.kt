@@ -21,10 +21,11 @@ fun SolPageFrame(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val layoutDirection = LocalLayoutDirection.current
-    val padStart = padding.calculateStartPadding(layoutDirection)
-    val padTop = padding.calculateTopPadding()
-    val padEnd = padding.calculateEndPadding(layoutDirection)
-    val navBottom = padding.calculateBottomPadding()
+    val safe = LocalSolPlatform.current?.safePadding(padding, scrollable) ?: padding
+    val padStart = safe.calculateStartPadding(layoutDirection)
+    val padTop = safe.calculateTopPadding()
+    val padEnd = safe.calculateEndPadding(layoutDirection)
+    val navBottom = safe.calculateBottomPadding()
     val consumedOuterInsets = PaddingValues(
         start = padStart,
         top = padTop,

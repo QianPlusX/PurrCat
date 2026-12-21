@@ -1,6 +1,8 @@
 package com.galiais.agent.ui
 
-import com.galiais.agent.ui.ds.tabSlotLeft
+import com.galiais.agent.ui.ds.planScrollableTabWidths
+import com.galiais.agent.ui.ds.solScrollableTabEdgeFade
+import com.galiais.agent.ui.ds.drawSolTabPillIndicator
 import com.galiais.agent.ui.ds.SolVariableTabGeometry
 import com.galiais.agent.ui.ds.rememberTabScroll
 import com.galiais.agent.ui.ds.rememberTabIndicator
@@ -49,6 +51,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -74,19 +77,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
@@ -95,8 +96,14 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -117,6 +124,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
@@ -174,7 +182,7 @@ val LocalFlatCardContext = compositionLocalOf { false }
  * 显式传入 [background] 时视为语义着色卡片；在抽屉/弹窗/父卡片内自动切换为柔和内嵌层。
  */
 @OptIn(ExperimentalFoundationApi::class)
-@Composable
+@Composable @UiComposable
 fun CrispCard(
     modifier: Modifier = Modifier,
     radius: Dp = Dp.Unspecified,
@@ -207,7 +215,7 @@ fun CrispCard(
 internal val GaliaisColors.hairlineColor: Color
     get() = border.copy(alpha = if (dark) 0.82f else 0.72f)
 
-@Composable
+@Composable @UiComposable
 fun Hairline(modifier: Modifier = Modifier) {
     HorizontalDivider(
         modifier = modifier,
@@ -408,7 +416,7 @@ fun EngineLabel(engine: EngineKind, modifier: Modifier = Modifier) {
     }
 }
 
-@Composable
+@Composable @UiComposable
 fun TagPill(
     text: String,
     modifier: Modifier = Modifier,
@@ -433,7 +441,7 @@ fun TagPill(
 }
 
 /** 可选中的筛选芯片：与按钮同源圆角与微按压反馈，未选轻盈细边、选中语义高亮。 */
-@Composable
+@Composable @UiComposable
 fun SelectableChip(
     text: String,
     selected: Boolean,
@@ -454,7 +462,7 @@ fun SelectableChip(
     )
 }
 
-@Composable
+@Composable @UiComposable
 fun PrimaryPillButton(
     text: String,
     onClick: () -> Unit,
@@ -470,7 +478,7 @@ fun PrimaryPillButton(
     )
 }
 
-@Composable
+@Composable @UiComposable
 fun SecondaryPillButton(
     text: String,
     onClick: () -> Unit,
@@ -485,7 +493,7 @@ fun SecondaryPillButton(
     )
 }
 
-@Composable
+@Composable @UiComposable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
@@ -606,7 +614,7 @@ fun galiaisTextFieldColors(): SolTextFieldColors {
  * - 带标签时采用现代顶部置顶标签（内置于 `decorationBox` 保留完整合并语义，彻底消除 64dp 缺口割裂感）；
  * - 完整兼容多行拉伸（如 `Modifier.weight(1f)` 源码编辑器）、前后缀图标与校验文案。
  */
-@Composable
+@Composable @UiComposable
 fun GaliaisTextField(
     value: String,
     onValueChange: (String) -> Unit,
@@ -839,9 +847,9 @@ fun GaliaisTextField(
  * 统一分段标签栏：
  * - `fillWidth = true`：零 `BoxWithConstraints` 子组合，采用归一化浮点索引 + GPU `drawBehind` 滑动指示器 + 文本色彩同步过渡，
  *   宽度变化不触发指示器飞入、不抖动、无双项闪烁；
- * - `fillWidth = false`：采用零重组绘制层 `solAnimatedSurface` 平滑渐变，固定字重避免相邻项横移。
+ * - `fillWidth = false`：采用可变宽 `drawBehind` 滑动指示器与纯内禀 `MeasurePolicy`，超宽时按比例压缩且固定字重避免相邻项横移。
  */
-@Composable
+@Composable @UiComposable
 fun <T> SegmentedPillBar(
     options: List<Pair<T, String>>,
     selected: T,
@@ -853,7 +861,7 @@ fun <T> SegmentedPillBar(
 ) {
     if (options.isEmpty()) return
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val outer = D.segmentedShape
     val inner = D.segmentedInnerShape
     val innerRadius = D.segmentedInnerRadius
@@ -888,6 +896,7 @@ fun <T> SegmentedPillBar(
         Row(
             modifier = modifier
                 .fillMaxWidth()
+                .selectableGroup()
                 .alpha(if (enabled) 1f else 0.5f)
                 .clip(outer)
                 .background(trackBg)
@@ -901,16 +910,7 @@ fun <T> SegmentedPillBar(
                             gapPx = gap.toPx(),
                             animatedIndex = animatedIndexState.value,
                         )
-                        if (slotW > 0f) {
-                            val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
-                            val cr = CornerRadius(rPx, rPx)
-                            val tl = Offset(tabSlotLeft(leftPx, slotW, size.width, layoutDirection), 0f)
-                            val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
-                            drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
-                            if (activeBorder.alpha > 0f) {
-                                drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
-                            }
-                        }
+                        drawSolTabPillIndicator(leftPx, slotW, innerRadius, activeBg, activeBorder, 0.75.dp)
                     }
                 },
             horizontalArrangement = Arrangement.spacedBy(gap),
@@ -968,14 +968,73 @@ fun <T> SegmentedPillBar(
     val wrapSelectedIndex = options.indexOfFirst { it.first == selected }
     val wrapAnimatedIndex = rememberTabIndicator(wrapSelectedIndex, options.size, reducedMotion)
     val wrapLefts = remember { SolVariableTabGeometry() }
+    val wrapMeasurePolicy = remember(gap) {
+        object : MeasurePolicy {
+            override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+                val gapPx = gap.roundToPx()
+                val loose = constraints.copy(minWidth = 0, minHeight = 0)
+                val count = measurables.size
+                val naturalWidths = IntArray(count) { measurables[it].maxIntrinsicWidth(Constraints.Infinity) }
+                val totalGap = if (count > 1) gapPx * (count - 1) else 0
+                val naturalSum = naturalWidths.sum() + totalGap
+                val placeables = when {
+                    count > 0 && constraints.minWidth > naturalSum -> {
+                        val extra = constraints.minWidth - naturalSum
+                        val baseExtra = extra / count
+                        val rem = extra % count
+                        measurables.mapIndexed { idx, m ->
+                            val w = (naturalWidths[idx] + baseExtra + if (idx < rem) 1 else 0).coerceAtMost(constraints.maxWidth)
+                            m.measure(loose.copy(minWidth = w, maxWidth = w))
+                        }
+                    }
+                    count > 0 && constraints.hasBoundedWidth && naturalSum > constraints.maxWidth -> {
+                        val avail = (constraints.maxWidth - totalGap).coerceAtLeast(0)
+                        val natTotal = naturalWidths.sum().coerceAtLeast(1)
+                        var accNat = 0
+                        var accAlloc = 0
+                        measurables.mapIndexed { idx, m ->
+                            accNat += naturalWidths[idx]
+                            val targetEnd = ((accNat.toLong() * avail.toLong()) / natTotal.toLong()).toInt()
+                            val w = (targetEnd - accAlloc).coerceAtLeast(0)
+                            accAlloc = targetEnd
+                            m.measure(loose.copy(minWidth = w, maxWidth = w))
+                        }
+                    }
+                    else -> measurables.map { it.measure(loose) }
+                }
+                val rowH = placeables.maxOfOrNull { it.height } ?: 0
+                val totalW = wrapLefts.record(placeables, gapPx).coerceIn(constraints.minWidth, constraints.maxWidth)
+                return layout(totalW, rowH) {
+                    for (i in 0 until count) {
+                        val p = placeables[i]
+                        p.placeRelative(wrapLefts.lefts[i].roundToInt(), (rowH - p.height) / 2)
+                    }
+                }
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                return if (count == 0) 0 else measurables.sumOf { it.minIntrinsicWidth(height) } + if (count > 1) gap.roundToPx() * (count - 1) else 0
+            }
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                return if (count == 0) 0 else measurables.sumOf { it.maxIntrinsicWidth(height) } + if (count > 1) gap.roundToPx() * (count - 1) else 0
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.minIntrinsicHeight(Constraints.Infinity) } ?: 0
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.maxIntrinsicHeight(Constraints.Infinity) } ?: 0
+        }
+    }
 
     Layout(
         modifier = modifier
+            .selectableGroup()
             .alpha(if (enabled) 1f else 0.5f)
             .clip(outer)
             .background(trackBg)
             .border(0.75.dp, trackBorder, outer)
             .padding(3.dp)
+            .clip(inner)
             .drawBehind {
                 if (wrapSelectedIndex >= 0 && size.width > 0f && size.height > 0f) {
                     val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
@@ -983,18 +1042,10 @@ fun <T> SegmentedPillBar(
                         itemWidthsPx = wrapLefts.widths,
                         animatedIndex = wrapAnimatedIndex.value,
                     )
-                    if (slotW > 0f) {
-                        val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
-                        val cr = CornerRadius(rPx, rPx)
-                        val tl = Offset(tabSlotLeft(leftPx, slotW, size.width, layoutDirection), 0f)
-                        val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
-                        drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
-                        if (activeBorder.alpha > 0f) {
-                            drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
-                        }
-                    }
+                    drawSolTabPillIndicator(leftPx, slotW, innerRadius, activeBg, activeBorder, 0.75.dp)
                 }
             },
+        measurePolicy = wrapMeasurePolicy,
         content = {
             val wrapTextStyle = remember(labelFontFamily, textSize) {
                 TextStyle(
@@ -1037,33 +1088,11 @@ fun <T> SegmentedPillBar(
                 }
             }
         },
-    ) { measurables, constraints ->
-        val gapPx = gap.roundToPx()
-        val loose = constraints.copy(minWidth = 0, minHeight = 0)
-        val placeables = measurables.map { it.measure(loose) }
-        val count = placeables.size
-        val rowH = placeables.maxOfOrNull { it.height } ?: 0
-        val lefts = if (wrapLefts.lefts.size == count) wrapLefts.lefts else FloatArray(count).also { wrapLefts.lefts = it }
-        val widths = if (wrapLefts.widths.size == count) wrapLefts.widths else FloatArray(count).also { wrapLefts.widths = it }
-        var x = 0
-        for (i in 0 until count) {
-            lefts[i] = x.toFloat()
-            widths[i] = placeables[i].width.toFloat()
-            x += placeables[i].width
-            if (i < count - 1) x += gapPx
-        }
-        val totalW = x.coerceIn(constraints.minWidth, constraints.maxWidth)
-        layout(totalW, rowH) {
-            for (i in 0 until count) {
-                val p = placeables[i]
-                p.placeRelative(lefts[i].roundToInt(), (rowH - p.height) / 2)
-            }
-        }
-    }
+    )
 }
 
 /** 宽屏均分标签，窄屏仅滚动到能看清选中项的位置。 */
-@Composable
+@Composable @UiComposable
 fun <T> GaliaisScrollableTabBar(
     options: List<Pair<T, String>>,
     selected: T,
@@ -1073,7 +1102,7 @@ fun <T> GaliaisScrollableTabBar(
 ) {
     if (options.isEmpty()) return
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val selectedIndex = remember(options, selected) { options.indexOfFirst { it.first == selected } }
     val animatedIndexState = rememberTabIndicator(selectedIndex, options.size, reducedMotion)
     val geometry = remember { SolVariableTabGeometry() }
@@ -1093,6 +1122,52 @@ fun <T> GaliaisScrollableTabBar(
         fontWeight = FontWeight.Medium,
         textAlign = TextAlign.Center,
     )
+    val scrMeasurePolicy = remember(selectedIndex, gap) {
+        object : MeasurePolicy {
+            override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+                val gapPx = gap.roundToPx()
+                val loose = constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0)
+                val count = measurables.size
+                val minWidths = IntArray(count) { measurables[it].maxIntrinsicWidth(Constraints.Infinity) }
+                val plannedWidths = planScrollableTabWidths(
+                    minWidthsPx = minWidths,
+                    viewportWidthPx = constraints.minWidth,
+                    gapPx = gapPx,
+                    minSidePadPx = 7.dp.roundToPx(),
+                    extraPreferredPerTabPx = 10.dp.roundToPx(),
+                    minPeekTextPx = 18.dp.roundToPx(),
+                    fillViewport = true,
+                    maxFlushExpandPerTabPx = 12.dp.roundToPx(),
+                )
+                val placeables = measurables.mapIndexed { idx, m ->
+                    val w = plannedWidths[idx]
+                    m.measure(loose.copy(minWidth = w, maxWidth = w))
+                }
+                val rowH = placeables.maxOfOrNull { it.height } ?: 0
+                val totalW = geometry.record(placeables, gapPx, selectedIndex).coerceAtLeast(constraints.minWidth)
+                return layout(totalW, rowH) {
+                    for (i in 0 until count) {
+                        val p = placeables[i]
+                        p.placeRelative(geometry.lefts[i].roundToInt(), (rowH - p.height) / 2)
+                    }
+                }
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                return if (count == 0) 0 else measurables.sumOf { it.minIntrinsicWidth(height) } + if (count > 1) gap.roundToPx() * (count - 1) else 0
+            }
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                if (count == 0) return 0
+                val prefExtraPx = 10.dp.roundToPx()
+                return measurables.sumOf { it.maxIntrinsicWidth(height) + prefExtraPx } + if (count > 1) gap.roundToPx() * (count - 1) else 0
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.minIntrinsicHeight(Constraints.Infinity) } ?: 0
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.maxIntrinsicHeight(Constraints.Infinity) } ?: 0
+        }
+    }
 
     Box(
         modifier = modifier
@@ -1102,59 +1177,14 @@ fun <T> GaliaisScrollableTabBar(
             .background(trackBg)
             .border(0.75.dp, trackBorder, outer)
             .padding(3.dp)
-            .drawWithCache {
-                // 不透明轨道底色直接用缓存渐变覆盖替代 CompositingStrategy.Offscreen，免去离屏 GPU FBO 分配
-                val fadePx = 14.dp.toPx().coerceAtMost(size.width * 0.16f)
-                val transparentTrack = trackBg.copy(alpha = 0f)
-                val startBrush = if (fadePx > 1f) {
-                    Brush.horizontalGradient(
-                        0f to trackBg,
-                        1f to transparentTrack,
-                        startX = 0f,
-                        endX = fadePx,
-                    )
-                } else null
-                val endStartX = (size.width - fadePx).coerceAtLeast(0f)
-                val endBrush = if (fadePx > 1f) {
-                    Brush.horizontalGradient(
-                        0f to transparentTrack,
-                        1f to trackBg,
-                        startX = endStartX,
-                        endX = size.width,
-                    )
-                } else null
-                onDrawWithContent {
-                    drawContent()
-                    val maxV = scrollState.maxValue
-                    if (maxV > 0 && maxV < Int.MAX_VALUE && fadePx > 1f) {
-                        val startDistance = if (layoutDirection == LayoutDirection.Rtl) maxV - scrollState.value else scrollState.value
-                        if (startDistance > 0 && startBrush != null) {
-                            val s = (startDistance.toFloat() / fadePx).coerceIn(0f, 1f)
-                            drawRect(
-                                brush = startBrush,
-                                topLeft = Offset.Zero,
-                                size = androidx.compose.ui.geometry.Size(fadePx, size.height),
-                                alpha = 0.88f * s,
-                            )
-                        }
-                        val remaining = maxV - startDistance
-                        if (remaining > 0 && endBrush != null) {
-                            val s = (remaining.toFloat() / fadePx).coerceIn(0f, 1f)
-                            drawRect(
-                                brush = endBrush,
-                                topLeft = Offset(endStartX, 0f),
-                                size = androidx.compose.ui.geometry.Size(fadePx, size.height),
-                                alpha = 0.88f * s,
-                            )
-                        }
-                    }
-                }
-            },
+            .clip(inner)
+            .solScrollableTabEdgeFade(scrollState = scrollState, trackBg = trackBg),
     ) {
         Layout(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(scrollState)
+                .selectableGroup()
                 .drawBehind {
                     if (selectedIndex >= 0 && size.width > 0f && size.height > 0f) {
                         val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
@@ -1162,18 +1192,10 @@ fun <T> GaliaisScrollableTabBar(
                             itemWidthsPx = geometry.widths,
                             animatedIndex = animatedIndexState.value,
                         )
-                        if (slotW > 0f) {
-                            val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
-                            val cr = CornerRadius(rPx, rPx)
-                            val tl = Offset(tabSlotLeft(leftPx, slotW, size.width, layoutDirection), 0f)
-                            val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
-                            drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
-                            if (activeBorder.alpha > 0f) {
-                                drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
-                            }
-                        }
+                        drawSolTabPillIndicator(leftPx, slotW, innerRadius, activeBg, activeBorder, 0.75.dp)
                     }
                 },
+            measurePolicy = scrMeasurePolicy,
             content = {
                 options.forEach { (value, label) ->
                     val active = value == selected
@@ -1196,7 +1218,7 @@ fun <T> GaliaisScrollableTabBar(
                                     onSelect(value)
                                 }
                             }
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .padding(horizontal = 7.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         SolAnimatedSingleLineText(
@@ -1207,44 +1229,7 @@ fun <T> GaliaisScrollableTabBar(
                     }
                 }
             },
-        ) { measurables, constraints ->
-            val gapPx = gap.roundToPx()
-            val loose = constraints.copy(minWidth = 0, maxWidth = androidx.compose.ui.unit.Constraints.Infinity, minHeight = 0)
-            val count = measurables.size
-            val naturalWidths = measurables.map { it.maxIntrinsicWidth(androidx.compose.ui.unit.Constraints.Infinity) }
-            val totalGap = if (count > 1) gapPx * (count - 1) else 0
-            val naturalSum = naturalWidths.sum() + totalGap
-            val targetFillW = constraints.minWidth
-            val placeables = if (count > 0 && targetFillW > naturalSum) {
-                val extra = targetFillW - naturalSum
-                val baseExtra = extra / count
-                val rem = extra % count
-                measurables.mapIndexed { idx, m ->
-                    val w = naturalWidths[idx] + baseExtra + if (idx < rem) 1 else 0
-                    m.measure(loose.copy(minWidth = w, maxWidth = w))
-                }
-            } else {
-                measurables.map { it.measure(loose) }
-            }
-            val rowH = placeables.maxOfOrNull { it.height } ?: 0
-            val lefts = if (geometry.lefts.size == count) geometry.lefts else FloatArray(count).also { geometry.lefts = it }
-            val widths = if (geometry.widths.size == count) geometry.widths else FloatArray(count).also { geometry.widths = it }
-            var x = 0
-            for (i in 0 until count) {
-                lefts[i] = x.toFloat()
-                widths[i] = placeables[i].width.toFloat()
-                x += placeables[i].width
-                if (i < count - 1) x += gapPx
-            }
-            geometry.updateSelection(selectedIndex)
-            val totalW = x.coerceAtLeast(constraints.minWidth)
-            layout(totalW, rowH) {
-                for (i in 0 until count) {
-                    val p = placeables[i]
-                    p.placeRelative(lefts[i].roundToInt(), (rowH - p.height) / 2)
-                }
-            }
-        }
+        )
     }
 }
 
@@ -1349,7 +1334,7 @@ fun GaliaisProgressBar(
 fun PrimaryFab(text: String, icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
     val useContainer = d.buttonStyle == "tonal_soft"
     val container = if (useContainer) g.accentContainer else g.accent
@@ -1495,7 +1480,7 @@ fun SubPageScaffold(
     val showTopDivider by remember(scrollable) { derivedStateOf { scrollable && scrollState.value > 0 } }
     Scaffold(
         containerColor = Color.Transparent,
-        modifier = Modifier.fillMaxSize().galiaisCanvasBackground(),
+        modifier = Modifier.fillMaxSize().subPageCanvas(),
         snackbarHost = { snackbar?.let { GaliaisSnackbarHost(it) } },
         floatingActionButton = floatingActionButton,
         topBar = {
@@ -1531,15 +1516,16 @@ fun SettingsNavRow(
     iconTint: Color = G.accent,
     iconBg: Color = G.accentContainer,
     badge: String? = null,
+    modifier: Modifier = Modifier,
 ) {
     SolSettingsLink(
-        title, subtitle, icon, onClick, iconTint = iconTint, iconBackground = iconBg,
+        title, subtitle, icon, onClick, modifier = modifier, iconTint = iconTint, iconBackground = iconBg,
         badge = badge?.let { value -> { TagPill(value, fg = iconTint, bg = iconBg) } },
     )
 }
 
 /** 整行可点的设置开关行，支持可选左侧图标；内置宽裕图文间距、省略防挤压与触觉反馈。 */
-@Composable
+@Composable @UiComposable
 fun SettingsToggleRow(
     title: String,
     subtitle: String,
@@ -1547,8 +1533,9 @@ fun SettingsToggleRow(
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
     icon: ImageVector? = null,
+    modifier: Modifier = Modifier,
 ) {
-    SolSettingsToggle(title, subtitle, checked, onCheckedChange, enabled = enabled, icon = icon)
+    SolSettingsToggle(title, subtitle, checked, onCheckedChange, modifier = modifier, enabled = enabled, icon = icon)
 }
 
 /** 使用主题描边的搜索栏。 */
@@ -1565,7 +1552,7 @@ fun SearchBar(
 /** Scroll to the latest message; running turns show animated dots and idle turns show a down arrow with tactile press feedback. */
 @Composable
 fun ScrollToBottomFab(onClick: () -> Unit, modifier: Modifier = Modifier, running: Boolean = false) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
     Surface(
         onClick = {
@@ -1599,7 +1586,7 @@ fun ScrollToBottomFab(onClick: () -> Unit, modifier: Modifier = Modifier, runnin
 
 
 /**
- * 统一主题适配的下拉/上下文悬浮菜单（遵循 Solbraid Design System v2.0 Popover 规范）：
+ * 统一主题适配的下拉/上下文悬浮菜单（遵循 Galiais Design System v2.0 Popover 规范）：
  * - 普通上下文菜单（`matchAnchorWidth = false`）按内容自然宽度紧凑包裹（`164..248dp` + `IntrinsicSize.Max`），
  *   零全屏灰罩、自动右缘对齐触发按钮、严格同心圆角（`popupRadius` / `menuRowRadius`）与克制物理影；
  * - 表单下拉选择器（`matchAnchorWidth = true`）严格对齐触发框宽度。
@@ -1627,7 +1614,7 @@ fun GaliaisDropdownMenu(
         shrinkWrapWidth = !matchAnchorWidth,
         minWidth = minWidth,
         maxWidth = maxWidth,
-        contentPadding = PaddingValues(vertical = 3.dp),
+        contentPadding = PaddingValues(SolControlSpec.MenuContainerPadding),
         maxHeight = maxHeight,
         content = content,
     )
@@ -1637,656 +1624,4 @@ fun GaliaisDropdownMenu(
 @Composable
 fun MenuDivider(modifier: Modifier = Modifier) {
     Hairline(modifier = modifier.padding(horizontal = 10.dp, vertical = 3.dp))
-}
-
-internal data class PopoverVerticalPlacement(val y: Int, val maxHeight: Int)
-
-/** Share the same anchor-side budget between popup measurement and placement. */
-internal fun popoverVerticalPlacement(
-    anchorBounds: IntRect,
-    windowHeight: Int,
-    popupHeight: Int,
-    maxHeight: Int,
-    preferAbove: Boolean,
-    marginPx: Int,
-    gapPx: Int,
-    topInsetPx: Int = 0,
-): PopoverVerticalPlacement {
-    val windowBottom = windowHeight.coerceAtLeast(0)
-    val top = (topInsetPx + marginPx).coerceIn(0, windowBottom)
-    val bottom = (windowBottom - marginPx).coerceIn(top, windowBottom)
-    val availableHeight = bottom - top
-    val above = (anchorBounds.top - gapPx - top).coerceIn(0, availableHeight)
-    val below = (bottom - anchorBounds.bottom - gapPx).coerceIn(0, availableHeight)
-    val heightLimit = maxHeight.coerceAtLeast(0)
-    val desiredHeight = if (heightLimit == 0) 0 else popupHeight.coerceIn(1, heightLimit)
-    val placeAbove = when {
-        preferAbove && above >= desiredHeight -> true
-        !preferAbove && below >= desiredHeight -> false
-        above >= desiredHeight -> true
-        below >= desiredHeight -> false
-        above == below -> preferAbove
-        else -> above > below
-    }
-    val budget = minOf(heightLimit, if (placeAbove) above else below)
-    // Keep the current measurement visible while a smaller budget triggers remeasurement.
-    val height = popupHeight.coerceIn(0, availableHeight)
-    val desiredY = if (placeAbove) anchorBounds.top - gapPx - height else anchorBounds.bottom + gapPx
-    return PopoverVerticalPlacement(
-        y = desiredY.coerceIn(top, (bottom - height).coerceAtLeast(top)),
-        maxHeight = budget,
-    )
-}
-
-internal fun computePopoverSideBudget(
-    anchorBounds: IntRect,
-    windowHeight: Int,
-    maxHeight: Int,
-    marginPx: Int,
-    gapPx: Int,
-    topInsetPx: Int = 0,
-): Int {
-    val windowBottom = windowHeight.coerceAtLeast(0)
-    val top = (topInsetPx + marginPx).coerceIn(0, windowBottom)
-    val bottom = (windowBottom - marginPx).coerceIn(top, windowBottom)
-    val availableHeight = bottom - top
-    val above = (anchorBounds.top - gapPx - top).coerceIn(0, availableHeight)
-    val below = (bottom - anchorBounds.bottom - gapPx).coerceIn(0, availableHeight)
-    val largerSide = maxOf(above, below)
-    val effectiveSide = if (largerSide > 0) largerSide else availableHeight
-    return minOf(maxHeight.coerceAtLeast(0), effectiveSide)
-}
-
-private class PopoverAnchorHolder {
-    var parentCoords: LayoutCoordinates? = null
-    var lastWindowRect: IntRect? = null
-}
-
-private class InWindowPopoverEntry(
-    val id: Any,
-    val anchorHolder: PopoverAnchorHolder,
-    preferAbove: Boolean,
-    alignEnd: Boolean,
-    matchAnchorWidth: Boolean,
-    shrinkWrapWidth: Boolean,
-    minWidth: Dp,
-    maxWidth: Dp,
-    contentPadding: PaddingValues,
-    maxHeight: Dp?,
-    scrollContent: Boolean,
-    onDismissRequest: () -> Unit,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    var preferAbove by mutableStateOf(preferAbove)
-    var alignEnd by mutableStateOf(alignEnd)
-    var matchAnchorWidth by mutableStateOf(matchAnchorWidth)
-    var shrinkWrapWidth by mutableStateOf(shrinkWrapWidth)
-    var minWidth by mutableStateOf(minWidth)
-    var maxWidth by mutableStateOf(maxWidth)
-    var contentPadding by mutableStateOf(contentPadding)
-    var maxHeight by mutableStateOf(maxHeight)
-    var scrollContent by mutableStateOf(scrollContent)
-    var onDismissRequest by mutableStateOf(onDismissRequest)
-    var content by mutableStateOf(content)
-    var layoutTick by mutableIntStateOf(0)
-}
-
-@Stable
-private class InWindowPopoverHostState(val windowView: android.view.View) {
-    val entries = mutableStateListOf<InWindowPopoverEntry>()
-    var hostCoords: LayoutCoordinates? = null
-    var lastHostSize: IntSize = IntSize.Zero
-    var hostLayoutTick by mutableIntStateOf(0)
-
-    fun upsert(entry: InWindowPopoverEntry) {
-        if (entries.none { it === entry }) entries.add(entry)
-    }
-
-    fun remove(entry: InWindowPopoverEntry) {
-        entries.remove(entry)
-    }
-}
-
-private val LocalInWindowPopoverHost = compositionLocalOf<InWindowPopoverHostState?> { null }
-
-/**
- * 同窗口浮层宿主：将锚点悬浮菜单直接渲染在当前 Activity 窗口顶层，
- * 避免独立 focusable PopupWindow 抢占窗口焦点导致软键盘瞬间收起与底部栏跳动割裂。
- */
-@Composable
-fun InWindowPopoverHost(
-    modifier: Modifier = Modifier,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    val view = LocalView.current
-    val host = remember(view) { InWindowPopoverHostState(view) }
-    val modalHost = remember(view) { InWindowModalHostState(view) }
-    CompositionLocalProvider(
-        LocalInWindowPopoverHost provides host,
-        LocalInWindowModalHost provides modalHost,
-    ) {
-        Box(
-            modifier = modifier.onGloballyPositioned { coords ->
-                host.hostCoords = coords
-                if (host.entries.isNotEmpty() && coords.size != host.lastHostSize) {
-                    host.lastHostSize = coords.size
-                    host.hostLayoutTick++
-                }
-            },
-        ) {
-            content()
-            if (host.entries.isNotEmpty()) {
-                val topEntry = host.entries.last()
-                val topIndex = host.entries.lastIndex
-                BackHandler(enabled = modalHost.entries.isEmpty()) { topEntry.onDismissRequest() }
-                host.entries.forEachIndexed { idx, entry ->
-                    key(entry.id) {
-                        InWindowAnchoredPopoverLayer(
-                            host = host,
-                            entry = entry,
-                            stackDepth = (topIndex - idx).coerceAtLeast(0),
-                        )
-                    }
-                }
-            }
-            InWindowModalOverlay(modalHost)
-        }
-    }
-}
-
-@Composable
-private fun InWindowAnchoredPopoverLayer(
-    host: InWindowPopoverHostState,
-    entry: InWindowPopoverEntry,
-    stackDepth: Int = 0,
-) {
-    val density = LocalDensity.current
-    val gapPx = with(density) { 6.dp.roundToPx() }
-    val marginPx = with(density) { 12.dp.roundToPx() }
-    val rightSnapThresholdPx = with(density) { 76.dp.roundToPx() }
-    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
-    val requestedMaxHeight = (entry.maxHeight ?: (screenHeight * 0.62f).coerceIn(180.dp, 460.dp)).coerceAtLeast(0.dp)
-    val requestedMaxHeightPx = with(density) { requestedMaxHeight.roundToPx() }
-    val topInsetPx = WindowInsets.safeDrawing.getTop(density)
-    val bottomInsetPx = maxOf(WindowInsets.safeDrawing.getBottom(density), WindowInsets.ime.getBottom(density))
-    val reducedMotion = LocalReducedMotion.current
-    val popProgress = remember(entry.id) { androidx.compose.animation.core.Animatable(if (reducedMotion) 1f else 0f) }
-    LaunchedEffect(entry.id, reducedMotion) {
-        if (reducedMotion) popProgress.snapTo(1f)
-        else popProgress.animateTo(1f, tween(durationMillis = SolMotionTokens.MICRO_MS, easing = GaliaisMotion.SnappyEaseOut))
-    }
-    val liftPx = with(density) { (if (entry.preferAbove) 6.dp else -6.dp).toPx() }
-    var resolvedPivotX by remember(entry.id) {
-        mutableStateOf(
-            when {
-                entry.matchAnchorWidth -> 0.5f
-                entry.alignEnd -> 0.88f
-                else -> 0.12f
-            },
-        )
-    }
-
-    Box(Modifier.fillMaxSize()) {
-        // 透明点击屏障（规范：锚定轻浮层绝不施加全屏灰罩，仅拦截外部点击且不夺走输入框焦点）。
-        Box(
-            Modifier
-                .fillMaxSize()
-                .pointerInput(entry.id) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        down.consume()
-                        entry.onDismissRequest()
-                    }
-                },
-        )
-        Layout(
-            modifier = Modifier.fillMaxSize(),
-            content = {
-                Box(
-                    modifier = Modifier
-                        .popupMenuStackDepth(stackDepth)
-                        .graphicsLayer {
-                            val p = popProgress.value
-                            alpha = p
-                            val s = 0.94f + 0.06f * p
-                            scaleX = s
-                            scaleY = s
-                            translationY = liftPx * (1f - p)
-                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
-                                pivotFractionX = resolvedPivotX,
-                                pivotFractionY = if (entry.preferAbove) 1f else 0f,
-                            )
-                        }
-                        .pointerInput(entry.id) {
-                            // 阻断浮层内部空白区域向后方透明屏障冒泡，同时不消费事件，内部点击与滚动完全正常。
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                            }
-                        },
-                ) {
-                    GaliaisAnchoredPopoverSurface(
-                        minWidth = entry.minWidth,
-                        maxWidth = entry.maxWidth,
-                        matchAnchorWidth = entry.matchAnchorWidth,
-                        shrinkWrapWidth = entry.shrinkWrapWidth,
-                        contentPadding = entry.contentPadding,
-                        maxScrollHeight = null,
-                        inPopupWindow = false,
-                        scrollContent = entry.scrollContent,
-                        content = entry.content,
-                    )
-                }
-            },
-        ) { measurables, constraints ->
-            // 读取布局版本以响应 IME 动画或窗口尺寸变化，仅触发布局重算不触发重组。
-            entry.layoutTick
-            host.hostLayoutTick
-            val hostCoords = host.hostCoords
-            val anchorCoords = entry.anchorHolder.parentCoords
-            val windowWidth = constraints.maxWidth
-            val windowHeight = constraints.maxHeight
-            if (hostCoords == null || !hostCoords.isAttached || anchorCoords == null || !anchorCoords.isAttached ||
-                windowWidth <= 0 || windowHeight <= 0
-            ) {
-                return@Layout layout(windowWidth.coerceAtLeast(0), windowHeight.coerceAtLeast(0)) {}
-            }
-            val box = hostCoords.localBoundingBoxOf(anchorCoords, clipBounds = false)
-            val anchorBounds = IntRect(
-                left = box.left.roundToInt(),
-                top = box.top.roundToInt(),
-                right = box.right.roundToInt(),
-                bottom = box.bottom.roundToInt(),
-            )
-            val visibleBottomPx = (windowHeight - bottomInsetPx).coerceAtLeast(0)
-            val effectiveWindowHeight = minOf(windowHeight, visibleBottomPx)
-            val sideBudget = computePopoverSideBudget(
-                anchorBounds = anchorBounds,
-                windowHeight = effectiveWindowHeight,
-                maxHeight = requestedMaxHeightPx,
-                marginPx = marginPx,
-                gapPx = gapPx,
-                topInsetPx = topInsetPx,
-            ).coerceAtLeast(1)
-            val maxW = (windowWidth - 2 * marginPx).coerceAtLeast(1)
-            val minW = with(density) { entry.minWidth.roundToPx() }.coerceIn(0, maxW)
-            val matchedW = anchorBounds.width.coerceIn(minW, maxW)
-            val measureConstraints = if (entry.matchAnchorWidth && anchorBounds.width > 0) {
-                constraints.copy(minWidth = matchedW, maxWidth = matchedW, minHeight = 0, maxHeight = sideBudget)
-            } else {
-                constraints.copy(minWidth = 0, maxWidth = maxW, minHeight = 0, maxHeight = sideBudget)
-            }
-            val placeable = measurables.first().measure(measureConstraints)
-            val autoAlignEnd = !entry.matchAnchorWidth && !entry.alignEnd &&
-                anchorBounds.width < (windowWidth * 0.45f).roundToInt() &&
-                ((anchorBounds.left + anchorBounds.right) / 2) > (windowWidth / 2)
-            val effectiveAlignEnd = entry.alignEnd || autoAlignEnd
-            val targetPivot = when {
-                entry.matchAnchorWidth -> 0.5f
-                effectiveAlignEnd -> 0.88f
-                else -> 0.12f
-            }
-            if (resolvedPivotX != targetPivot) resolvedPivotX = targetPivot
-            val snapToRightEdge = effectiveAlignEnd &&
-                placeable.width >= (windowWidth * 0.65f).roundToInt() &&
-                (windowWidth - anchorBounds.right) <= rightSnapThresholdPx
-            val desiredX = when {
-                entry.matchAnchorWidth -> anchorBounds.left
-                snapToRightEdge -> windowWidth - placeable.width - marginPx
-                effectiveAlignEnd -> anchorBounds.right - placeable.width
-                else -> anchorBounds.left
-            }
-            val maxX = (windowWidth - placeable.width - marginPx).coerceAtLeast(marginPx)
-            val x = desiredX.coerceIn(marginPx, maxX)
-            val placement = popoverVerticalPlacement(
-                anchorBounds = anchorBounds,
-                windowHeight = effectiveWindowHeight,
-                popupHeight = placeable.height,
-                maxHeight = requestedMaxHeightPx,
-                preferAbove = entry.preferAbove,
-                marginPx = marginPx,
-                gapPx = gapPx,
-                topInsetPx = topInsetPx,
-            )
-            layout(windowWidth, windowHeight) {
-                placeable.placeRelative(x, placement.y)
-            }
-        }
-    }
-}
-
-@Composable
-private fun GaliaisAnchoredPopoverSurface(
-    minWidth: Dp,
-    maxWidth: Dp,
-    matchAnchorWidth: Boolean = false,
-    shrinkWrapWidth: Boolean = false,
-    contentPadding: PaddingValues,
-    maxScrollHeight: Dp?,
-    inPopupWindow: Boolean,
-    scrollContent: Boolean,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    val g = G
-    val d = D
-    val isHardware = d.cardStyle == "hardware_tactile"
-    val tokens = resolveSolPopoverSurfaceTokens(g)
-
-    val widthMod = if (matchAnchorWidth && !inPopupWindow) {
-        Modifier.fillMaxWidth()
-    } else {
-        Modifier.widthIn(min = minWidth, max = maxWidth)
-    }
-    val outerMod = Modifier
-        .then(if (inPopupWindow) Modifier.padding(horizontal = 4.dp, vertical = 4.dp) else Modifier)
-        .then(widthMod)
-        .analyticalGlassShadow(
-            cornerRadius = d.popupRadius,
-            blurRadius = 14.dp,
-            offsetY = 4.dp,
-            color = tokens.shadowColor,
-            enabled = !inPopupWindow && !isHardware,
-        )
-
-    Surface(
-        modifier = outerMod,
-        shape = d.popupShape,
-        color = tokens.background,
-        border = BorderStroke(
-            if (isHardware) 1.15.dp else 0.8.dp,
-            tokens.border,
-        ),
-        shadowElevation = if (inPopupWindow) (if (isHardware) 2.dp else 8.dp) else 0.dp,
-    ) {
-        CompositionLocalProvider(LocalFlatCardContext provides true) {
-            Box(
-                modifier = Modifier
-                    .then(if (maxScrollHeight != null) Modifier.heightIn(max = maxScrollHeight) else Modifier)
-                    .then(if (scrollContent) Modifier.verticalScroll(rememberScrollState()) else Modifier),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .then(
-                            when {
-                                matchAnchorWidth && !inPopupWindow -> Modifier.fillMaxWidth()
-                                shrinkWrapWidth -> Modifier.width(IntrinsicSize.Max)
-                                else -> Modifier.fillMaxWidth()
-                            },
-                        )
-                        .padding(contentPadding),
-                    verticalArrangement = Arrangement.spacedBy(SolControlSpec.MenuItemGap),
-                    content = content,
-                )
-            }
-        }
-    }
-}
-
-/**
- * 紧贴锚点的主题悬浮卡（用于聊天底部 `+`、权限、模型切换与上下文用量浮窗）：
- * 优先挂载到同窗口 [InWindowPopoverHost]（切换模型/权限时不关闭软键盘、不跳动），
- * 在独立 Dialog/BottomSheet 窗口内自动回退到原生 `Popup`。
- */
-@Composable
-fun GaliaisAnchoredPopover(
-    expanded: Boolean,
-    onDismissRequest: () -> Unit,
-    preferAbove: Boolean = true,
-    alignEnd: Boolean = false,
-    matchAnchorWidth: Boolean = false,
-    shrinkWrapWidth: Boolean = false,
-    minWidth: Dp = SolControlSpec.MenuMinWidth,
-    maxWidth: Dp = 304.dp,
-    contentPadding: PaddingValues = PaddingValues(SolControlSpec.MenuContainerPadding),
-    maxHeight: Dp? = null,
-    scrollContent: Boolean = true,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    val host = LocalInWindowPopoverHost.current
-    val currentView = LocalView.current
-    val useInWindow = host != null && host.windowView === currentView
-    if (useInWindow) {
-        val anchorHolder = remember { PopoverAnchorHolder() }
-        val expandedState = rememberUpdatedState(expanded)
-        val entry = remember {
-            InWindowPopoverEntry(
-                id = Any(),
-                anchorHolder = anchorHolder,
-                preferAbove = preferAbove,
-                alignEnd = alignEnd,
-                matchAnchorWidth = matchAnchorWidth,
-                shrinkWrapWidth = shrinkWrapWidth,
-                minWidth = minWidth,
-                maxWidth = maxWidth,
-                contentPadding = contentPadding,
-                maxHeight = maxHeight,
-                scrollContent = scrollContent,
-                onDismissRequest = onDismissRequest,
-                content = content,
-            )
-        }
-        Spacer(
-            Modifier
-                .size(0.dp)
-                .onGloballyPositioned { coords ->
-                    val parent = coords.parentLayoutCoordinates
-                    anchorHolder.parentCoords = parent
-                    if (expandedState.value && parent != null && parent.isAttached) {
-                        val rootBox = host.hostCoords?.takeIf { it.isAttached }?.localBoundingBoxOf(parent, clipBounds = false)
-                        val rect = rootBox?.let {
-                            IntRect(it.left.roundToInt(), it.top.roundToInt(), it.right.roundToInt(), it.bottom.roundToInt())
-                        }
-                        if (rect != anchorHolder.lastWindowRect) {
-                            anchorHolder.lastWindowRect = rect
-                            entry.layoutTick++
-                        }
-                    }
-                },
-        )
-        if (expanded) {
-            SideEffect {
-                entry.preferAbove = preferAbove
-                entry.alignEnd = alignEnd
-                entry.matchAnchorWidth = matchAnchorWidth
-                entry.shrinkWrapWidth = shrinkWrapWidth
-                entry.minWidth = minWidth
-                entry.maxWidth = maxWidth
-                entry.contentPadding = contentPadding
-                entry.maxHeight = maxHeight
-                entry.scrollContent = scrollContent
-                entry.onDismissRequest = onDismissRequest
-                entry.content = content
-            }
-            DisposableEffect(host, entry) {
-                host.upsert(entry)
-                onDispose { host.remove(entry) }
-            }
-        }
-        return
-    }
-    var fallbackAnchorWidthPx by remember { mutableIntStateOf(0) }
-    Spacer(
-        Modifier
-            .size(0.dp)
-            .onGloballyPositioned { coords ->
-                val w = coords.parentLayoutCoordinates?.size?.width ?: 0
-                if (w > 0 && w != fallbackAnchorWidthPx) fallbackAnchorWidthPx = w
-            },
-    )
-    if (!expanded) return
-    val density = LocalDensity.current
-    val gapPx = with(density) { 6.dp.roundToPx() }
-    val marginPx = with(density) { 12.dp.roundToPx() }
-    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
-    val screenWidth = LocalConfiguration.current.screenWidthDp.dp
-    val requestedMaxHeight = (maxHeight ?: (screenHeight * 0.62f).coerceIn(180.dp, 460.dp)).coerceAtLeast(0.dp)
-    val requestedMaxHeightPx = with(density) { requestedMaxHeight.roundToPx() }
-    val windowHeightPx = LocalWindowInfo.current.containerSize.height.takeIf { it > 0 }
-        ?: with(density) { screenHeight.roundToPx() }
-    val topInsetPx = WindowInsets.safeDrawing.getTop(density)
-    val bottomInsetPx = maxOf(WindowInsets.safeDrawing.getBottom(density), WindowInsets.ime.getBottom(density))
-    val visibleBottomPx = (windowHeightPx - bottomInsetPx).coerceAtLeast(0)
-    val heightBudgetPx = remember(preferAbove, requestedMaxHeightPx, visibleBottomPx, topInsetPx, marginPx) {
-        mutableIntStateOf(minOf(requestedMaxHeightPx, (visibleBottomPx - topInsetPx - 2 * marginPx).coerceAtLeast(0)))
-    }
-    val provider = remember(preferAbove, alignEnd, matchAnchorWidth, gapPx, marginPx, requestedMaxHeightPx, visibleBottomPx, topInsetPx, heightBudgetPx) {
-        object : PopupPositionProvider {
-            override fun calculatePosition(
-                anchorBounds: IntRect,
-                windowSize: IntSize,
-                layoutDirection: LayoutDirection,
-                popupContentSize: IntSize,
-            ): IntOffset {
-                val autoEnd = !matchAnchorWidth && !alignEnd &&
-                    anchorBounds.width < (windowSize.width * 0.45f).roundToInt() &&
-                    ((anchorBounds.left + anchorBounds.right) / 2) > (windowSize.width / 2)
-                val desiredX = when {
-                    matchAnchorWidth -> anchorBounds.left
-                    alignEnd || autoEnd -> anchorBounds.right - popupContentSize.width
-                    else -> anchorBounds.left
-                }
-                val maxX = (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx)
-                val x = desiredX.coerceIn(marginPx, maxX)
-                val placement = popoverVerticalPlacement(
-                    anchorBounds = anchorBounds,
-                    // Popup's visible frame may already exclude the IME: intersect, never subtract twice.
-                    windowHeight = minOf(windowSize.height, visibleBottomPx),
-                    popupHeight = popupContentSize.height,
-                    maxHeight = requestedMaxHeightPx,
-                    preferAbove = preferAbove,
-                    marginPx = marginPx,
-                    gapPx = gapPx,
-                    topInsetPx = topInsetPx,
-                )
-                if (heightBudgetPx.intValue != placement.maxHeight) {
-                    heightBudgetPx.intValue = placement.maxHeight
-                }
-                return IntOffset(x, placement.y)
-            }
-        }
-    }
-    Popup(
-        popupPositionProvider = provider,
-        onDismissRequest = onDismissRequest,
-        properties = PopupProperties(focusable = true),
-    ) {
-        val resolvedMaxHeight = with(density) { heightBudgetPx.intValue.toDp() }
-        val maxScreenPopupWidth = (screenWidth - 32.dp).coerceAtLeast(1.dp)
-        val minScreenPopupWidth = minWidth.coerceAtMost(maxScreenPopupWidth)
-        val matchedDp = if (matchAnchorWidth && fallbackAnchorWidthPx > 0) {
-            with(density) { fallbackAnchorWidthPx.toDp() }.coerceIn(minScreenPopupWidth, maxScreenPopupWidth)
-        } else null
-        GaliaisAnchoredPopoverSurface(
-            minWidth = matchedDp ?: minScreenPopupWidth,
-            maxWidth = matchedDp ?: maxWidth.coerceIn(minScreenPopupWidth, maxScreenPopupWidth),
-            matchAnchorWidth = false,
-            shrinkWrapWidth = shrinkWrapWidth && matchedDp == null,
-            contentPadding = contentPadding,
-            maxScrollHeight = (resolvedMaxHeight - 8.dp).coerceAtLeast(1.dp),
-            inPopupWindow = true,
-            scrollContent = scrollContent,
-            content = content,
-        )
-    }
-}
-
-/** 统一规范悬浮菜单项：同心圆角（`D.menuRowShape`）、固定 18dp 图标对齐槽、按压态柔和底色与触觉反馈。 */
-@Composable
-fun GaliaisMenuRow(
-    title: String,
-    onClick: () -> Unit,
-    subtitle: String? = null,
-    icon: ImageVector? = null,
-    selected: Boolean = false,
-    danger: Boolean = false,
-    tintOverride: Color = Color.Unspecified,
-    enabled: Boolean = true,
-    trailing: @Composable (() -> Unit)? = null,
-) {
-    val g = G
-    val d = D
-    val haptics = rememberSolbraidHaptics()
-    val reducedMotion = LocalReducedMotion.current
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val rowShape = d.menuRowShape
-    val fg = when {
-        !enabled -> g.inkSubtle
-        tintOverride != Color.Unspecified -> tintOverride
-        danger -> g.danger
-        selected -> g.onAccentContainer
-        else -> g.ink
-    }
-    val selectedBg = g.accentContainer.copy(alpha = if (g.dark) 0.48f else 0.68f)
-    val pressedBg = if (danger) g.dangerTint.copy(alpha = if (g.dark) 0.65f else 0.72f) else g.surfaceSubtle.copy(alpha = if (g.dark) 0.80f else 0.88f)
-    val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
-    val bgState = animateColorAsState(
-        targetValue = when {
-            enabled && pressed -> pressedBg
-            selected -> selectedBg
-            else -> g.surfaceSubtle.copy(alpha = 0f)
-        },
-        animationSpec = tween(dur),
-        label = "menuRowBg",
-    )
-    val borderState = animateColorAsState(
-        targetValue = if (selected) g.accent.copy(alpha = if (g.dark) 0.34f else 0.24f) else g.accent.copy(alpha = 0f),
-        animationSpec = tween(dur),
-        label = "menuRowBorder",
-    )
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = SolControlSpec.MenuRowMinHeight)
-            .solAnimatedSurface(shape = rowShape, backgroundColor = bgState, borderColor = borderState, borderWidth = 0.75.dp)
-            .semantics { if (selected) this.selected = true }
-            .clickable(
-                enabled = enabled,
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Button,
-                onClick = {
-                    if (danger) haptics.reject() else haptics.clockTick()
-                    onClick()
-                },
-            )
-            .padding(horizontal = SolControlSpec.MenuRowHorizontalPadding, vertical = SolControlSpec.MenuRowVerticalPadding),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
-    ) {
-        if (icon != null) {
-            Box(Modifier.size(SolControlSpec.MenuIconSlotSize), contentAlignment = Alignment.Center) {
-                SolIcon(
-                    icon,
-                    contentDescription = null,
-                    tint = if (tintOverride != Color.Unspecified || danger || selected) fg else g.inkMuted,
-                    modifier = Modifier.size(SolControlSpec.MenuIconSize),
-                )
-            }
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                title,
-                style = SolTextRole.Body.style(),
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = fg,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!subtitle.isNullOrBlank()) {
-                Text(
-                    subtitle,
-                    style = SolTheme.typography.labelSmall,
-                    color = if (selected) fg else g.inkMuted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        if (trailing != null) {
-            trailing()
-        } else if (selected) {
-            SolIcon(GaliaisIcons.Check, contentDescription = null, tint = if (tintOverride != Color.Unspecified) fg else g.accent, modifier = Modifier.size(15.dp))
-        }
-    }
 }

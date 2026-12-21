@@ -1,20 +1,28 @@
+import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
-import {mkdirSync, watch as watchFileSync} from "node:fs";
+import {existsSync, mkdirSync, watch as watchFileSync} from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import {createHash, randomBytes, randomUUID} from "node:crypto";
-import {execFile, spawn} from "node:child_process";
+import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {createInterface} from "node:readline";
-import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "./plan-progress.mjs";
+import {adoptNativeTitleIntoRecord, applyIncomingSessionTitleUpdate, extractPromptTitlePreview, hasSettledSessionTitle, sanitizeSessionTitle, sessionTitle} from "./session-title-policy.mjs";
 import {agyModelOptions} from "./agent-model-options.mjs";
-import {agyFailureMessage, agyToolDetails, toolInputObject, toolOutputText} from "./tool-details.mjs";
-import {createAgentConfigStore, listAgyGrants, revokeAgyGrant} from "./agent-config.mjs";
+import {derivedToolDiffBlocks, toolInputEchoTexts, toolInputObject, toolOutputTextWithoutEchoTexts} from "./tool-details.mjs";
 import {
-  DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+  unifiedGatewayModelSpecs,
+  openCodeNativeModelEntry,
+  ompModelLines,
+  mergeOmpGatewayProvider,
+} from "./unified-gateway-models.mjs";
+import {createAgentConfigStore} from "./agent-config.mjs";
+import {
+  DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
   resolveControlBaseEngine,
   readAgentControlProfileSync,
+  readLaunchControlSync,
   computeAgentControlFingerprint,
   writeAgentControlProfile,
   resetAgentControlProfile,
@@ -26,7 +34,6 @@ import {
 } from "./agent-control.mjs";
 import {
   AcpDriver,
-  AcpStreamStallError,
   computeStallTimeoutMs,
   normalizeAcpMetaToolName,
   isAcpMetaToolName,
@@ -35,13 +42,6 @@ import {
   isSocketPermissionOrNetworkBlocked,
   isSoftNetworkReply,
   isSoftAgentErrorReply,
-  isAgySessionLostNotice,
-  isAgyMediaBudgetError,
-  isAgyQuotaNotice,
-  isAgyQuotaWords,
-  isAgyRetryNotice,
-  formatAgyErrorNotice,
-  agyPromptErrorDetail,
   isSyntheticInterruptMessageText,
   isSyntheticNonUserMessageText,
   isDuplicateErrorAgentText,
@@ -51,7 +51,6 @@ import {
   isRetryableAcpError,
   formatAcpNetworkReason,
   parseAgyInternalRetryLine,
-  extractStepUpdateDelta,
   deduplicateTimelineThoughts,
   DEFAULT_NETWORK_MAX_RETRIES,
   computeRetryDelayMs,
@@ -59,22 +58,22 @@ import {
   buildAcpEmbeddedContextBlocks,
   computeUnifiedDiff,
   buildPerStepUsageRecords,
-  acpStallClock,
   captureFileCheckpoint,
-  listFileCheckpoints,
-  revertFileCheckpoint,
 } from "./acp-driver.mjs";
+import {
+  createNetworkWaiterRegistry,
+  diagnoseAgyModelCatalogFailure,
+  formatWaitDurationZh,
+  waitRetryBackoffOrRecovery,
+} from "./network-recovery.mjs";
 import {CliBridgeDriver} from "./cli-bridge-driver.mjs";
-import {PiRpcDriver} from "./pi-rpc-driver.mjs";
+import {PiRpcDriver, preparePiGatewayAgentDir} from "./pi-rpc-driver.mjs";
 import {createDevToolsHub} from "./dev-tools-hub.mjs";
 import {createDebugHub} from "./debug-hub.mjs";
 import * as profileMgr from "./profile-manager.mjs";
-import * as distroOps from "./distro-ops.mjs";
-import * as ociPull from "./oci-pull.mjs";
 import {workspaceExec, workspaceSearch} from "./workspace-service.mjs";
 import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
-import {inspectProject, watchProjects, aggregateUsage, resolveResources} from "./super-maintenance.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
 import * as envSsh from "./env-ssh-hub.mjs";
 import {createComputerUseHub} from "./computer-use-hub.mjs";
@@ -83,46 +82,41 @@ import * as projectDeps from "./project-deps-hub.mjs";
 import * as usageLedger from "./usage-ledger.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
 import {persistSessionImages, promptWithSessionImages, profileSessionDirectory} from "./session-images.mjs";
-import {PluginKernel, startPluginControlServer} from "./plugin-kernel.mjs";
-import {LOCAL_ONLY_ACTIONS, saveScreenshotArtifact} from "./solbraid-ctl-client.mjs";
-import {registerBuiltinHostPlugins} from "./plugin-builtins.mjs";
+import {PluginKernel} from "./plugin-kernel.mjs";
+import {startPluginControlServer} from "./host-control-server.mjs";
+import {createSelfBuildService} from "./self-build-service.mjs";
+import {createStudioOverrideService} from "./studio-overrides.mjs";
+import {safeHttpsFetch} from "./plugin-broker.mjs";
+import {createPluginMarket} from "./plugin-market.mjs";
+import {MOBILE_HOST_REPLY_MS} from "./galiais-ctl-client.mjs";
+import {createMobileAutomation, registerBuiltinHostPlugins} from "./plugin-builtins.mjs";
+import {createColabCliBridge} from "./colab-cli-bridge.mjs";
 import {normalizeDownloadNetwork, saveDownloadNetwork, downloadEnvironment, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
 import {
-  readAntigravitySessionTelemetry,
-  readCodexSessionTelemetry,
-  readClaudeSessionTelemetry,
+  readOmpSessionContextUsage,
+  readOpenCodeSessionContextUsage,
   reconcileSessionTelemetryToLedger,
 } from "./session-telemetry.mjs";
 import {
   RemoteEndpointStore,
-  assertExecutableRemoteEndpoint,
   NativeRemoteControlDaemonManager,
-  testRemoteEndpoint,
-  probeAntigravityRemoteSsh,
   buildAntigravityRemoteSpawnSpec,
 } from "./native-remote-bridges.mjs";
 import {
-  discoverDesktopTargets,
-  parseRemoteQrPayload,
-} from "./remote-desktop-discovery.mjs";
-import {
-  searchAllEnginesHistory,
   buildSessionLink,
   buildShortSessionLink,
   extractSessionLinks,
   listCrossEngineSessions,
   readCrossEngineSession,
   listAntigravitySubagents,
-  resolveAntigravitySubagentByHint,
   readAntigravityNativeTranscript,
 } from "./history-search.mjs";
-import {reviewToolAction} from "./ai-reviewer.mjs";
-import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
+import {resolveHarnessCapabilities, pruneUnstartableMcpServers} from "./agent-capabilities.mjs";
+import {handleExtendedHubRpc, createHubAdaptiveController, closeSharedHubExtensions, stampTurnOrigin, markSessionCompacted, resetPromptInjectionState, prepareSessionPromptInjection, scheduleIdleMemoryDream, evaluateHubPreToolUse, buildPermissionDenyDecision, PreToolAction, createProcessStallGuard, getSharedSecurityEventLog} from "./hub-extensions.mjs";
 import {
   AccountPoolStore,
   inspectLiveAgentCredential,
   isQuotaSnapshotValidForAccount,
-  fetchAntigravityLiveQuota,
   fetchAntigravityLiveQuotaAsync,
   fetchAntigravitySubscriptionTier,
   normalizeAccountTier,
@@ -133,10 +127,37 @@ import {
   AGY_HIDDEN_OFFICIAL_MODELS,
   AGY_HIDDEN_PLUGIN_ID,
 } from "./agy-hidden-router.mjs";
+import {
+  getCachedAgyRawModels,
+  setCachedAgyRawModels,
+  missingNativeConversation,
+  updateConfigOptionValues,
+  thoughtConfigOption,
+  normalizeAcpConfigOptions,
+  modelsFromConfigOptions,
+  agyConcreteModelCoversEffort,
+  splitAgyModelEffort,
+  groupAgyModelsList,
+  resolveAgyConcreteModel,
+  writeAgyCustomSettings,
+  providerContextWindow,
+  inferModelContextWindow, resolveNormalizedTotalInput, agyConversationArgs,
+  createAgyStreamDriverClass, resolveAcpWireMode, effectiveSessionBypass, normalizeAgySessionMode, resolveSetModeTransition, extractAgyTurnUsage, computeAgyStepDelta, enrichAgyUsageUpdate,
+} from "./agy-stream-driver.mjs";
+import {installDaemonTelemetry} from "./credential-redactor.mjs";
+import {createOpsRpcDispatcher} from "./hub-rpc-ops.mjs";
+import {
+  signalInstaller,
+  stripAnsi,
+  parseOpenCodeConfigContent,
+  sessionCwdGuidance,
+  createHubCliInstallerAndAuth,
+} from "./hub-cli-installer.mjs";
 
 const execFileAsync = promisify(execFile);
 const HOME = process.env.HOME || "/home/agent";
-const agentConfigStore = createAgentConfigStore(HOME);
+installDaemonTelemetry("agent-hub", {home: HOME});
+const agentConfigStore = createAgentConfigStore(HOME, {loadClaudeManaged:extSync.loadMcpServersForClaude});
 const debugHub = createDebugHub({home: HOME});
 const computerUseHub = createComputerUseHub({
   home: HOME,
@@ -158,8 +179,17 @@ const EXTRA_BINS = [
 // 给 Antigravity 内置 prompt_cache_keep_alive 留足空闲窗口，避免 10 分钟过早休眠强杀导致服务端缓存冷重建
 const IDLE_HIBERNATE_MS = 30 * 60 * 1000;
 const MAXIMUM_FRAME = 8 * 1024 * 1024 - 1024;
-const SESSION_MUTATIONS = new Set(["sessions/prompt", "sessions/revertBefore", "sessions/delete", "sessions/rename", "sessions/setModel", "sessions/setMode", "sessions/setConfigOption", "sessions/setProvider"]);
+const SESSION_MUTATIONS = new Set(["sessions/prompt", "sessions/revertBefore", "sessions/delete", "sessions/rename", "sessions/setModel", "sessions/setMode", "sessions/setBypass", "sessions/setConfigOption", "sessions/setProvider"]);
 const NPM_PACKAGE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._~^+*-]+)?$/;
+
+// npm uninstall matches a pinned spec against installed versions and silently
+// reports "up to date" when it does not match, leaving the package and its
+// binaries behind. Uninstall must always target the bare package name.
+function npmPackageName(spec) {
+  const raw = String(spec || "").trim();
+  const at = raw.indexOf("@", raw.startsWith("@") ? 1 : 0);
+  return at > 0 ? raw.slice(0, at) : raw;
+}
 
 if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("Agent Hub must not run as root");
 
@@ -223,6 +253,7 @@ const sessions = new Map();        // `${agentId}:${sessionId}` -> session state
 const busySessions = new Map();
 const preparingPrompts = new Map();
 const activeTurns = new Map();
+const completedHumanSessionsSinceDream = new Set();
 const pluginDriverAborts = new Map(); // `${agentId}:${sessionId}` -> AbortController
 let packageOperation = null;
 const installationFailures = new Map();
@@ -242,12 +273,17 @@ function output(packet) {
 }
 
 function notify(method, params) {
-  output({method, params});
+  try {
+    output({method, params});
+  } catch (err) {
+    console.error(`[agent-hub] notify(${method}) skipped: ${err?.message || err}`);
+  }
 }
 
-function defaultClientTimeoutMs(method) {
+function defaultClientTimeoutMs(method, params) {
+  if (method === "mobileUse/execute" && params?.action === "host") return MOBILE_HOST_REPLY_MS;
   const m = String(method || "");
-  if (m === "toolchains/aptExec" || m === "selfBuild/installApk") return 10 * 60 * 1000;
+  if (m === "browser/execute") return 65 * 1000; if (m === "toolchains/aptExec" || m === "selfBuild/installApk") return 10 * 60 * 1000;
   // 跨 Agent 委派子任务不设固定墙钟上限（0），生命周期由子任务完成、父会话取消/删除或连接关闭自然控制。
   if (m === "agent/delegate" || m.includes("delegate")) return 0;
   if (m.includes("permission") || m.includes("approve") || m.includes("elicitation") || m.includes("dialog")) {
@@ -256,7 +292,7 @@ function defaultClientTimeoutMs(method) {
   return 90 * 1000;
 }
 
-function askClient(method, params, timeoutMs = defaultClientTimeoutMs(method)) {
+function askClient(method, params, timeoutMs = defaultClientTimeoutMs(method, params)) {
   if (pendingClientReqs.size >= 64) throw new Error("待处理审批过多，请先处理已有请求");
   const id = `hub-${++reverseSeq}`;
   return new Promise((resolve, reject) => {
@@ -319,6 +355,18 @@ function isPiCloneId(id) {
   return typeof id === "string" && id !== "pi" && /^pi_[a-z0-9_-]+$/i.test(id);
 }
 
+function isOpenCodeCloneId(id) {
+  return typeof id === "string" && id !== "opencode2" && /^oc_[a-z0-9_-]+$/i.test(id);
+}
+
+function isOmpCloneId(id) {
+  return typeof id === "string" && id !== "omp" && /^omp_[a-z0-9_-]+$/i.test(id);
+}
+
+function isAnyCloneId(id) {
+  return isAgyCloneId(id) || isPiCloneId(id) || isOpenCodeCloneId(id) || isOmpCloneId(id);
+}
+
 function isPiEngine(idOrManifest) {
   if (!idOrManifest) return false;
   if (typeof idOrManifest === "string") {
@@ -331,6 +379,34 @@ function isPiEngine(idOrManifest) {
     || idOrManifest.baseEngineId === "pi"
     || idOrManifest.protocol === "pi-rpc"
     || isPiCloneId(idOrManifest.id);
+}
+
+function isOpenCodeEngine(idOrManifest) {
+  if (!idOrManifest) return false;
+  if (typeof idOrManifest === "string") {
+    return idOrManifest === "opencode2"
+      || isOpenCodeCloneId(idOrManifest)
+      || manifests.get(idOrManifest)?.baseEngineId === "opencode2";
+  }
+  return idOrManifest.id === "opencode2"
+    || idOrManifest.baseEngineId === "opencode2"
+    || isOpenCodeCloneId(idOrManifest.id);
+}
+
+function isOmpEngine(idOrManifest) {
+  if (!idOrManifest) return false;
+  if (typeof idOrManifest === "string") {
+    return idOrManifest === "omp"
+      || isOmpCloneId(idOrManifest)
+      || manifests.get(idOrManifest)?.baseEngineId === "omp";
+  }
+  return idOrManifest.id === "omp"
+    || idOrManifest.baseEngineId === "omp"
+    || isOmpCloneId(idOrManifest.id);
+}
+
+function isUnifiedGatewayEngine(idOrManifest) {
+  return isOpenCodeEngine(idOrManifest) || isOmpEngine(idOrManifest);
 }
 
 function isAgyEngine(idOrManifest) {
@@ -346,14 +422,14 @@ function isAgyEngine(idOrManifest) {
 }
 
 function sessionsDirForAgent(agentId) {
-  if (agentId === "antigravity" || isAgyCloneId(agentId) || isPiCloneId(agentId) || manifests.get(agentId)?.profileId) {
+  if (agentId === "antigravity" || isAnyCloneId(agentId) || manifests.get(agentId)?.profileId) {
     return profileSessionDirectory(profileMgr.resolveProfilePaths(agentId, {baseHome: HOME}));
   }
   return path.join(SESSIONS_ROOT, agentId);
 }
 
 function homeForAgent(agentId) {
-  if (agentId && (isAgyCloneId(agentId) || isPiCloneId(agentId) || manifests.get(agentId)?.profileId)) {
+  if (agentId && (isAnyCloneId(agentId) || manifests.get(agentId)?.profileId)) {
     return profileMgr.resolveProfilePaths(agentId, {baseHome: HOME}).home;
   }
   return HOME;
@@ -363,7 +439,7 @@ function piAgentDirForAgent(agentId) {
   if (agentId && (isPiCloneId(agentId) || manifests.get(agentId)?.profileId)) {
     return profileMgr.resolveProfilePaths(agentId, {baseHome: HOME}).piAgentDir;
   }
-  return path.join(HOME, ".pi", "agent");
+  return piAgentDirectory();
 }
 
 function geminiDirForAgent(agentId) {
@@ -392,15 +468,29 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
       if (typeof k === "string" && typeof v === "string") env[k] = expandHome(v);
     }
   }
-  const isClone = Boolean(manifest?.id && (isAgyCloneId(manifest.id) || isPiCloneId(manifest.id) || manifest?.profileId));
+  const isClone = Boolean(manifest?.id && (isAnyCloneId(manifest.id) || manifest?.profileId));
   if (isClone) {
+    const inferredBase = manifest.baseEngineId
+      || (isPiCloneId(manifest.id) ? "pi"
+        : isOpenCodeCloneId(manifest.id) ? "opencode2"
+          : isOmpCloneId(manifest.id) ? "omp"
+            : "antigravity");
     const pEnv = profileMgr.buildProfileEnv(
-      manifest.baseEngineId || (isPiCloneId(manifest.id) ? "pi" : "antigravity"),
+      inferredBase,
       manifest.id,
       manifest?.profileExtraEnv || {},
       {baseHome: HOME},
     );
     Object.assign(env, pEnv);
+    if (inferredBase === "omp" && !manifest?.profileExtraEnv?.PI_CODING_AGENT_DIR) {
+      delete env.PI_CODING_AGENT_DIR;
+    }
+  } else if (isOmpEngine(manifest)) {
+    // Prevent a Pi-targeted PI_CODING_AGENT_DIR (e.g. ~/.pi/agent) from hijacking OMP's own ~/.omp/agent store.
+    const piDir = String(env.PI_CODING_AGENT_DIR || "").trim();
+    if (piDir && /(?:^|\/)\.pi(?:\/|$)/.test(piDir)) {
+      delete env.PI_CODING_AGENT_DIR;
+    }
   }
   const agyFamily = isAgyEngine(manifest);
   // 将 GALIAIS 本地多协议回环网关注入到支持环境变量的第三方 CLI（API Key 不落盘）
@@ -443,7 +533,7 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
     env.GEMINI_API_KEY = extraApiKey.trim();
     delete env.GOOGLE_API_KEY;
   }
-  const ctrl = manifest?.id ? readAgentControlProfileSync(manifest.id, {home: HOME}) : null;
+  const ctrl = manifest?.id ? readLaunchControlSync(manifest.id, {home: HOME}) : null;
   if (ctrl?.enabled) {
     if (agyFamily) {
       const inj = ctrl.injections || {};
@@ -524,8 +614,6 @@ function updateInstallProgress(id, phase, step) {
 }
 
 const SAFE_AGENT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
-// APK 内置的 CLI：卸载语义为“撤销用户安装的版本，回到内置版本”。
-const BUILTIN_CLI_IDS = ["codex", "claude", "antigravity"];
 
 function validateAgentId(agentId) {
   if (typeof agentId !== "string" || !SAFE_AGENT_ID_RE.test(agentId) || agentId.includes("..")) {
@@ -581,7 +669,7 @@ function compactRecordDiffsInPlace(record) {
 async function pruneAgyLogs(logDir, keepLatest = 20) {
   try {
     const names = await fs.readdir(logDir);
-    const candidates = names.filter(n => n.endsWith(".log") && /^(?:solbraid-acp-|acp-server-|acp-login-|cli-)/.test(n));
+    const candidates = names.filter(n => n.endsWith(".log") && /^(?:galiais-acp-|acp-server-|acp-login-|cli-)/.test(n));
     if (candidates.length <= keepLatest) return;
     const activeFiles = new Set([...drivers.values()].map(d => d?._agyLogFile).filter(Boolean));
     const stats = await Promise.all(candidates.map(async name => {
@@ -708,27 +796,6 @@ function cleanInstallOutput(value) {
   return redactNetworkText(value);
 }
 
-const INTERNAL_BRIDGE_TITLE_RE = /^\[以下为此会话此前的对话上下文/;
-
-function sanitizeSessionTitle(raw) {
-  if (typeof raw !== "string") return "";
-  let clean = raw.trim();
-  if (!clean || INTERNAL_BRIDGE_TITLE_RE.test(clean)) return "";
-  // 修复原生 agy acp session/list 按 60 字节截断中文产生 UTF-8 替换符 U+FFFD 的乱码尾巴
-  clean = clean.replace(/\uFFFD+(\.{3}|…)?$/, (_, dots) => (dots ? "…" : "")).replace(/\uFFFD+/g, "").trim();
-  if (!clean || INTERNAL_BRIDGE_TITLE_RE.test(clean)) return "";
-  return clean.slice(0, 120);
-}
-
-function sessionTitle(record) {
-  const saved = sanitizeSessionTitle(record.title);
-  const title = record.parentKind === "fork" ? saved.replace(/(?:（分支）| · 分支)$/, "").trimEnd() : saved;
-  return (record.parentKind === "fork" && title === "分支会话" ? "" : title)
-    || sanitizeSessionTitle(record.nativeTitle)
-    || sanitizeSessionTitle(record.firstPromptPreview)
-    || "新会话";
-}
-
 function nativeTitleOf(item) {
   for (const value of [item?.title, item?.name]) {
     const clean = sanitizeSessionTitle(value);
@@ -750,11 +817,8 @@ async function* nativeSessions(driver, cwd) {
 }
 
 async function adoptNativeTitle(agentId, localId, remoteId, name) {
-  const cleanName = sanitizeSessionTitle(name);
-  if (!cleanName) return;
   const record = await loadStoredSession(agentId, localId);
-  if (!record || record.remoteSessionId !== remoteId || sanitizeSessionTitle(record.title) || record.nativeTitle === cleanName) return;
-  record.nativeTitle = cleanName;
+  if (!adoptNativeTitleIntoRecord(record, remoteId, name)) return;
   await saveSession(record);
   if (!deletedSessions.has(`${agentId}:${localId}`))
     notify("agent/event", {agentId, sessionId: localId, kind: "session-title", title: sessionTitle(record)});
@@ -764,7 +828,7 @@ const pendingTitleReads = new Set();
 
 function refreshNativeTitle(record, manifest) {
   const {id, agentId, remoteSessionId, cwd} = record;
-  if (!isAgyEngine(agentId) || !manifest || !remoteSessionId || record.title || record.nativeTitle || pendingTitleReads.has(id)) return;
+  if (!isAgyEngine(agentId) || record.launchOpts?.remoteEndpointId || !manifest || !remoteSessionId || hasSettledSessionTitle(record) || pendingTitleReads.has(id)) return;
   pendingTitleReads.add(id);
   const lookupId = `__title_${id}`;
   void (async () => {
@@ -778,211 +842,6 @@ function refreshNativeTitle(record, manifest) {
     }
   })().catch(error => console.error("读取 Antigravity 会话标题失败", error.code || error.name))
     .finally(() => { pendingTitleReads.delete(id); stopSessionDriver(`${agentId}:${lookupId}`); });
-}
-
-class InstallCancelledError extends Error {
-  constructor() { super("已取消安装"); }
-}
-
-function checkInstallActive(operation) {
-  if (!operation || operation !== packageOperation || closing || operation.cancelled) throw new InstallCancelledError();
-}
-
-function signalInstaller(child, signal) {
-  if (!child?.pid) return;
-  try {
-    if (process.platform === "win32") child.kill(signal);
-    else process.kill(-child.pid, signal);
-  } catch (error) { if (error.code !== "ESRCH") throw error; }
-}
-
-async function runInstallCommand(manifest, command, args, extraEnv = {}, config = networkConfig) {
-  const operation = packageOperation;
-  checkInstallActive(operation);
-  const remaining = operation.deadline - Date.now();
-  if (remaining <= 0) throw new Error("安装超时，请检查网络后重试");
-  const child = spawn(command, args, {cwd:HOME, env:{...baseEnv(manifest, null, config), ...extraEnv},
-    detached:process.platform !== "win32", stdio:["ignore", "pipe", "pipe"]});
-  operation.child = child;
-  let stderr = "", stdout = "", timedOut = false, spawnError = null, forcedStop;
-  const readers = [child.stdout, child.stderr].map((stream, index) => {
-    const reader = createInterface({input:stream, crlfDelay:Infinity});
-    reader.on("line", raw => {
-      const line = cleanInstallOutput(raw).slice(0, 500);
-      if (index === 1) stderr = (stderr + line + "\n").slice(-3000);
-      else stdout = (stdout + line + "\n").slice(-3000);
-      notify("agents/installLog", {agentId:manifest.id, line, done:false});
-    });
-    return reader;
-  });
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    signalInstaller(child, "SIGTERM");
-    forcedStop = setTimeout(() => signalInstaller(child, "SIGKILL"), 4000);
-  }, remaining);
-  try {
-    const exit = await new Promise(resolve => {
-      child.once("error", error => { spawnError = error; });
-      // 安装器已退出时清理其后台子进程，防止它们占住管道使 close 永不返回。
-      child.once("exit", () => signalInstaller(child, "SIGKILL"));
-      child.once("close", (code, signal) => resolve({code, signal}));
-    });
-    checkInstallActive(operation);
-    if (timedOut) throw new Error("安装超时，安装进程已停止。建议在「运行环境」配置镜像或代理后重试");
-    if (spawnError) throw new Error(`无法启动安装命令 ${command}：${spawnError.message}`, {cause:spawnError});
-    if (exit.code !== 0) throw new Error(`安装命令失败 · ${exit.signal || "退出码 " + exit.code}：${(stderr || stdout).trim() || "没有错误输出"}`);
-  } finally {
-    clearTimeout(timeout); clearTimeout(forcedStop);
-    readers.forEach(reader => reader.close());
-    if (operation.child === child) operation.child = null;
-  }
-}
-
-async function runInstall(manifest) {
-  const id = manifest.id;
-  const operation = packageOperation;
-  const config = networkConfig;
-  installationFailures.delete(id);
-  let status = null;
-  let curlHome = null;
-  try {
-    checkInstallActive(operation);
-    updateInstallProgress(id, "preparing", 1);
-    const spec = manifest.install || {};
-    const strategy = spec.strategy || "custom";
-    const required = spec.requiredCommands ?? [];
-    if (!Array.isArray(required) || required.length > 16 || required.some(name => typeof name !== "string" || !/^[a-zA-Z0-9._+-]{1,80}$/.test(name))) throw new Error("安装依赖清单无效");
-    for (const name of [...new Set([...required, ...(strategy === "npm" ? ["node", "npm"] : ["bash"])])]) {
-      const binary = await resolveBinary({launch:{...manifest.launch, command:name}, install:{}});
-      checkInstallActive(operation);
-      if (!binary) throw new Error(`运行环境缺少安装依赖：${name}。请更新应用并重新启动运行环境`);
-    }
-    await fs.mkdir(path.join(HOME, ".local", "bin"), {recursive:true});
-    await fs.mkdir(NPM_PREFIX, {recursive:true});
-    await fs.mkdir(NPM_CACHE, {recursive:true});
-    curlHome = await prepareInstallCurlHome(config);
-    const extraEnv = {NPM_CONFIG_CACHE: NPM_CACHE, ...(curlHome ? {CURL_HOME: curlHome} : {})};
-    let command, args, preview;
-    if (strategy === "npm") {
-      const pkg = String(spec.package || "").trim();
-      if (!NPM_PACKAGE.test(pkg)) throw new Error("无效的 npm 包名或版本");
-      const npmBin = await resolveBinary({launch:{...manifest.launch, command:"npm"}, install:{}});
-      command = npmBin || "npm";
-      args = [
-        "install",
-        "--prefix", NPM_PREFIX,
-        "--global",
-        ...(spec.ignoreScripts === true || isPiEngine(manifest) ? ["--ignore-scripts"] : []),
-        "--no-audit",
-        "--no-fund",
-        "--prefer-offline",
-        "--loglevel=http",
-        "--fetch-retries=5",
-        "--fetch-retry-mintimeout=3000",
-        "--fetch-retry-maxtimeout=20000",
-      ];
-      if (config.npmRegistry) args.push("--registry", config.npmRegistry);
-      args.push("--", pkg);
-      preview = `npm install --prefix "${NPM_PREFIX}" -g ${config.npmRegistry ? `--registry=${config.npmRegistry} ` : ""}${pkg}`;
-    } else if (strategy === "script" || strategy === "custom") {
-      preview = String(spec.command || "").trim();
-      if (!preview) throw new Error("缺少安装命令");
-      command = "/bin/bash";
-      args = ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", preview];
-    } else throw new Error(`不支持的安装方式：${strategy}`);
-    const netSummary = [
-      `npm=${config.npmRegistry || "沿用原配置"}`,
-      config.proxyMode === "none" ? "代理=禁用" : config.proxyMode === "manual" ? "代理=手动" : "代理=跟随环境",
-      config.preferIpv4 ? "IPv4 兼容模式" : "自动选择 IP 协议",
-    ].filter(Boolean).join(" · ");
-    notify("agents/installLog", {agentId:id, line:cleanInstallOutput(`[下载网络] ${netSummary}`), done:false});
-    notify("agents/installLog", {agentId:id, line:"$ " + cleanInstallOutput(preview), done:false});
-    updateInstallProgress(id, "installing", 2);
-    await runInstallCommand(manifest, command, args, extraEnv, config);
-    updateInstallProgress(id, "verifying", 3);
-    status = await probeAgent(manifest);
-    checkInstallActive(operation);
-    if (!status.installed) throw new Error("安装程序已退出，但未找到 Agent 可执行文件，请检查安装日志和可执行文件路径");
-    if (status.error) throw new Error(status.error);
-    updateInstallProgress(id, "completed", 3);
-    status.installing = false;
-    status.installation = installationStates.get(id);
-    notify("agents/installLog", {agentId:id, line:`安装完成：${status.version}`, done:true, ok:true, status});
-    return status;
-  } catch (error) {
-    if (error instanceof InstallCancelledError) {
-      updateInstallProgress(id, "cancelled", installationStates.get(id)?.step ?? 1);
-      if (status) { status.installing = false; status.installError = null; status.installation = installationStates.get(id); }
-      notify("agents/installLog", {agentId:id, line:"已取消安装", done:true, ok:false, cancelled:true, status});
-      return {id, ...status, installing:false, cancelled:true, installation:installationStates.get(id)};
-    }
-    const message = cleanInstallOutput(error.message).slice(-3500);
-    installationFailures.set(id, message);
-    updateInstallProgress(id, "failed", installationStates.get(id)?.step ?? 1);
-    if (status) { status.installing = false; status.installError = message; status.installation = installationStates.get(id); }
-    notify("agents/installLog", {agentId:id, line:message, done:true, ok:false, status});
-    throw new Error(message, {cause:error});
-  } finally {
-    if (curlHome) await fs.rm(curlHome, {recursive:true, force:true});
-  }
-}
-
-async function probeEndpointWithCurl(url, config, headOnly = false) {
-  const started = Date.now();
-  const curlBin = await resolveBinary({launch: {command: "curl"}, install: {}});
-  if (!curlBin) return {ok: false, ms: 0, error: "缺少 curl"};
-  try {
-    const args = ["-fsSL", ...(headOnly ? ["-I"] : []), ...(config.preferIpv4 ? ["--ipv4"] : []),
-      ...(config.proxyUrl || config.proxyMode === "none" ? ["--proxy", config.proxyUrl] : []),
-      "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "12", "--", url];
-    const {stdout} = await execFileAsync(
-      curlBin,
-      args,
-      {timeout: 15_000, env: baseEnv(null, null, config)},
-    );
-    const code = Number(String(stdout || "").trim()) || 0;
-    return {ok: code >= 200 && code < 400, ms: Date.now() - started, statusCode: code};
-  } catch (err) {
-    return {ok: false, ms: Date.now() - started, error: cleanInstallOutput(err.stderr || err.message || "连接失败").slice(0, 160)};
-  }
-}
-
-async function runUninstall(manifest) {
-  const id = manifest.id;
-  stopDriver(id);
-  const spec = manifest.install || {};
-  if (spec.strategy === "npm") {
-    if (!NPM_PACKAGE.test(spec.package || "")) throw new Error("无效的 npm 包名");
-    const npmBin = await resolveBinary({launch:{...manifest.launch, command:"npm"}, install:{}});
-    await runInstallCommand(manifest, npmBin || "npm", ["uninstall", "--prefix", NPM_PREFIX, "--global", "--", spec.package]);
-  }
-  const allowedPrefixes = [
-    path.join(HOME, ".local", "bin"),
-    path.join(HOME, ".galiais"),
-    path.join(HOME, ".gemini"),
-    path.join(HOME, ".config"),
-    path.join(HOME, ".opencode"),
-    path.join(HOME, ".cache"),
-  ];
-  const targets = Array.isArray(spec.uninstallPaths) ? spec.uninstallPaths : [];
-  for (const raw of targets) {
-    const full = path.resolve(expandHome(String(raw)));
-    const safe = allowedPrefixes.some(p => full.startsWith(p + "/"));
-    const shared = ["npm-global", "agent-sessions", "mux", "vm"].map(name => path.join(HOME, ".galiais", name));
-    if (!safe || shared.includes(full)) throw new Error("拒绝卸载共享目录或工作区：" + full);
-    const entry = await fs.lstat(full).catch(error => { if (error.code !== "ENOENT") throw error; return null; });
-    if (!entry) continue;
-    const parent = await fs.realpath(path.dirname(full));
-    if (!allowedPrefixes.some(prefix => parent === prefix || parent.startsWith(prefix + "/"))) {
-      throw new Error("卸载目录的父路径越界，未删除：" + full);
-    }
-    await fs.rm(full, {recursive: true, force: true});
-  }
-  const status = await probeAgent(manifest);
-  if (status.installed) throw new Error("卸载后仍能找到 Agent，请检查清单中的卸载路径");
-  installationFailures.delete(id);
-  installationStates.delete(id);
-  return {...status, installing:false, installError:null, installation:null};
 }
 
 function stopDriver(agentId) {
@@ -1004,357 +863,54 @@ function stopSessionDriver(key) {
   }
 }
 
-const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))/g;
-function stripAnsi(text) { return String(text || "").replace(ANSI_RE, "").replace(/\r/g, ""); }
-
-async function resolveAuthCommand(agentId, manifest, mode = "oauth") {
-  if (agentId === "claude") {
-    const inst = await resolveCliInstallation("claude");
-    const bin = "'" + inst.binary.replace(/'/g, "'\\''") + "'";
-    return mode === "setup-token" ? `${bin} setup-token` : `${bin} auth login`;
-  }
-  if (isAgyEngine(agentId)) {
-    const inst = await resolveCliInstallation("antigravity");
-    const bin = "'" + inst.binary.replace(/'/g, "'\\''") + "'";
-    return `${bin} acp --login`;
-  }
-  if (agentId === "codex") {
-    const inst = await resolveCliInstallation("codex");
-    const bin = "'" + inst.binary.replace(/'/g, "'\\''") + "'";
-    return mode === "device" ? `${bin} login --device-auth` : `${bin} login`;
-  }
-  const cmd = String(manifest?.launch?.authLoginCommand || "").trim();
-  if (!cmd) throw new Error(`${manifest?.name || agentId} 未配置交互登录命令`);
-  return cmd;
-}
-
-async function startAuth(manifest, mode = "oauth") {
-  const id = manifest.id;
-  stopAuth(id);
-  const cmd = await resolveAuthCommand(id, manifest, mode);
-  // 创建临时 $BROWSER / xdg-open 拦截脚本，确保无头环境下可靠捕获 OAuth 授权链接。
-  const shimDir = await fs.mkdtemp("/tmp/solbraid-auth-");
-  const shimPath = path.join(shimDir, "xdg-open");
-  const shimScript = "#!/bin/sh\nprintf '\\nSOLBRAID_AUTH_URL:%s\\n' \"$1\"\nexit 0\n";
-  await fs.writeFile(shimPath, shimScript, {mode: 0o700});
-
-  const env = {
-    ...baseEnv(manifest, null),
-    TERM: "xterm-256color",
-    BROWSER: shimPath,
-    XDG_OPEN: shimPath,
-    PATH: `${shimDir}:${baseEnv(manifest, null).PATH || ""}`,
-  };
-  delete env.NO_COLOR;
-
-  // 通过真实 PTY（script）启动交互式 OAuth 流程并开放 stdin，支持粘贴 OOB 授权码与按键确认。
-  const child = spawn("/usr/bin/script", ["-q", "-e", "-f", "-c", cmd, "/dev/null"], {
-    cwd: HOME,
-    env,
-    detached: process.platform !== "win32",
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  authProcs.set(id, {child, shimDir});
-
-  const urlRe = /https:\/\/[^\s"'<>)\]]+/g;
-  const codeRe = /\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/;
-  const inputPromptRe = /(paste\s+the\s+authorization\s+code|enter\s+(?:the\s+)?(?:code|token)|authorization\s+code|callback\s+url|press\s+enter|y\/n)/i;
-
-  let lineBuf = "";
-  const emitLine = (rawLine) => {
-    const clean = stripAnsi(rawLine).trim();
-    if (!clean) return;
-    let url = null;
-    if (clean.startsWith("SOLBRAID_AUTH_URL:")) {
-      url = clean.slice("SOLBRAID_AUTH_URL:".length).trim();
-      notify("agents/authEvent", {agentId: id, line: `已捕获授权链接：${url}`, url, deviceCode: null, needsInput: false, done: false});
-      return;
-    }
-    const urls = clean.match(urlRe) || [];
-    if (urls.length) url = urls[0].replace(/[.,;]+$/, "");
-    const codeMatch = codeRe.exec(clean);
-    const deviceCode = codeMatch ? codeMatch[1] : null;
-    const needsInput = inputPromptRe.test(clean);
-    notify("agents/authEvent", {
-      agentId: id,
-      line: clean.slice(0, 600),
-      url,
-      deviceCode,
-      needsInput,
-      done: false,
-    });
-  };
-
-  const handleChunk = chunk => {
-    lineBuf += chunk.toString("utf8");
-    const parts = lineBuf.split(/\r?\n/);
-    lineBuf = parts.pop() || "";
-    for (const p of parts) emitLine(p);
-    // 无换行的交互提示（如 "Paste the authorization code below: "）立即通知前端弹出输入框。
-    const pendingClean = stripAnsi(lineBuf).trim();
-    if (pendingClean && (inputPromptRe.test(pendingClean) || pendingClean.startsWith("SOLBRAID_AUTH_URL:"))) {
-      emitLine(pendingClean);
-      lineBuf = "";
-    }
-  };
-  child.stdout.on("data", handleChunk);
-  child.stderr.on("data", handleChunk);
-
-  const cleanupShim = () => fs.rm(shimDir, {recursive: true, force: true}).catch(() => {});
-  child.once("error", error => {
-    if (authProcs.get(id)?.child === child) authProcs.delete(id);
-    void cleanupShim();
-    notify("agents/authEvent", {agentId: id, line: `无法启动登录：${error.message}`, url: null, done: true, ok: false});
-  });
-  child.once("exit", code => {
-    if (lineBuf.trim()) emitLine(lineBuf);
-    if (authProcs.get(id)?.child !== child) { void cleanupShim(); return; }
-    authProcs.delete(id);
-    void cleanupShim();
-    if (code === 0) {
-      stopDriver(id);
-      if (id === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
-      let activeKey = null;
-      if (["antigravity", "claude", "codex"].includes(id)) {
-        try {
-          const cur = accountPoolStore.reconcileAgent(id);
-          if (cur?.pendingSwitch) {
-            const done = accountPoolStore.completeAdd(id);
-            activeKey = done?.key || done?.pool?.activeKey || cur.activeKey || null;
-          } else {
-            activeKey = cur?.activeKey || null;
-          }
-        } catch {}
-        void syncOfficialSessionsAfterAccountChange(id, {activeKey, reason: "auth_complete"}).catch(() => {});
-      } else {
-        notify("accounts/changed", {agentId: id, activeKey, t: Date.now()});
-      }
-    }
-    notify("agents/authEvent", {agentId: id, line: code === 0 ? "登录授权已完成" : `登录进程已结束 · 退出码 ${code}`, url: null, done: true, ok: code === 0});
-  });
-  return {started: true};
-}
-
-function writeAuthInput(agentId, text) {
-  const entry = authProcs.get(agentId);
-  if (!entry?.child?.stdin?.writable) throw new Error("当前没有进行中的交互登录进程");
-  const clean = String(text ?? "").replace(/\r?\n$/, "");
-  entry.child.stdin.write(clean + "\n");
-  return {ok: true};
-}
-
-function stopAuth(agentId) {
-  const entry = authProcs.get(agentId);
-  if (entry) {
-    authProcs.delete(agentId);
-    const child = entry.child;
-    const send = sig => {
-      try {
-        if (process.platform !== "win32" && child?.pid) process.kill(-child.pid, sig);
-        else if (child && child.exitCode === null && child.signalCode === null) child.kill(sig);
-      } catch {}
-    };
-    send("SIGTERM");
-    setTimeout(() => send("SIGKILL"), 2500).unref?.();
-    if (entry.shimDir) fs.rm(entry.shimDir, {recursive: true, force: true}).catch(() => {});
-  }
-}
-
-async function queryAuthStatus(agentId) {
-  const env = baseEnv(manifests.get(agentId) || null, null);
-  if (agentId === "claude") {
-    const inst = await resolveCliInstallation("claude");
-    let loggedIn = false, authMethod = "none", email = null, subscriptionType = null, orgName = null, raw = "";
-    try {
-      const {stdout, stderr} = await execFileAsync(inst.binary, ["auth", "status"], {timeout: 12_000, env});
-      raw = stripAnsi((stdout || "") + "\n" + (stderr || "")).trim();
-      try {
-        const j = JSON.parse(stdout.trim());
-        loggedIn = Boolean(j.loggedIn ?? j.authenticated);
-        authMethod = j.authMethod || (loggedIn ? "oauth" : "none");
-        email = j.email || j.account?.email || null;
-        subscriptionType = j.subscriptionType || j.plan || null;
-        orgName = j.orgName || j.organizationName || null;
-      } catch {
-        loggedIn = /logged\s*in|authenticated|claude\.ai/i.test(raw) && !/not\s+logged\s+in/i.test(raw);
-        const mailMatch = raw.match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/);
-        if (mailMatch) email = mailMatch[0];
-        if (/oauth|claude\.ai|subscription|pro|max|team|enterprise/i.test(raw)) authMethod = "claude.ai";
-        else if (/api\s*key/i.test(raw)) authMethod = "apiKey";
-      }
-    } catch (err) {
-      raw = stripAnsi(err.stdout || err.stderr || err.message || "").trim();
-      // 某些版本的 claude auth status 在未登录时返回非 0 退出码
-      try {
-        const j = JSON.parse(String(err.stdout || "").trim());
-        loggedIn = Boolean(j.loggedIn);
-        authMethod = j.authMethod || "none";
-        email = j.email || null;
-        subscriptionType = j.subscriptionType || null;
-      } catch {}
-    }
-    if (!loggedIn) {
-      const credPath = path.join(HOME, ".claude", ".credentials.json");
-      const cred = await fs.readFile(credPath, "utf8").then(JSON.parse).catch(() => null);
-      if (cred?.claudeAiOauth?.accessToken) {
-        loggedIn = true;
-        authMethod = "claude.ai";
-        subscriptionType = subscriptionType || cred.claudeAiOauth.subscriptionType || null;
-      }
-    }
-    if (loggedIn && subscriptionType) {
-      const normalizedTier = normalizeAccountTier("claude", subscriptionType) || subscriptionType;
-      subscriptionType = normalizedTier;
-      try {
-        const live = inspectLiveAgentCredential("claude", HOME);
-        if (live.exists) accountPoolStore.updateAccountTier("claude", normalizedTier, null, {expectedCredHash: live.credHash});
-      } catch {}
-    }
-    return {agentId, loggedIn, authMethod, email, subscriptionType, orgName, raw: raw.slice(0, 600)};
-  }
-  if (isAgyEngine(agentId)) {
-    const agentHome = homeForAgent(agentId);
-    const agySettingsPath = path.join(agentHome, ".gemini", "antigravity-cli", "settings.json");
-    const agySettings = await fs.readFile(agySettingsPath, "utf8").then(JSON.parse).catch(() => ({}));
-    const liveCred = inspectLiveAgentCredential("antigravity", agentHome);
-    const oauthFiles = [
-      path.join(agentHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-      path.join(agentHome, ".gemini", "jetski-standalone-oauth-token"),
-      path.join(agentHome, ".gemini", "antigravity", "oauth_creds.json"),
-      path.join(agentHome, ".gemini", "oauth_creds.json"),
-      path.join(agentHome, ".config", "antigravity", "auth.json"),
-      path.join(agentHome, ".gemini", "antigravity-cli", "auth.json"),
-    ];
-    let hasOauthFile = Boolean(liveCred.exists);
-    let email = liveCred.email || agySettings?.email || agySettings?.account?.email || null;
-    if (!hasOauthFile || !email) {
-      for (const f of oauthFiles) {
-        const st = await fs.stat(f).catch(() => null);
-        if (!st || !st.isFile() || st.size === 0) continue;
-        hasOauthFile = true;
-        const raw = await fs.readFile(f, "utf8").catch(() => "");
-        try {
-          const data = JSON.parse(raw);
-          email = email || data?.id_token_email || data?.email || data?.account_email || data?.user?.email || null;
-        } catch {
-          const mail = raw.match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/);
-          if (mail) email = email || mail[0];
-        }
-        if (email) break;
-      }
-    }
-    if (!hasOauthFile) {
-      for (const dir of [path.join(agentHome, ".gemini", "antigravity-cli"), path.join(agentHome, ".gemini", "antigravity")]) {
-        const names = await fs.readdir(dir).catch(() => []);
-        for (const n of names) {
-          if (!/oauth|token|cred|auth/i.test(n)) continue;
-          const st = await fs.stat(path.join(dir, n)).catch(() => null);
-          if (st?.isFile() && st.size > 0) {
-            hasOauthFile = true;
-            break;
-          }
-        }
-        if (hasOauthFile) break;
-      }
-    }
-    const cleanEmail = email && String(email).trim().toLowerCase() !== "null" ? String(email).trim() : null;
-    const rawLiveMode = String(liveCred.authMode || "").trim().toLowerCase();
-    const mappedLiveMode = rawLiveMode === "consumer" ? "oauth-personal"
-      : (rawLiveMode === "enterprise" || rawLiveMode === "business") ? "oauth-business"
-      : (rawLiveMode && rawLiveMode !== "none" ? rawLiveMode : "oauth-personal");
-    const hasApiKey = Boolean(env.GEMINI_API_KEY || env.GOOGLE_API_KEY);
-    const hasGateway = Boolean(env.AGY_LLM_GATEWAY_URL);
-    const authMethod = hasGateway ? "llm-gateway" : hasOauthFile ? mappedLiveMode : hasApiKey ? "gemini-api-key" : (agySettings?.selectedAuthType || "none");
-    const loggedIn = hasOauthFile || hasApiKey || hasGateway;
-    let tier = liveCred.tier || null;
-    if (!tier && agentId === "antigravity" && loggedIn) {
-      try {
-        const pool = accountPoolStore.reconcileAgent("antigravity");
-        tier = pool?.live?.tier || pool?.accounts?.find(a => a.isActive)?.tier || null;
-      } catch {}
-    }
-    return {
-      agentId,
-      loggedIn,
-      authMethod,
-      email: cleanEmail,
-      tier,
-      hasOauthFile,
-      hasApiKey,
-      hasGateway,
-      tokenExpiresAt: liveCred.tokenExpiresAt || null,
-      tokenExpired: Boolean(liveCred.tokenExpired),
-      selectedAuthType: agySettings?.selectedAuthType || null,
-    };
-  }
-  if (isPiEngine(agentId)) {
-    const piDir = piAgentDirForAgent(agentId);
-    const authPath = path.join(piDir, "auth.json");
-    const authData = await fs.readFile(authPath, "utf8").then(JSON.parse).catch(() => null);
-    const providersInAuth = authData && typeof authData === "object"
-      ? Object.keys(authData).filter(k => {
-          const v = authData[k];
-          return v && typeof v === "object" && (v.access || v.key || v.apiKey || v.token);
-        })
-      : [];
-    const envKeys = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "GROQ_API_KEY"]
-      .filter(k => Boolean(env[k] && String(env[k]).trim()));
-    const loggedIn = providersInAuth.length > 0 || envKeys.length > 0;
-    const authMethod = providersInAuth.length > 0
-      ? `pi-auth (${providersInAuth.slice(0, 3).join(", ")})`
-      : envKeys.length > 0
-        ? `env (${envKeys.slice(0, 2).join(", ")})`
-        : "none";
-    return {agentId, loggedIn, authMethod, email: null, raw: providersInAuth.join(", ")};
-  }
-  return {agentId, loggedIn: false, authMethod: "unknown"};
-}
-
-async function logoutAuth(agentId) {
-  stopAuth(agentId);
-  const env = baseEnv(manifests.get(agentId) || null, null);
-  if (agentId === "claude") {
-    const inst = await resolveCliInstallation("claude");
-    try { await execFileAsync(inst.binary, ["auth", "logout"], {timeout: 15_000, env}); } catch {}
-    await fs.rm(path.join(HOME, ".claude", ".credentials.json"), {force: true}).catch(() => {});
-    return {ok: true};
-  }
-  if (isAgyEngine(agentId)) {
-    const agentHome = homeForAgent(agentId);
-    stopDriver(agentId);
-    const targets = [
-      path.join(agentHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-      path.join(agentHome, ".gemini", "jetski-standalone-oauth-token"),
-      path.join(agentHome, ".config", "antigravity", "credential-user-scope"),
-      path.join(agentHome, ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"),
-      path.join(agentHome, ".gemini", "antigravity", "oauth_creds.json"),
-      path.join(agentHome, ".gemini", "oauth_creds.json"),
-      path.join(agentHome, ".gemini", "antigravity-cli", "auth.json"),
-      path.join(agentHome, ".config", "antigravity", "auth.json"),
-    ];
-    for (const f of targets) await fs.rm(f, {force: true}).catch(() => {});
-    const settingsPath = path.join(agentHome, ".gemini", "antigravity-cli", "settings.json");
-    const cur = await fs.readFile(settingsPath, "utf8").then(JSON.parse).catch(() => null);
-    if (cur && typeof cur === "object") {
-      delete cur.selectedAuthType;
-      await fs.writeFile(settingsPath, JSON.stringify(cur, null, 2) + "\n", {mode: 0o600}).catch(() => {});
-    }
-    if (agentId === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
-    if (agentId === "antigravity") {
-      await syncOfficialSessionsAfterAccountChange("antigravity", {activeKey: null, reason: "logout", skipCatalogProbe: true}).catch(() => {});
-    } else {
-      notify("accounts/changed", {agentId, activeKey: null, t: Date.now()});
-    }
-    return {ok: true};
-  }
-  if (isPiEngine(agentId)) {
-    const piDir = piAgentDirForAgent(agentId);
-    stopDriver(agentId);
-    await fs.rm(path.join(piDir, "auth.json"), {force: true}).catch(() => {});
-    return {ok: true};
-  }
-  return {ok: true};
-}
+const {
+  runInstall,
+  probeEndpointWithCurl,
+  runUninstall,
+  startAuth,
+  writeAuthInput,
+  stopAuth,
+  configuredEnv,
+  expandHomePath,
+  piAgentDirectory,
+  openCodeDatabaseForAgent,
+  ompAgentDirectoryForAgent,
+  ensureOpenCodeWorkdirInstruction,
+  queryAuthStatus,
+  logoutAuth,
+} = createHubCliInstallerAndAuth({
+  home: HOME,
+  npmPrefix: NPM_PREFIX,
+  npmCache: NPM_CACHE,
+  npmPackageRe: NPM_PACKAGE,
+  getPackageOperation: () => packageOperation,
+  isClosing: () => closing,
+  getNetworkConfig: () => networkConfig,
+  getUserGlobalEnv: () => userGlobalEnv,
+  baseEnv,
+  cleanInstallOutput,
+  notify,
+  installationFailures,
+  installationStates,
+  updateInstallProgress,
+  resolveBinary,
+  prepareInstallCurlHome,
+  isPiEngine,
+  isOpenCodeEngine,
+  isOmpEngine,
+  isAgyEngine,
+  probeAgent,
+  stopDriver,
+  npmPackageName,
+  expandHome,
+  authProcs,
+  invalidateAgyQuotaCache,
+  getAccountPoolStore: () => accountPoolStore,
+  syncOfficialSessionsAfterAccountChange,
+  homeForAgent,
+  manifests,
+  piAgentDirForAgent,
+});
 
 const sessionForceHttp1 = new Map();
 const remoteEndpointStore = new RemoteEndpointStore();
@@ -1370,43 +926,362 @@ function applyGoHttp1FallbackEnv(env, forceHttp1) {
   return env;
 }
 
+// Pi runs through PiRpcDriver with an isolated PI_CODING_AGENT_DIR overlay + $GALIAIS_GATEWAY_TOKEN;
+// only ACP-based unified-gateway agents (OpenCode / OMP) use provider-qualified model names here.
+const UNIFIED_GATEWAY_AGENTS = new Set(["opencode2", "omp"]);
+const UNIFIED_GATEWAY_PROVIDER_PREFIX = "galiais";
+const UNIFIED_GATEWAY_REF_RE = new RegExp(`^${UNIFIED_GATEWAY_PROVIDER_PREFIX}-[a-z0-9][a-z0-9_-]*/`);
+
+/** Map an app-facing model id to the provider-qualified id these ACP agents advertise. */
+function toWireModel(agentId, providerId, model) {
+  if (!isUnifiedGatewayEngine(agentId) || typeof model !== "string" || !model) return model;
+  if (UNIFIED_GATEWAY_REF_RE.test(model) || !providerId) return model;
+  return `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerId}/${model}`;
+}
+
+/** Map a provider-qualified model id from these ACP agents back to the app-facing id. */
+function toAppModel(agentId, providerId, model) {
+  if (!isUnifiedGatewayEngine(agentId) || !providerId || typeof model !== "string") return model;
+  const prefix = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerId}/`;
+  return model.startsWith(prefix) ? model.slice(prefix.length) : model;
+}
+
+function normalizeGatewayConfigOptions(agentId, providerId, configOptions) {
+  if (!isUnifiedGatewayEngine(agentId) || !providerId || !Array.isArray(configOptions)) return configOptions;
+  return configOptions.map(option => {
+    if (option?.id !== "model") return option;
+    return {
+      ...option,
+      currentValue: toAppModel(agentId, providerId, option.currentValue),
+      options: Array.isArray(option.options)
+        ? option.options.map(item => ({...item, value: toAppModel(agentId, providerId, item.value)}))
+        : option.options,
+    };
+  });
+}
+
+function normalizeGatewayModels(agentId, providerId, models) {
+  if (!isUnifiedGatewayEngine(agentId) || !providerId || !Array.isArray(models)) return models;
+  return models.map(item => ({...item, modelId: toAppModel(agentId, providerId, item.modelId)}));
+}
+
+function normalizeConfigOptionsForAgent(agentId, providerId, configOptions) {
+  const normalized = normalizeAcpConfigOptions(configOptions);
+  return {
+    configOptions: normalizeGatewayConfigOptions(agentId, providerId, normalized.configOptions),
+    aliases: normalized.aliases,
+  };
+}
+
+/**
+ * Pi reports its thinking levels as ACP modes. They are an effort knob, not a
+ * session/permission mode, so an agent that declares modes=false keeps its
+ * mode list empty and exposes the levels through thought_level instead.
+ */
+function availableModesForManifest(manifest, modes, options) {
+  if (manifest?.capabilities?.modes === false) return [];
+  if (Array.isArray(modes) && modes.length) return modes;
+  const mode = options?.find?.(o => o?.id === "mode");
+  return Array.isArray(mode?.options) ? mode.options.filter(o => typeof o?.value === "string")
+    .map(({value, name, description}) => ({id:value, name:name || value, description})) : [];
+}
+
+function reportedMode(meta) {
+  return meta?.modes?.currentModeId || meta?.configOptions?.find?.(o => o?.id === "mode")?.currentValue || null;
+}
+
+// OpenCode v2 only advertises configOptions. A successful legacy set_mode RPC
+// acknowledges the change, whereas set_config_option returns the applied value.
+async function applyAcpMode(driver, sessionId, mode, configOnly) {
+  const result = configOnly
+    ? await driver.setConfigOption(sessionId, "mode", mode)
+    : await driver.setMode(sessionId, mode);
+  const confirmed = reportedMode(result);
+  if (result === false || result?.ok === false || ((configOnly || confirmed) && confirmed !== mode)) {
+    throw new Error("Agent 未确认会话模式，已停止派发");
+  }
+}
+
+function checkBotPermissions(manifest, record, expected) {
+  if (!record.botSession || !isUnifiedGatewayEngine(manifest)) return;
+  const bypass = record.bypassPermissions === true;
+  if (!record.mode || (record.mode === "plan" && bypass) ||
+      bypass !== (record.launchOpts?.bypassPermissions === true) ||
+      (expected && (expected.mode !== record.mode || expected.bypassPermissions !== bypass))) {
+    throw new Error("Bot 会话权限已变化或未确认，请重新创建会话");
+  }
+}
+
+function unifiedGatewayBaseUrl(providerInfo, agentId = null, sessionId = null) {
+  if (!gatewayConfig.port || !gatewayConfig.token) throw new Error("本地统一服务商网关未就绪，请先启动运行环境后重试");
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(String(providerInfo.id || ""))) {
+    throw new Error(`服务商标识 ${providerInfo.id} 无法用于本地网关路由`);
+  }
+  const sidSeg = sessionId ? `/sid/${encodeURIComponent(String(sessionId).slice(0, 80))}` : "";
+  const profileSeg = agentId ? `/profile/${encodeURIComponent(String(agentId).slice(0, 64))}` : "";
+  return `http://127.0.0.1:${gatewayConfig.port}/openai-chat/${providerInfo.id}${sidSeg}${profileSeg}`;
+}
+
+/** Strip JSONC line/block comments and trailing commas while preserving quoted strings. */
+function stripJsonc(text) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      out += ch;
+    } else if (ch === "/" && next === "/") {
+      i += 1;
+      while (i + 1 < text.length && text[i + 1] !== "\n") i += 1;
+    } else if (ch === "/" && next === "*") {
+      i += 1;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+async function readJsonObject(file) {
+  let raw;
+  try {
+    raw = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw error;
+  }
+  if (!raw.trim()) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(stripJsonc(raw));
+  } catch (error) {
+    throw new Error(`无法解析 ${file}：${error.message}`, {cause: error});
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} 必须是 JSON 对象`);
+  return parsed;
+}
+
+async function writeTextAtomic(file, text, mode) {
+  const directory = path.dirname(file);
+  await fs.mkdir(directory, {recursive: true, mode: 0o700});
+  const temporary = path.join(directory, `.${path.basename(file)}.${randomUUID().slice(0, 8)}.tmp`);
+  try {
+    await fs.writeFile(temporary, text, {mode});
+    await fs.rename(temporary, file);
+  } catch (error) {
+    await fs.rm(temporary, {force: true}).catch(() => {});
+    throw error;
+  }
+}
+
+async function writeJsonAtomic(file, value) {
+  await writeTextAtomic(file, JSON.stringify(value, null, 2) + "\n", 0o600);
+}
+
+function yamlScalar(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'";
+}
+
+function ompGatewayProviderLines(providerKey, baseUrl, specs, indent) {
+  const child = indent + "  ";
+  const nested = indent + "    ";
+  const lines = [
+    `${indent}${providerKey}:`,
+    `${child}baseUrl: ${yamlScalar(baseUrl)}`,
+    `${child}api: openai-completions`,
+    `${child}apiKey: 'GALIAIS_GATEWAY_TOKEN'`,
+    `${child}auth: apiKey`,
+    `${child}authHeader: true`,
+    `${child}compat:`,
+    `${nested}promptCacheSessionHeader: x-session-affinity`,
+    `${child}models:`,
+  ];
+  for (const spec of specs) lines.push(...ompModelLines(spec, nested));
+  return lines;
+}
+
+const gatewayConfigSync = new Map();
+
+/** Serialize read-modify-write cycles on each agent's gateway config file. */
+async function syncUnifiedGatewayConfig(agentId, providerInfo) {
+  if (!isUnifiedGatewayEngine(agentId) || !providerInfo?.id) return;
+  const previous = gatewayConfigSync.get(agentId) || Promise.resolve();
+  const next = previous.catch(() => {}).then(() => syncUnifiedGatewayConfigNow(agentId, providerInfo));
+  gatewayConfigSync.set(agentId, next.catch(() => {}));
+  return await next;
+}
+
+/** Build per-process OpenCode v2 provider config (injected via OPENCODE_CONFIG_CONTENT, never written with tokens to global disk). */
+function buildOpenCodeGatewayConfig(providerInfo, agentId = "opencode2", sessionId = null) {
+  const providerKey = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerInfo.id}`;
+  const baseUrl = unifiedGatewayBaseUrl(providerInfo, agentId, sessionId);
+  const specs = unifiedGatewayModelSpecs(providerInfo);
+  const nativeModels = Object.fromEntries(specs.map(spec => [spec.id, openCodeNativeModelEntry(spec)]));
+  return {
+    providerKey,
+    native: {
+      name: "PurrCat",
+      package: "aisdk:@ai-sdk/openai-compatible",
+      settings: {baseURL: baseUrl, apiKey: "{env:GALIAIS_GATEWAY_TOKEN}"},
+      compatibility: {supportsPromptCacheKey: true},
+      models: nativeModels,
+    },
+  };
+}
+
+/**
+ * Point one ACP agent at the local provider gateway without writing plaintext
+ * gateway tokens into shared global files.
+ * - Pi uses PiRpcDriver's isolated PI_CODING_AGENT_DIR overlay ($GALIAIS_GATEWAY_TOKEN).
+ * - OpenCode injects provider definitions via per-process OPENCODE_CONFIG_CONTENT + GALIAIS_GATEWAY_TOKEN.
+ * - OMP references env var name GALIAIS_GATEWAY_TOKEN in models.yml (no plaintext secret on disk).
+ */
+async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
+  if (!isOmpEngine(agentId)) return;
+  const providerKey = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerInfo.id}`;
+  const baseUrl = unifiedGatewayBaseUrl(providerInfo, agentId);
+  const specs = unifiedGatewayModelSpecs(providerInfo);
+  const file = path.join(ompAgentDirectoryForAgent(agentId), "models.yml");
+  const current = await fs.readFile(file, "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  const next = mergeOmpGatewayProvider(current, providerKey, indent => ompGatewayProviderLines(providerKey, baseUrl, specs, indent));
+  await writeTextAtomic(file, next, 0o600);
+}
+
+const LIVE_CONTEXT_SAMPLE_MS = 900;
+
+/** Read the newest model-step context footprint from each CLI's own on-disk session store. */
+function readLiveContextUsage({backend, agentId, remoteSessionId, fallbackContextWindow}) {
+  if (backend === "omp") {
+    return readOmpSessionContextUsage({
+      sessionsDir: path.join(ompAgentDirectoryForAgent(agentId), "sessions"),
+      remoteSessionId,
+      fallbackContextWindow,
+    });
+  }
+  if (backend === "opencode2") {
+    const databaseFile = openCodeDatabaseForAgent(agentId);
+    if (!databaseFile) return Promise.resolve(null);
+    return readOpenCodeSessionContextUsage({databaseFile, sessionId: remoteSessionId, fallbackContextWindow});
+  }
+  return Promise.resolve(null);
+}
+
+/** Map telemetry usage fields onto the wire `usage_update` breakdown fields. */
+function liveContextUsageFields(usage) {
+  if (!usage || typeof usage.inputTokens !== "number") return {};
+  return {
+    inputTokens: usage.inputTokens,
+    cachedReadTokens: usage.cachedInputTokens,
+    cachedWriteTokens: usage.cacheWriteTokens,
+    outputTokens: usage.outputTokens,
+    thoughtTokens: usage.reasoningTokens,
+  };
+}
+
+/**
+ * OMP and OpenCode report context usage only once per ACP turn (`usage_update` when the turn
+ * finishes), so a long multi-step turn leaves the chat header on the previous turn's numbers.
+ * Sample their own session stores instead and stream each model step's context footprint and
+ * token breakdown.
+ */
+function createLiveContextProbe({agentId, backend, sessionId, sessionKey}) {
+  let lastSampleAt = 0;
+  let sampling = false;
+  let lastSignature = "";
+  let warned = false;
+  return turn => {
+    if (!backend || !turn || turn.cancelled || turn.finished || sampling) return;
+    const now = Date.now();
+    if (now - lastSampleAt < LIVE_CONTEXT_SAMPLE_MS) return;
+    const record = sessions.get(sessionKey);
+    const remoteSessionId = String(record?.remoteSessionId || "");
+    if (!remoteSessionId) return;
+    lastSampleAt = now;
+    sampling = true;
+    readLiveContextUsage({
+      backend,
+      agentId,
+      remoteSessionId,
+      fallbackContextWindow: turn.contextWindow || record?.lastContextWindow || 0,
+    }).then(usage => {
+      if (!usage || turn.cancelled || turn.finished) return;
+      const signature = [
+        usage.used,
+        usage.size,
+        usage.inputTokens,
+        usage.cachedInputTokens,
+        usage.cacheWriteTokens,
+        usage.outputTokens,
+        usage.reasoningTokens,
+      ].join("|");
+      if (signature === lastSignature) return;
+      lastSignature = signature;
+      turn.usageEnd = usage.used;
+      if (usage.size > 0) turn.contextWindow = usage.size;
+      notify("agent/event", {
+        agentId,
+        sessionId,
+        turnId: turn.turnId,
+        kind: "acp-update",
+        update: {
+          sessionUpdate: "usage_update",
+          used: usage.used,
+          ...(usage.size > 0 ? {size: usage.size} : {}),
+          ...liveContextUsageFields(usage),
+          contextOnly: true,
+        },
+      });
+    }).catch(error => {
+      if (warned) return;
+      warned = true;
+      console.warn(`[${agentId}] 读取实时上下文用量失败：${error?.message || error}`);
+    }).finally(() => {
+      sampling = false;
+    });
+  };
+}
+
+async function desktopForLaunch(agentId, options, provider, apiKey) {
+  if (!options?.remoteEndpointId) return null;
+  if (agentId !== "antigravity" || provider?.id || apiKey || options.transport !== "acp" ||
+      !Number.isSafeInteger(options.remoteUpdatedAt)) throw new Error("桌面会话需要 Antigravity SSH 和电脑上的账号");
+  return await remoteEndpointStore.requireActive(agentId, options.remoteEndpointId, options.remoteUpdatedAt);
+}
+
 async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = null, launchOverrides = null) {
   const id = manifest.id;
   const key = `${id}:${sessionId}`;
   const existing = drivers.get(key);
-  const userEnv = await envSsh.loadEffectiveUserEnv(cwd, process.env.PATH || "").catch(() => ({}));
-  const effectiveKey = extraApiKey ?? sessionApiKeys.get(key) ?? null;
+  const activeAgyRemote = await desktopForLaunch(id, launchOverrides, providerInfo, extraApiKey);
+  const userEnv = activeAgyRemote ? {} : await envSsh.loadEffectiveUserEnv(cwd, process.env.PATH || "").catch(() => ({}));
+  const effectiveKey = activeAgyRemote ? null : extraApiKey ?? sessionApiKeys.get(key) ?? null;
   const effectiveKeyHash = effectiveKey ? createHash("sha256").update(String(effectiveKey)).digest("hex").slice(0, 16) : "";
   const isAgy = isAgyEngine(manifest);
   const forceHttp1 = isAgy && !providerInfo?.id && (launchOverrides?.forceHttp1 !== false || sessionForceHttp1.get(key) === true);
-  let activeAgyRemote = null;
-  if (id === "antigravity" && !providerInfo?.id) {
-      const explicitId = typeof launchOverrides?.remoteEndpointId === "string" ? launchOverrides.remoteEndpointId.trim() : "";
-      if (explicitId) {
-        const ep = await remoteEndpointStore.get(explicitId);
-        if (!ep || ep.engine !== "antigravity") throw new Error("Antigravity 远程连接不存在，请重新选择连接");
-        assertExecutableRemoteEndpoint(ep);
-        activeAgyRemote = ep;
-      } else {
-        const snap = await remoteEndpointStore.list({includeSecrets: true});
-        const actId = snap.verified ? String(snap.activeByEngine?.antigravity || "").trim() : "";
-        if (actId) {
-          const ep = (snap.endpoints || []).find(e => e.id === actId);
-          if (!ep || ep.engine !== "antigravity") throw new Error("当前 Antigravity 远程连接无效，请重新选择连接");
-          assertExecutableRemoteEndpoint(ep);
-          activeAgyRemote = ep;
-        }
-      }
-  }
   const launchOpts = {
     ...(launchOverrides || {}),
     ...(forceHttp1 ? {forceHttp1: true} : {}),
     ...(activeAgyRemote ? {remoteEndpointId: activeAgyRemote.id} : {}),
-    ...(isAgy && process.env.SOLBRAID_AGY_PERSISTENT_STREAM_JSON !== "0" && launchOverrides?.persistentStreamJson !== false
+    ...(isAgy && process.env.GALIAIS_AGY_PERSISTENT_STREAM_JSON !== "0" && launchOverrides?.persistentStreamJson !== false
       ? {persistentStreamJson: true}
       : {}),
   };
-  const ctrl = readAgentControlProfileSync(id, {home: HOME});
+  const ctrl = readLaunchControlSync(id, {home: HOME});
   const controlFingerprint = computeAgentControlFingerprint(ctrl);
   const envKey = JSON.stringify([providerInfo || null, gatewayConfig, manifest.protocol, manifest.launch, userEnv, effectiveKeyHash, launchOpts, controlFingerprint]);
   if (existing && !existing.closed && (existing._envKey === envKey || existing.pending?.size > 0 || existing.activeProcs?.size > 0)) {
@@ -1416,19 +1291,21 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   }
   stopSessionDriver(key);
   if (drivers.size >= 8) throw new Error("同时运行的外部 Agent 会话已达 8 个，请先停止空闲 Agent");
-  const env = applyGoHttp1FallbackEnv(baseEnv(manifest, providerInfo, networkConfig, userEnv, effectiveKey, sessionId), forceHttp1);
+  const env = activeAgyRemote ? {...process.env, HOME} :
+    applyGoHttp1FallbackEnv(baseEnv(manifest, providerInfo, networkConfig, userEnv, effectiveKey, sessionId), forceHttp1);
   const existingRecord = sessions.get(key);
   const disableDelegationByControl = Boolean(ctrl.enabled && (ctrl.tools?.disableDynamicDelegationTools || ctrl.tools?.mode === "none"));
-  if (existingRecord?.allowDelegation === false || disableDelegationByControl) {
-    env.SOLBRAID_DELEGATE_DISABLED = "1";
-    delete env.SOLBRAID_DELEGATE_TOKEN;
+  if (activeAgyRemote || existingRecord?.allowDelegation === false || disableDelegationByControl) {
+    env.GALIAIS_DELEGATE_DISABLED = "1";
+    delete env.GALIAIS_DELEGATE_TOKEN;
   } else {
-    env.SOLBRAID_DELEGATE_TOKEN = ensureSessionDelegateToken(id, sessionId, cwd || existingRecord?.cwd || path.join(HOME, "workspace"));
-    delete env.SOLBRAID_DELEGATE_DISABLED;
+    env.GALIAIS_DELEGATE_TOKEN = ensureSessionDelegateToken(id, sessionId, cwd || existingRecord?.cwd || path.join(HOME, "workspace"));
+    delete env.GALIAIS_DELEGATE_DISABLED;
   }
   if (activeAgyRemote && activeAgyRemote.localOnlyGuard !== false) {
-    env.SOLBRAID_REMOTE_SESSION = "1";
+    env.GALIAIS_REMOTE_SESSION = "1";
   }
+  if (!activeAgyRemote) await syncUnifiedGatewayConfig(id, providerInfo);
   let effectiveManifest = manifest;
   let agyLogFile = null;
   const isAgyClone = id !== "antigravity" && (manifest?.baseEngineId === "antigravity" || id.startsWith("ag_"));
@@ -1436,7 +1313,13 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   const profilePaths = isAgyClone ? profileMgr.resolveProfilePaths(id, {baseHome: HOME}) : null;
   const agyGeminiDir = profilePaths ? profilePaths.geminiDir : path.join(HOME, ".gemini");
   const useAgyStreamJson = isAgyFamily && (launchOpts.transport === "stream-json" || Boolean(providerInfo?.id));
-  if (isAgyFamily && !useAgyStreamJson) {
+  if (activeAgyRemote) {
+    const extraArgs = [];
+    if (launchOpts.sandbox) extraArgs.push("--sandbox");
+    if (launchOpts.bypassPermissions) extraArgs.push("--dangerously-skip-permissions");
+    const spec = buildAntigravityRemoteSpawnSpec({...activeAgyRemote, remoteCwd: cwd}, {extraArgs});
+    effectiveManifest = {...manifest, launch: {command: spec.command, args: spec.args}, _isRemote: true};
+  } else if (isAgyFamily && !useAgyStreamJson) {
     const needRouterForControl = Boolean(ctrl.enabled && hasActiveWireOverrides(ctrl));
     if (!providerInfo?.id) {
       await syncProfileRouter(id, needRouterForControl);
@@ -1446,7 +1329,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     await fs.mkdir(logDir, {recursive: true}).catch(() => {});
     void pruneAgyLogs(logDir, 20);
     const safeSid = String(sessionId || "sess").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 16);
-    agyLogFile = path.join(logDir, `solbraid-acp-${safeSid}-${Date.now()}.log`);
+    agyLogFile = path.join(logDir, `galiais-acp-${safeSid}-${Date.now()}.log`);
     const disableTelemetry = !(ctrl.enabled && ctrl.injections?.agyDisableTelemetry === false);
     if (disableTelemetry && !baseArgs.includes("--disable-telemetry")) baseArgs.push("--disable-telemetry");
     if (ctrl.enabled && ctrl.injections?.agyIncludeDefaultCustomizations === false && !baseArgs.includes("--include-default-customizations=false")) {
@@ -1465,88 +1348,82 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     if (ctrl.enabled && Array.isArray(ctrl.runtime?.extraCliArgs) && ctrl.runtime.extraCliArgs.length) {
       baseArgs.push(...ctrl.runtime.extraCliArgs);
     }
-    if (activeAgyRemote && !isAgyClone) {
-      const remoteExtraArgs = baseArgs.filter(a => a !== "acp" && a !== "--log-file" && a !== agyLogFile && a !== "--gemini-dir" && a !== agyGeminiDir);
-      const remoteSpec = buildAntigravityRemoteSpawnSpec(activeAgyRemote, {transport: "acp", extraArgs: remoteExtraArgs});
-      agyLogFile = null;
-      effectiveManifest = {
-        ...manifest,
-        launch: {command: remoteSpec.command, args: remoteSpec.args},
-        _isRemote: true,
-        _localOnlyGuard: remoteSpec.localOnlyGuard,
-      };
-    } else {
-      effectiveManifest = {...manifest, launch: {...manifest.launch, args: baseArgs}};
-    }
+    effectiveManifest = {...manifest, launch: {...manifest.launch, args: baseArgs}};
   } else if (!isAgyFamily && ctrl.enabled && Array.isArray(ctrl.runtime?.extraCliArgs) && ctrl.runtime.extraCliArgs.length) {
     const baseArgs = Array.isArray(manifest?.launch?.args) ? [...manifest.launch.args] : [];
     effectiveManifest = {...manifest, launch: {...manifest.launch, args: [...baseArgs, ...ctrl.runtime.extraCliArgs]}};
   }
+  // OMP has a real auto-approve launch flag. OpenCode has none for `acp`;
+  // its full access overrides OpenCode 2 permissions through a per-process
+  // config layer, and all ACP permission asks are auto-approved below.
+  const isOmpAgent = isOmpEngine(id);
+  const isOpenCodeAgent = isOpenCodeEngine(id);
+  const ctrlPromptPieces = ctrl.enabled
+    ? [ctrl.prompt?.customSystemPrompt, ctrl.prompt?.developerInstructions].map(s => String(s || "").trim()).filter(Boolean)
+    : [];
+  if (isOmpAgent) {
+    if (providerInfo?.id && gatewayConfig?.token) {
+      env.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
+    }
+    const args = Array.isArray(effectiveManifest.launch?.args) ? [...effectiveManifest.launch.args] : ["acp"];
+    if (launchOpts.bypassPermissions === true && !args.includes("--auto-approve")) args.unshift("--auto-approve");
+    const ompCwd = cwd || path.join(HOME, "workspace");
+    if (!args.includes("--cwd")) args.push("--cwd", ompCwd);
+    if (!args.includes("--append-system-prompt")) {
+      const ompPromptParts = [sessionCwdGuidance(ompCwd), ...ctrlPromptPieces];
+      args.push("--append-system-prompt", ompPromptParts.join("\n\n"));
+    }
+    effectiveManifest = {...effectiveManifest, launch: {...effectiveManifest.launch, args}};
+  }
+  if (isOpenCodeAgent) {
+    const openCodeCwd = cwd || path.join(HOME, "workspace");
+    const config = parseOpenCodeConfigContent(env.OPENCODE_CONFIG_CONTENT);
+    if (providerInfo?.id) {
+      if (gatewayConfig?.token) env.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
+      const gw = buildOpenCodeGatewayConfig(providerInfo, id, sessionId);
+      // OpenCode v2.5+ normalizer flags a conflict diagnostic if both legacy `provider` and native `providers` define the same key.
+      config.providers = {
+        ...(config.providers && typeof config.providers === "object" && !Array.isArray(config.providers) ? config.providers : {}),
+        [gw.providerKey]: gw.native,
+      };
+    }
+    if (launchOpts.bypassPermissions === true) {
+      config.permissions = [
+        {action: "*", resource: "*", effect: "allow"},
+        {action: "read", resource: "*", effect: "allow"},
+        {action: "edit", resource: "*", effect: "allow"},
+        {action: "shell", resource: "*", effect: "allow"},
+        {action: "webfetch", resource: "*", effect: "allow"},
+        {action: "external_directory", resource: "*", effect: "allow"},
+      ];
+    }
+    const instructionFile = await ensureOpenCodeWorkdirInstruction(id, env, openCodeCwd, sessionId, ctrlPromptPieces);
+    const instructions = Array.isArray(config.instructions) ? config.instructions.filter(item => item !== instructionFile) : [];
+    config.instructions = [...instructions, instructionFile];
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+  }
+  if (isPiEngine(effectiveManifest)) {
+    const piCwd = cwd || path.join(HOME, "workspace");
+    const piArgs = Array.isArray(effectiveManifest.launch?.args) ? [...effectiveManifest.launch.args] : ["--mode", "rpc"];
+    if (!piArgs.includes("--append-system-prompt")) {
+      const piPromptParts = [sessionCwdGuidance(piCwd), ...ctrlPromptPieces];
+      if (!ctrl.enabled || ctrl.prompt?.includeGaliaisArtifactsPrompt !== false) {
+        piPromptParts.push((ctrl.enabled && ctrl.prompt?.galiaisArtifactsPromptOverride?.trim()) || DEFAULT_GALIAIS_ARTIFACTS_PROMPT);
+      }
+      piArgs.push("--append-system-prompt", piPromptParts.join("\n\n"));
+    }
+    if (ctrl.enabled && ctrl.tools?.mode === "allowlist" && Array.isArray(ctrl.tools.allowedTools) && ctrl.tools.allowedTools.length && !piArgs.includes("--tools")) {
+      piArgs.push("--tools", ctrl.tools.allowedTools.join(","));
+    }
+    effectiveManifest = {...effectiveManifest, launch: {...effectiveManifest.launch, args: piArgs}};
+  }
   const proto = useAgyStreamJson ? "agy-stream-json" : (effectiveManifest.protocol || "exec-stream");
   const driverGeneration = ++nextDriverGeneration;
+  const liveContextBackend = isOmpAgent ? "omp" : (isOpenCodeAgent ? "opencode2" : "");
+  const probeLiveContextUsage = createLiveContextProbe({agentId: id, backend: liveContextBackend, sessionId, sessionKey: key});
   const onEvent = (turn, evt) => {
-    // 恢复历史会话期间抑制 ACP 消息历史重放，防止前端重复拼接；但保留 usage/模型/配置等实时更新。
-    if (replayingSessions.has(key)) {
-      const su = evt?.update?.sessionUpdate;
-      const isHistoryMessage = evt.kind === "acp-update" && (
-        su === "agent_message_chunk" || su === "agent_thought_chunk" || su === "tool_call" ||
-        su === "tool_call_update" || su === "agent_message_complete" || su === "agent_thought_complete" ||
-        su === "user_message_chunk" || su === "plan"
-      );
-      if (isHistoryMessage) {
-        const buf = replayBuffers.get(key);
-        if (buf && buf.length < 4000) buf.push(evt);
-        return;
-      }
-      if (evt.kind === "raw" || evt.kind === "acp-update" && !su) return;
-    }
-    if (evt.kind === "acp-child-status") {
-      const cid = String(evt.childSessionId || "").trim();
-      if (!cid) return;
-      const stateMap = {working: "running", idle: "running", completed: "completed", failed: "failed", stopped: "declined"};
-      const status = stateMap[String(evt.state || "").toLowerCase()] || "running";
-      const label = String(evt.label || "").trim();
-      const tokens = Number(evt.tokens) || 0;
-      const errorText = String(evt.error || "").trim();
-      const outputParts = [];
-      if (errorText) outputParts.push(errorText);
-      if (tokens > 0) outputParts.push(`已用 token：${tokens}`);
-      const updChild = {
-        sessionUpdate: "tool_call_update",
-        toolCallId: `child:${cid}`,
-        title: `子代理${label ? " " + label : ""}`,
-        kind: "subagent",
-        status,
-        rawInput: {childSessionId: cid, ...(label ? {label} : {})},
-        rawOutput: outputParts.join("\n"),
-        childSessionId: cid,
-      };
-      const recKey = `child:${cid}`;
-      const existingRec = turn?.toolMap?.get(recKey);
-      const now = Date.now();
-      const rec = existingRec || {
-        id: recKey, name: updChild.title, kind: "subagent",
-        input: JSON.stringify({childSessionId: cid, ...(label ? {label} : {})}),
-        result: "", diffs: [], status: "running", startedAtMs: now, ts: now, childSessionId: cid,
-      };
-      if (label) rec.name = updChild.title;
-      if (outputParts.length) rec.result = outputParts.join("\n");
-      rec.status = status;
-      if (status !== "running" && rec.durationMs === undefined) rec.durationMs = Math.max(0, now - (rec.startedAtMs || now));
-      if (turn) {
-        if (!turn.toolMap) turn.toolMap = new Map();
-        if (!turn.timelineOrder) turn.timelineOrder = [];
-        if (!existingRec) {
-          turn.toolMap.set(recKey, rec);
-          turn.timelineOrder.push({type: "tool", ref: rec});
-        }
-        if (typeof commitTurnStep === "function") {
-          try { commitTurnStep(turn); } catch {}
-        }
-      }
-      notify("agent/event", {agentId: id, sessionId, turnId: turn?.turnId, kind: "acp-update", update: updChild});
-      return;
-    }
+    // 恢复历史会话期间抑制 ACP 历史重放，防止前端重复拼接整段聊天记录
+    if (replayingSessions.has(key)) return;
     if (evt.kind === "agy-internal-retry" && evt.info) {
       if (evt.noticeOnly) return;
       if (turn && !turn.cancelled) {
@@ -1557,6 +1434,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         notify("agent/event", {
           agentId: id,
           sessionId,
+          ...(turn?.turnId ? {turnId: turn.turnId} : {}),
           kind: "thought-reset",
           discardPartial: true,
           discardUncommittedStep: true,
@@ -1573,12 +1451,46 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         notify("agent/event", {
           agentId: id,
           sessionId,
+          ...(turn?.turnId ? {turnId: turn.turnId} : {}),
           kind: "thought-reset",
           discardPartial: true,
           discardUncommittedStep: true,
           ...(reasonLabel ? {focus: `${reasonLabel}，正在重试当前步骤…`} : {}),
         });
       }
+      return;
+    }
+    if (evt.kind === "opencode-child-update") {
+      notify("agent/event", {
+        agentId: id,
+        sessionId,
+        ...(turn?.turnId ? {turnId: turn.turnId} : {}),
+        kind: "opencode-child-update",
+        childSessionId: evt.childSessionId || null,
+        parentSessionId: evt.parentSessionId || null,
+        update: evt.update || null,
+      });
+      return;
+    }
+    if (evt.kind === "omp-lifecycle") {
+      const m = String(evt.method || "");
+      const p = evt.params && typeof evt.params === "object" ? evt.params : {};
+      if (m.includes("compaction/start")) {
+        notify("agent/event", {agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {}), kind: "acp-update", update: {sessionUpdate: "focus_update", focus: "正在压缩历史上下文…"}});
+      } else if (m.includes("compaction/end")) {
+        if (turn) probeLiveContextUsage(turn);
+        const aborted = Boolean(p.aborted);
+        notify("agent/event", {agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {}), kind: "notice", text: aborted ? "上下文压缩已取消" : "上下文已压缩", error: false});
+      } else if (m.includes("retry/start")) {
+        const attempt = p.attempt ? ` · 第 ${p.attempt} 次` : "";
+        notify("agent/event", {agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {}), kind: "acp-update", update: {sessionUpdate: "focus_update", focus: `OMP 正在自动重试${attempt}…`}});
+      } else if (m.includes("retry/end") && p.success === false && p.error) {
+        notify("agent/event", {agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {}), kind: "notice", text: `OMP 重试未成功：${String(p.error).slice(0, 200)}`, error: true});
+      }
+      return;
+    }
+    if (evt.kind === "pi-editor-text") {
+      notify("agent/event", {agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {}), kind: "pi-editor-text", text: String(evt.text ?? "")});
       return;
     }
     const upd = evt.update;
@@ -1616,6 +1528,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.currentThought.completedAtMs ||= Date.now();
           turn.currentThought = null;
         }
+      } else if (upd.sessionUpdate === "agent_message_complete") {
+        turn.currentMessage = null;
       } else if (upd.sessionUpdate === "agent_message_chunk") {
         const now = Date.now();
         turn.serverAccepted = true;
@@ -1632,7 +1546,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
             turn.currentMessage = null;
             turn.softError = {
               raw: upd.content.text.trim(),
-              message: formatAgyErrorNotice(upd.content.text) || stripSoftErrorPrefix(upd.content.text) || upd.content.text.trim(),
+              message: stripSoftErrorPrefix(upd.content.text) || upd.content.text.trim(),
               retryable: isSoftNetworkReply(upd.content.text),
               httpStatus: extractHttpStatusFromSoftError(upd.content.text),
             };
@@ -1656,23 +1570,14 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           }
           turn.currentMessage.text += upd.content.text;
           turn.text += upd.content.text;
+          turn.hasStreamedAgent = true;
           activeItemId = turn.currentMessage.id;
         }
       } else if (upd.sessionUpdate === "tool_call" || upd.sessionUpdate === "tool_call_update") {
         const now = Date.now();
         turn.serverAccepted = true;
         const isStart = upd.sessionUpdate === "tool_call";
-        // 工具配对：优先按 toolCallId 精确配对；缺 ID 的 update 挂到最近仍在运行的工具卡，避免产生重复孤立卡片。
-        let tid = upd.toolCallId ? String(upd.toolCallId) : "";
-        if (!tid) {
-          if (isStart) {
-            tid = `anon-${turn.toolMap.size}`;
-          } else {
-            const openTools = [...turn.toolMap.values()].filter(r => r && r.status === "running");
-            const byTitle = upd.title ? openTools.filter(r => String(r.name || "") === String(upd.title)).at(-1) : null;
-            tid = byTitle?.id || openTools.at(-1)?.id || `anon-${turn.toolMap.size}`;
-          }
-        }
+        const tid = String(upd.toolCallId || `anon-${turn.toolMap.size}`);
         if (!turn.metaToolIds) turn.metaToolIds = new Set();
         const isMetaTool = turn.metaToolIds.has(tid) || isAcpMetaToolName(upd.title);
         if (isMetaTool) {
@@ -1688,7 +1593,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.metaToolIds.add(tid);
           recordTurnToolUpdate(turn, tid, upd, now);
           if (turn.focusText && normalizeAcpMetaToolName(turn.metaToolNames?.get(tid) || upd.title) === "update_focus") {
-            notify("agent/event", {agentId: id, sessionId, kind: "acp-update", update: {sessionUpdate: "focus_update", focus: turn.focusText}});
+            notify("agent/event", {agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {}), kind: "acp-update", update: {sessionUpdate: "focus_update", focus: turn.focusText}});
           }
         } else {
           if (isStart) {
@@ -1703,8 +1608,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
             if (turn.activeTools.size === 0 && !turn.toolActiveSince) turn.toolActiveSince = now;
             turn.activeTools.add(tid);
           } else if (st === "completed" || st === "failed") {
-            if (tid && turn.activeTools.has(tid)) turn.activeTools.delete(tid);
-            else if (!upd.toolCallId) turn.activeTools.clear();
+            if (upd.toolCallId) turn.activeTools.delete(String(upd.toolCallId));
+            else turn.activeTools.clear();
             if (turn.activeTools.size === 0 && turn.toolActiveSince > 0) {
               const deltaToolMs = Math.max(0, Date.now() - turn.toolActiveSince);
               turn.toolElapsedMs += deltaToolMs;
@@ -1728,16 +1633,20 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
             void turn.scanBrainArtifacts();
           }
         }
-      } else if (upd.sessionUpdate === "plan" || upd.sessionUpdate === "plan_update" || upd.sessionUpdate === "plan_removed") {
+      } else if (upd.sessionUpdate === "plan") {
         recordTurnPlanUpdate(turn, upd);
         if (turn.planMap.size > 0) commitTurnStep(turn);
-      } else if (upd.sessionUpdate === "usage_update" && typeof upd.used === "number") {
+      } else if (upd.sessionUpdate === "usage_update") {
         const now = Date.now();
-        if (turn.usageStart === null) turn.usageStart = upd.used;
-        turn.usageEnd = upd.used;
+        if (typeof upd.used === "number") turn.usageEnd = upd.used;
         if (typeof upd.size === "number" && upd.size > 0) turn.contextWindow = upd.size;
+        const agyTurnUsage = !turn.finished ? extractAgyTurnUsage(upd) : null;
+        const exactStepUsage = agyTurnUsage ? computeAgyStepDelta(agyTurnUsage, turn.prevAcpTurnUsage) : null;
+        if (agyTurnUsage) { turn.prevAcpTurnUsage = agyTurnUsage; turn.acpTurnUsage = agyTurnUsage; }
         // agy acp 每次模型 API 请求完成后都会下发一条 used > 0 的 usage_update，记录单步耗时/TTFT/上下文供逐请求入账
-        if (upd.used > 0) {
+        // contextOnly 用于 pi/omp/opencode2 的轮内实时刷新，只更新上下文占用，不参与逐步骤入账，也不能作为本轮 token 基线
+        if (!turn.finished && typeof upd.used === "number" && upd.used > 0 && upd.contextOnly !== true) {
+          if (turn.usageStart === null) turn.usageStart = upd.used;
           const sStart = turn.stepStartedAt || now;
           const wallMs = Math.max(1, now - sStart);
           const sToolMs = Math.min(wallMs, turn.stepToolElapsedMs || 0);
@@ -1749,15 +1658,11 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           const sGen = Math.max(0, Math.min(apiMs - sTtft, sGenRaw - Math.min(sGenRaw, sToolMs)));
           if (!Array.isArray(turn.llmSteps)) turn.llmSteps = [];
           const stepEntry = {
-            endedAt: now,
-            used: upd.used,
+            endedAt: now, used: upd.used,
             contextWindow: typeof upd.size === "number" && upd.size > 0 ? upd.size : (turn.contextWindow || 0),
-            apiMs,
-            ttftMs: sTtft,
-            genMs: sGen,
-            streamed: sFirst > 0,
-            outChars: turn.stepOutChars || 0,
-            thoughtChars: turn.stepThoughtChars || 0,
+            apiMs, ttftMs: sTtft, genMs: sGen, streamed: sFirst > 0,
+            outChars: turn.stepOutChars || 0, thoughtChars: turn.stepThoughtChars || 0,
+            ...(exactStepUsage ? {exactStepUsage} : {}),
           };
           const stepIdx = turn.llmSteps.length;
           turn.llmSteps.push(stepEntry);
@@ -1773,10 +1678,54 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.awaitingNextStepStart = true;
         }
       }
+      if (isOmpAgent || isOpenCodeAgent) probeLiveContextUsage(turn);
+    }
+    // Keep the persisted session metadata in sync so reopening a session still
+    // exposes available commands, title, or post-compaction context without waiting.
+    if (upd?.sessionUpdate === "available_commands_update" && Array.isArray(upd.availableCommands)) {
+      const liveRecord = sessions.get(key);
+      if (liveRecord) {
+        liveRecord.commands = upd.availableCommands;
+        void saveSession(liveRecord).catch(() => {});
+      }
+    }
+    let effectiveUpd = enrichAgyUsageUpdate(upd);
+    if (upd?.sessionUpdate === "session_info_update" || upd?.sessionUpdate === "session_title_update") {
+      const liveRecord = sessions.get(key);
+      const titleRes = applyIncomingSessionTitleUpdate(liveRecord, upd, {isAgy: isAgyEngine(id)});
+      if (titleRes.changed && liveRecord) {
+        void saveSession(liveRecord).catch(() => {});
+        if (!deletedSessions.has(key)) {
+          notify("agent/event", {agentId: id, sessionId, kind: "session-title", title: titleRes.title});
+        }
+      }
+      if (!titleRes.forwardUpdate) return;
+      effectiveUpd = titleRes.forwardUpdate;
+    }
+    if (upd?.sessionUpdate === "compaction_update" || upd?.sessionUpdate === "compaction_summary_chunk" || upd?._meta?.["opencode/compaction"]) {
+      if (turn && (isOmpAgent || isOpenCodeAgent)) probeLiveContextUsage(turn);
+      const compactUsed = Number(upd?.used ?? upd?._meta?.["opencode/compaction"]?.used ?? -1);
+      if (compactUsed >= 0) {
+        const liveRecord = sessions.get(key);
+        if (liveRecord) {
+          liveRecord.lastContextUsed = compactUsed;
+          void saveSession(liveRecord).catch(() => {});
+        }
+      }
+    }
+    if (!turn && upd?.sessionUpdate === "usage_update" && typeof upd.used === "number") {
+      const liveRecord = sessions.get(key);
+      if (liveRecord) {
+        liveRecord.lastContextUsed = upd.used;
+        if (typeof upd.size === "number" && upd.size > 0) liveRecord.lastContextWindow = upd.size;
+        void saveSession(liveRecord).catch(() => {});
+      }
     }
     // 将 ACP diff 块中庞大的整文件 oldText/newText 预计算为紧凑 unified diff 后再转发给前端，避免 Socket 传输与主线程卡顿；
     // 同时在首次观测到某文件 diff 时捕获写前检查点，使直接修改磁盘的 Agent 同样支持聊天页单文件一键撤回。
-    let forwardEvt = activeItemId && upd ? {...evt, update: {...upd, itemId: activeItemId}} : evt;
+    let forwardEvt = effectiveUpd && (activeItemId || effectiveUpd !== upd)
+      ? {...evt, update: activeItemId ? {...effectiveUpd, itemId: activeItemId} : effectiveUpd}
+      : evt;
     if (upd && (upd.sessionUpdate === "tool_call" || upd.sessionUpdate === "tool_call_update") && Array.isArray(upd.content) && upd.content.some(b => String(b?.type || "").toLowerCase() === "diff" && (b.oldText !== undefined || b.newText !== undefined) && !b.diff)) {
       if (turn && !turn.capturedCheckpoints) turn.capturedCheckpoints = new Set();
       const baseCwd = cwd || path.join(HOME, "workspace");
@@ -1803,7 +1752,33 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       });
       forwardEvt = {...evt, update: {...upd, content: compactContent}};
     }
-    notify("agent/event", {...forwardEvt, agentId: id, sessionId, turnId: turn.turnId});
+    notify("agent/event", {...forwardEvt, agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {})});
+  };
+  const liveBypass = () => effectiveSessionBypass(sessions.get(key), launchOpts);
+  const autoAllowPermission = params => {
+    if (!liveBypass()) return null;
+    const options = Array.isArray(params?.options) ? params.options : [];
+    const allow = options.find(option => option.kind === "allow_always")
+      || options.find(option => option.kind === "allow_once")
+      || options.find(option => /allow|approve|accept|yes/i.test(String(option?.name || "")));
+    if (allow?.optionId) return {outcome: {outcome: "selected", optionId: allow.optionId}};
+    return {outcome: {outcome: "cancelled"}};
+  };
+  const handlePermissionRequest = async (turn, isCurrent, agentId, params) => {
+    const live = sessions.get(key);
+    const gate = evaluateHubPreToolUse(params, {
+      agentId, sessionId, cwd: cwd || path.join(HOME, "workspace"), homeDir: HOME,
+      mode: live?.mode || launchOpts?.mode || "",
+      readOnly: Boolean(launchOpts?.readOnly || (live?.botSession && live?.mode === "plan")),
+      bypassPermissions: liveBypass(),
+      isRemote: Boolean(effectiveManifest._isRemote), isBotSession: Boolean(live?.botSession),
+    });
+    if (gate.action === PreToolAction.DENY) return buildPermissionDenyDecision(params, gate.reason);
+    if (gate.action !== PreToolAction.ASK) { const auto = autoAllowPermission(params); if (auto) return auto; }
+    try {
+      const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn?.turnId, ...(gate.action === PreToolAction.ASK ? {gateNotice: gate.reason} : {})});
+      return isCurrent() ? decision : {outcome: {outcome: "cancelled"}};
+    } catch { return {outcome: {outcome: "cancelled"}}; }
   };
   let drv;
   if (proto === "agy-stream-json") {
@@ -1821,17 +1796,13 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       agentId: id,
       manifest: effectiveManifest,
       env,
-      cwd: cwd || path.join(HOME, "workspace"),
+      cwd: activeAgyRemote ? HOME : cwd || path.join(HOME, "workspace"),
       sessionId,
+      readOnly: () => Boolean(launchOpts?.readOnly || (sessions.get(key)?.botSession && sessions.get(key)?.mode === "plan")),
+      bypassPermissions: liveBypass,
+      sel: getSharedSecurityEventLog(HOME),
       onEvent,
-      onPermissionRequest: async (turn, isCurrent, agentId, params) => {
-        try {
-          const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn.turnId});
-          return isCurrent() ? decision : {outcome: {outcome: "cancelled"}};
-        } catch {
-          return {outcome: {outcome: "cancelled"}};
-        }
-      },
+      onPermissionRequest: handlePermissionRequest,
       onUserInputRequest: async (turn, isCurrent, agentId, params) => {
         try {
           const decision = await askClient("agent/requestUserInput", {...params, agentId, sessionId, turnId: turn.turnId});
@@ -1921,17 +1892,10 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       providerInfo,
       gatewayConfig,
       onEvent,
-      onPermissionRequest: async (turn, isCurrent, agentId, params) => {
-        try {
-          const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn.turnId});
-          return isCurrent() ? decision : {outcome: {outcome: "cancelled"}};
-        } catch {
-          return {outcome: {outcome: "cancelled"}};
-        }
-      },
+      onPermissionRequest: handlePermissionRequest,
       onUserInputRequest: async (turn, isCurrent, agentId, params) => {
         try {
-          const decision = await askClient("agent/requestUserInput", {...params, agentId, sessionId, turnId: turn.turnId});
+          const decision = await askClient("agent/requestUserInput", {...params, agentId, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {})});
           return isCurrent() ? decision : {cancelled: true, answers: {}};
         } catch {
           return {cancelled: true, answers: {}};
@@ -1952,8 +1916,24 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     const isCurrent = () => turn && !turn.cancelled && !drv.closed &&
       drivers.get(key) === drv && drv.driverGeneration === driverGeneration &&
       activeTurns.get(key) === turn && turn.turnId === turnId && turn.driverGeneration === driverGeneration;
+    const isSafeOutOfTurnEvent = evt => {
+      if (!evt || typeof evt !== "object") return false;
+      if (evt.kind === "notice" || evt.kind === "pi-editor-text" || evt.kind === "omp-lifecycle") return true;
+      const su = evt.update?.sessionUpdate;
+      return su === "available_commands_update"
+        || su === "config_option_update"
+        || su === "session_info_update"
+        || su === "session_title_update"
+        || su === "usage_update"
+        || su === "compaction_update";
+    };
     drv.isCurrentTurn = isCurrent;
-    drv.onEvent = evt => { if (isCurrent()) onEvent(turn, evt); };
+    drv.onEvent = evt => {
+      if (isCurrent()) onEvent(turn, evt);
+      else if (!drv.closed && drivers.get(key) === drv && drv.driverGeneration === driverGeneration && isSafeOutOfTurnEvent(evt)) {
+        onEvent(null, evt);
+      }
+    };
     if (onPermissionRequest) drv.onPermissionRequest = (...args) => isCurrent()
       ? onPermissionRequest(turn, isCurrent, ...args) : {outcome: {outcome: "cancelled"}};
     if (onUserInputRequest) drv.onUserInputRequest = (...args) => isCurrent()
@@ -2022,6 +2002,15 @@ function resolveManifestOrNull(agentId) {
   return null;
 }
 
+function checkBotDriver(m, binding, params) {
+  if (binding == null) return;
+  if (m.protocol !== "plugin-driver" || binding !== pluginKernel.botDriverBinding(m.id)) {
+    throw new Error("Bot 驱动已变化，请重新选择插件");
+  }
+  if (params.allowDelegation || params.provider || params.apiKey || params.bypassPermissions ||
+      params.mode && params.mode !== "plan") throw new Error("插件 Bot 仅支持本地只读讨论");
+}
+
 function requireManifest(agentId, actionLabel = "") {
   const m = resolveManifestOrNull(agentId);
   if (m) return m;
@@ -2054,15 +2043,18 @@ async function prepareNativeCli(cwd, options) {
     const {binary} = await resolveCliInstallation(agentId);
     if (typeof options.wire !== "string" || !options.wire.trim()) throw new Error("Codex 服务商标识无效");
     env.CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, ".codex");
-    const args = [binary, "-c", "thread_unload_delay_secs=0", "-c", "model_provider=" + JSON.stringify(options.wire)];
+    const args = [binary, "-c", "thread_unload_delay_secs=0", "-c", "features.apps=false", "-c", "model_provider=" + JSON.stringify(options.wire)];
     if (options.baseUrl) {
       const url = new URL(options.baseUrl);
-      if (!/^(?:solbraid|galiais_[a-z0-9_-]+)$/i.test(options.wire) || url.protocol !== "http:" ||
+      if ((options.wire !== legacyName && !/^(?:galiais|galiais_[a-z0-9_-]+)$/i.test(options.wire)) || url.protocol !== "http:" ||
           url.hostname !== "127.0.0.1" || !url.port || url.username || url.password || url.search || url.hash ||
           !/^\/openai-responses\/[a-z0-9_-]+\/sid\/[a-f0-9-]+$/i.test(url.pathname)) throw new Error("Codex 会话网关地址无效");
       args.push("-c", "model_providers." + options.wire + ".base_url=" + JSON.stringify(url.href));
     }
     if (options.approvalPolicy) args.push("--ask-for-approval", options.approvalPolicy);
+    if (typeof options.effort === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(options.effort)) {
+      args.push("-c", "model_reasoning_effort=" + JSON.stringify(options.effort));
+    }
     if (model) args.push("--model", model);
     args.push("resume", sessionId);
     return {argv: args, env};
@@ -2083,12 +2075,88 @@ async function prepareNativeCli(cwd, options) {
     if (!bin) throw new Error("尚未安装 Pi CLI，请先在「Agent 管理」中安装 Pi");
     const piEnv = baseEnv(m, options.provider || null, networkConfig, userEnv, options.apiKey || null, sessionId);
     const record = await loadStoredSession(agentId, sessionId).catch(() => null);
-    const args = [bin];
+    const piSessionDir = path.join(sessionsDirForAgent(agentId), ".pi-sessions");
+    await fs.mkdir(piSessionDir, {recursive: true, mode: 0o700}).catch(() => {});
+    const args = [bin, "--session-dir", piSessionDir];
+    if (options.provider?.id && gatewayConfig?.port > 0 && gatewayConfig?.token) {
+      const baseAgentDir = piEnv.PI_CODING_AGENT_DIR || piAgentDirForAgent(agentId);
+      const safeSid = String(sessionId || "tui").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+      const overlayDir = path.join(baseAgentDir, ".galiais-sessions", safeSid);
+      const prepared = await preparePiGatewayAgentDir({
+        agentId,
+        baseAgentDir,
+        overlayDir,
+        providerInfo: options.provider,
+        gatewayConfig,
+        sessionId,
+        modelId: model || options.provider.model || record?.model || null,
+      });
+      piEnv.PI_CODING_AGENT_DIR = prepared.overlayDir;
+      piEnv.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
+      args.push("--provider", prepared.providerKey);
+      if (prepared.defaultModelId) args.push("--model", prepared.defaultModelId);
+    } else if (model) {
+      args.push("--model", model);
+    }
+    const effort = typeof options.effort === "string" ? options.effort.trim().toLowerCase() : String(record?.effort || "").trim().toLowerCase();
+    if (["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)) {
+      args.push("--thinking", effort);
+    }
     if (record?.remoteSessionId && record.remoteSessionId.endsWith(".jsonl")) {
       args.push("--session", record.remoteSessionId);
     }
-    if (model) args.push("--model", model);
     return {argv: args, env: piEnv};
+  }
+  if (isOpenCodeEngine(agentId)) {
+    const m = requireManifest(agentId);
+    const bin = await resolveBinary(m);
+    if (!bin) throw new Error("尚未安装 OpenCode CLI，请先在「Agent 管理」中安装 OpenCode");
+    const ocEnv = baseEnv(m, options.provider || null, networkConfig, userEnv, options.apiKey || null, sessionId);
+    const record = await loadStoredSession(agentId, sessionId).catch(() => null);
+    const cfg = parseOpenCodeConfigContent(ocEnv.OPENCODE_CONFIG_CONTENT);
+    let cfgDirty = false;
+    if (options.provider?.id) {
+      if (gatewayConfig?.token) ocEnv.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
+      const gw = buildOpenCodeGatewayConfig(options.provider, agentId, sessionId);
+      cfg.providers = {
+        ...(cfg.providers && typeof cfg.providers === "object" && !Array.isArray(cfg.providers) ? cfg.providers : {}),
+        [gw.providerKey]: gw.native,
+      };
+      cfgDirty = true;
+    }
+    const wireModel = model ? toWireModel(agentId, options.provider?.id || record?.providerId, model) : "";
+    if (wireModel) {
+      cfg.model = wireModel;
+      cfgDirty = true;
+    }
+    if (cfgDirty) ocEnv.OPENCODE_CONFIG_CONTENT = JSON.stringify(cfg);
+    // OpenCode root TUI has no --model flag (passing it exits with CLI error);
+    // --standalone ensures our per-process OPENCODE_CONFIG_CONTENT is honored instead of a shared daemon.
+    const args = [bin, "--standalone"];
+    if (options.bypassPermissions === true) args.push("--auto");
+    if (record?.remoteSessionId) args.push("--session", record.remoteSessionId);
+    return {argv: args, env: ocEnv};
+  }
+  if (isOmpEngine(agentId)) {
+    const m = requireManifest(agentId);
+    const bin = await resolveBinary(m);
+    if (!bin) throw new Error("尚未安装 OMP CLI，请先在「Agent 管理」中安装 OMP");
+    const ompEnv = baseEnv(m, options.provider || null, networkConfig, userEnv, options.apiKey || null, sessionId);
+    const record = await loadStoredSession(agentId, sessionId).catch(() => null);
+    if (options.provider?.id) {
+      await syncUnifiedGatewayConfig(agentId, options.provider).catch(() => {});
+      if (gatewayConfig?.token) ompEnv.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
+    }
+    const args = [bin];
+    if (options.bypassPermissions === true) args.push("--auto-approve");
+    if (cwd) args.push("--cwd", cwd);
+    if (record?.remoteSessionId) args.push("--resume", record.remoteSessionId);
+    if (model) args.push("--model", toWireModel(agentId, options.provider?.id || record?.providerId, model));
+    const effort = typeof options.effort === "string" ? options.effort.trim().toLowerCase() : String(record?.effort || "").trim().toLowerCase();
+    if (["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)) {
+      args.push("--thinking", effort);
+    }
+    return {argv: args, env: ompEnv};
   }
   const binary = await resolveBinary(requireManifest(agentId));
   if (!binary) throw new Error("此 Agent 没有可用的原生 CLI");
@@ -2100,7 +2168,72 @@ const devTools = createDevToolsHub({
   preparePtyEnv: async cwd => baseEnv(null, null, networkConfig, await envSsh.loadEffectiveUserEnv(cwd, process.env.PATH || "")),
 });
 
-const pluginKernel = new PluginKernel({home: HOME, onNotify: notify});
+async function invokePluginLlmViaGateway({pluginId, model = "", system = "", messages = [], maxTokens = 1024, temperature, signal = null}) {
+  if (!gatewayConfig?.port || !gatewayConfig?.token) {
+    throw new Error("本地统一服务商网关未就绪，请先配置并启用默认模型服务商");
+  }
+  const bound = [...providerBindings.values()].find(p => p && p.id);
+  if (!bound?.id) throw new Error("尚未绑定可用模型服务商，无法执行插件 llm.invoke");
+  const modelName = model || bound.defaultModel || bound.model || "default";
+  const allMessages = [
+    ...(system ? [{role: "system", content: system}] : []),
+    ...messages,
+  ];
+  const url = `http://127.0.0.1:${gatewayConfig.port}/openai-chat/${encodeURIComponent(bound.id)}/v1/chat/completions`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${gatewayConfig.token}`,
+      "X-PurrCat-Plugin": String(pluginId || ""),
+    },
+    body: JSON.stringify({
+      model: modelName,
+      messages: allMessages,
+      max_tokens: maxTokens,
+      stream: false,
+      ...(temperature !== undefined ? {temperature} : {}),
+    }),
+    signal: signal ? AbortSignal.any([AbortSignal.timeout(60_000), signal]) : AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`宿主模型调用失败 HTTP ${res.status}：${errText.slice(0, 200)}`);
+  }
+  const data = await res.json();
+  const text = String(data?.choices?.[0]?.message?.content ?? data?.text ?? "");
+  return {
+    ok: true,
+    text,
+    model: data?.model || modelName,
+    usage: data?.usage || null,
+  };
+}
+
+const pluginKernel = new PluginKernel({
+  home: HOME,
+  onNotify: notify,
+  onInvokeLlm: invokePluginLlmViaGateway,
+});
+const pluginMarketIdle = () => !activeTurns.size && !busySessions.size && !preparingPrompts.size && !pluginKernel.activeDriverRuns.size;
+const pluginMarket = createPluginMarket({home: HOME, kernel: pluginKernel, canAutoUpdate: pluginMarketIdle});
+pluginKernel.onRollbackSync = pluginId => pluginMarket.syncAfterRollback?.(pluginId);
+let marketTimer;
+function schedulePluginUpdates(delay = 30000) {
+  clearTimeout(marketTimer);
+  marketTimer = setTimeout(async () => {
+    const idle = pluginMarketIdle() && !pluginKernel.state.safeMode;
+    try {
+      if (idle) {
+        const {results} = await pluginMarket.autoUpdate({refresh: true});
+        if (results.length) notify("plugins/updateResults", {results});
+      }
+    } catch (error) {
+      console.error("插件自动检查失败", error.message);
+    } finally { schedulePluginUpdates(idle ? 6 * 3600000 : 5 * 60000); }
+  }, delay);
+  marketTimer.unref();
+}
 const accountPoolStore = new AccountPoolStore({home: HOME});
 const agyHiddenRouter = new AgyHiddenModelRouter({
   home: HOME,
@@ -2131,13 +2264,19 @@ async function syncProfileRouter(id, needControl) {
   if (!router) {
     const dirs = profileMgr.resolveProfilePaths(id, {baseHome: HOME});
     router = new AgyHiddenModelRouter({home: dirs.home, controlHome: HOME, agentId: id,
-      geminiDir: dirs.geminiDir, dataDir: path.join(dirs.root, ".solbraid")});
+      geminiDir: dirs.geminiDir, dataDir: path.join(dirs.root, ".galiais")});
     router.configPath = agyHiddenRouter.configPath;
     profileRouters.set(id, router);
   }
   await router.ensureStarted({forceForAgentControl: needControl});
 }
 let pluginControlServer = null;
+const selfBuildService = createSelfBuildService({home: HOME});
+const studioOverrideService = createStudioOverrideService({
+  home: HOME,
+  isSafeMode: () => Boolean(pluginKernel.state?.safeMode),
+  onChanged: active => notify("plugins/changed", {generationId: pluginKernel.generationId, studioOverrides: active}),
+});
 
 function isHiddenRouterEnabled() {
   const pluginSnap = pluginKernel.snapshot?.()?.plugins?.find?.(p => p.id === AGY_HIDDEN_PLUGIN_ID);
@@ -2148,14 +2287,69 @@ function isHiddenRouterEnabled() {
 function mergeHiddenModelsIntoRawList(rawList) {
   const base = Array.isArray(rawList) ? [...rawList] : [];
   if (!isHiddenRouterEnabled()) return base;
-  const existingIds = new Set(base.map(m => String(m?.modelId || m?.id || "").trim().toLowerCase()));
+  const existingBases = new Set();
+  for (const m of base) {
+    const id = String(m?.modelId || m?.id || "").trim().toLowerCase();
+    if (!id) continue;
+    existingBases.add(id);
+    existingBases.add(splitAgyModelEffort(id).baseId);
+  }
   for (const hm of AGY_HIDDEN_OFFICIAL_MODELS) {
-    if (!existingIds.has(hm.id.toLowerCase())) {
+    const hid = hm.id.toLowerCase();
+    if (!existingBases.has(hid) && !existingBases.has(hid.replace(/-thinking$/, ""))) {
       base.push({modelId: hm.id, name: hm.name, hiddenOfficial: true, badge: hm.badge});
     }
   }
   return base;
 }
+
+const hostAutomation = Object.freeze({
+  ...createMobileAutomation(askClient),
+  ...createColabCliBridge({home: HOME}),
+  async httpGet(rawUrl, opts = {}) {
+    const t0 = Date.now();
+    try {
+      const res = await safeHttpsFetch(rawUrl, {
+        method: "GET",
+        headers: opts?.headers && typeof opts.headers === "object" ? opts.headers : {},
+        timeoutMs: Math.max(1000, Math.min(30_000, Number(opts?.timeoutMs) || 7000)),
+        maxBytes: 512 * 1024,
+        signal: opts?.signal || null,
+      });
+      return {
+        ok: res.ok,
+        statusCode: res.status,
+        latencyMs: res.latencyMs,
+        truncated: Boolean(res.truncated),
+        body: res.body.slice(0, 8192),
+        json: res.json,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 0,
+        latencyMs: Date.now() - t0,
+        body: "",
+        json: null,
+        error: String(err?.message || err).slice(0, 200),
+      };
+    }
+  },
+  async sshExec(host, command, opts = {}) {
+    const target = String(host || "").trim();
+    const cmd = String(command || "").trim();
+    if (!/^[a-zA-Z0-9._@-]{1,64}$/.test(target) || !cmd) {
+      throw new Error("无效的 SSH 主机名或命令");
+    }
+    const timeoutMs = Math.max(2000, Math.min(45_000, Number(opts?.timeoutMs) || 18_000));
+    const {stdout, stderr} = await execFileAsync(
+      "/usr/bin/ssh",
+      ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", "--", target, cmd],
+      {timeout: timeoutMs, maxBuffer: 512 * 1024, signal: opts?.signal},
+    );
+    return {ok: true, stdout: String(stdout || ""), stderr: String(stderr || "")};
+  },
+});
 
 registerBuiltinHostPlugins(pluginKernel, {
   agentRuntime: {
@@ -2165,13 +2359,14 @@ registerBuiltinHostPlugins(pluginKernel, {
   selfEvolution: {
     getControlInfo: () => pluginControlServer ? {socketPath: pluginControlServer.socketPath} : null,
     listSnapshots: id => pluginKernel.listSourceSnapshots(id),
-    getSelfBuildConfig: () => pluginKernel.getSelfBuildConfig(),
+    getSelfBuildConfig: () => selfBuildService.getConfig(),
   },
   usageLedger,
   extSync,
   devTools,
   envSsh,
   worktreeMgr,
+  hostAutomation,
   agyHiddenRouter,
 });
 
@@ -2439,6 +2634,7 @@ function validateAndResolveDelegateRequest(req, {allowUntokenized = false} = {})
   const rawTier = typeof req.serviceTier === "string" ? req.serviceTier : (typeof req.service_tier === "string" ? req.service_tier : "");
   const serviceTier = rawTier.trim() ? rawTier.trim().slice(0, 48) : undefined;
   const resumeSessionId = typeof req.resumeSessionId === "string" && req.resumeSessionId.trim() ? req.resumeSessionId.trim().slice(0, 128) : undefined;
+  const readOnly = req.readOnly === true || req.read_only === true;
   return {
     ctx,
     token: String(req.token || req.delegateToken || "").trim(),
@@ -2453,6 +2649,7 @@ function validateAndResolveDelegateRequest(req, {allowUntokenized = false} = {})
       ...(effort ? {effort} : {}),
       ...(serviceTier ? {serviceTier} : {}),
       ...(resumeSessionId ? {resumeSessionId} : {}),
+      ...(readOnly ? {readOnly: true} : {}),
     },
   };
 }
@@ -2706,15 +2903,28 @@ async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
   const builtinMode = await extSync.readBuiltinMcpMode().catch(() => "native");
   try {
     let managed = await extSync.loadMcpServersForAcp(agentId, cwd);
-    // Antigravity 已自动读取 ~/.gemini/config/mcp_config.json，去除全局重复项避免每次会话重复预热同名 stdio MCP 进程
-    if (isAgyEngine(agentId) && Array.isArray(managed) && managed.length) {
-      const agyMcpPath = path.join(geminiDirForAgent(agentId), "config", "mcp_config.json");
-      const rawCfg = await fs.readFile(agyMcpPath, "utf8").then(JSON.parse).catch(() => null);
-      const globalNames = rawCfg?.mcpServers && typeof rawCfg.mcpServers === "object" ? Object.keys(rawCfg.mcpServers) : [];
-      managed = filterDuplicateAcpMcpServers(managed, globalNames);
+    // Antigravity / OpenCode / OMP 已自动读取各自全局配置文件，去除全局重复项避免每次 ACP 会话重复预热同名 stdio MCP 进程
+    if (Array.isArray(managed) && managed.length) {
+      let globalNames = [];
+      if (isAgyEngine(agentId)) {
+        const agyMcpPath = path.join(geminiDirForAgent(agentId), "config", "mcp_config.json");
+        const rawCfg = await fs.readFile(agyMcpPath, "utf8").then(JSON.parse).catch(() => null);
+        if (rawCfg?.mcpServers && typeof rawCfg.mcpServers === "object") globalNames = Object.keys(rawCfg.mcpServers);
+      } else if (isOpenCodeEngine(agentId)) {
+        const ocCfgPath = path.join(homeForAgent(agentId), ".config", "opencode", "opencode.json");
+        const rawCfg = await fs.readFile(ocCfgPath, "utf8").then(JSON.parse).catch(() => null);
+        const ocSrv = rawCfg?.mcp?.servers && typeof rawCfg.mcp.servers === "object" ? rawCfg.mcp.servers : null;
+        if (ocSrv) globalNames = Object.keys(ocSrv);
+      } else if (isOmpEngine(agentId)) {
+        const ompMcpPath = path.join(ompAgentDirectoryForAgent(agentId), "mcp.json");
+        const rawCfg = await fs.readFile(ompMcpPath, "utf8").then(JSON.parse).catch(() => null);
+        if (rawCfg?.mcpServers && typeof rawCfg.mcpServers === "object") globalNames = Object.keys(rawCfg.mcpServers);
+      }
+      if (globalNames.length) managed = filterDuplicateAcpMcpServers(managed, globalNames);
     }
     if (Array.isArray(managed) && managed.length) {
       managed = [...managed].sort((a, b) => String(a?.name || "").localeCompare(String(b?.name || "")));
+      if (resolveHarnessCapabilities(agentId).pruneUnstartableMcp) managed = pruneUnstartableMcpServers(managed).runnable;
       list.push(...managed);
     }
   } catch {}
@@ -2725,7 +2935,7 @@ async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
     return list;
   }
   const tok = ensureSessionDelegateToken(agentId, sessionId, cwd);
-  // 原生模式下不向 ACP 注入 stdio `galiais` 子进程（直接由原生 `solbraid delegate` CLI 走统一控制总线，无 3m0s MCP 超时）；
+  // 原生模式下不向 ACP 注入 stdio `galiais` 子进程（直接由原生 `galiais delegate` CLI 走统一控制总线，无 3m0s MCP 超时）；
   // 仅 compat 兼容模式按需挂载重构后的 delegate-mcp.mjs（含异步 start/wait/status/list）。
   if (builtinMode !== "compat") return list;
   const sock = await ensureHubDelegateServer();
@@ -2742,68 +2952,6 @@ async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
 }
 
 const replayingSessions = new Set();
-/** 恢复期间按会话有界收集的历史重放事件（供可选 catch-up 合并，上限防内存膨胀）。 */
-const replayBuffers = new Map();
-
-/** 将 ACP resume 期间重放的消息类事件聚合为 Hub 消息记录（仅用于本地历史缺失时的 catch-up）。 */
-function messagesFromAcpReplayFrames(frames) {
-  const out = [];
-  let userBuf = "";
-  let agentBuf = "";
-  const flushUser = () => {
-    const t = userBuf.trim();
-    userBuf = "";
-    if (t) out.push({id: randomUUID(), role: "user", text: t, ts: Date.now()});
-  };
-  const flushAgent = () => {
-    const t = agentBuf.trim();
-    agentBuf = "";
-    if (t) out.push({id: randomUUID(), role: "agent", text: t, ts: Date.now()});
-  };
-  const tools = new Map();
-  for (const evt of Array.isArray(frames) ? frames : []) {
-    const upd = evt?.update;
-    if (!evt || evt.kind !== "acp-update" || !upd || typeof upd !== "object") continue;
-    const su = upd.sessionUpdate;
-    if (su === "user_message_chunk") {
-      const txt = typeof upd.content?.text === "string" ? upd.content.text : (typeof upd.text === "string" ? upd.text : "");
-      if (txt) { flushAgent(); userBuf += txt; }
-    } else if (su === "agent_message_chunk") {
-      const txt = typeof upd.content?.text === "string" ? upd.content.text : (typeof upd.text === "string" ? upd.text : "");
-      if (txt) { flushUser(); agentBuf += txt; }
-    } else if (su === "agent_message_complete") {
-      flushAgent();
-    } else if (su === "tool_call" || su === "tool_call_update") {
-      flushUser(); flushAgent();
-      const tid = String(upd.toolCallId || `replay-tool-${tools.size}`);
-      const cur = tools.get(tid) || {id: tid, name: String(upd.title || "工具"), kind: String(upd.kind || ""), input: "", result: "", status: "completed"};
-      if (upd.title) cur.name = String(upd.title);
-      if (upd.kind) cur.kind = String(upd.kind);
-      if (upd.rawInput != null) cur.input = typeof upd.rawInput === "string" ? upd.rawInput : JSON.stringify(upd.rawInput);
-      if (upd.rawOutput != null) {
-        const ro = upd.rawOutput;
-        cur.result = typeof ro === "string" ? ro : (typeof ro?.output === "string" ? ro.output : JSON.stringify(ro));
-      }
-      const st = String(upd.status || "").toLowerCase();
-      if (st) cur.status = st === "failed" ? "failed" : (["cancelled", "canceled", "declined"].includes(st) ? "declined" : (st === "completed" ? "completed" : "running"));
-      tools.set(tid, cur);
-    } else if (su === "session_info_update") {
-      // 忽略标题等会话级信息
-    }
-  }
-  flushUser(); flushAgent();
-  for (const t of tools.values()) {
-    out.push({...t, role: "tool", ts: Date.now()});
-  }
-  return out;
-}
-
-function missingNativeConversation(message) {
-  if (/\b(?:token|credentials?|authentication|authorization)\b/i.test(message)) return false;
-  const detail = message.replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, "")
-    .replace(/[\s:"'\x60]+/g, " ");
-  return /\b(?:unknown|invalid|no such) (?:session|conversation|trajectory)\b|\b(?:session|conversation|trajectory)(?: (?:with )?id)? (?:was |is )?(?:not found|does not exist|expired)\b/i.test(detail);
-}
 
 function setRecordRemoteSessionId(record, nextId) {
   if (!record || typeof record !== "object") return;
@@ -2867,10 +3015,10 @@ async function attachAcpSession(driver, record, options = {}) {
       }
     }
   }
-  const servers = await mcpServersForSession(record.agentId, record.id, record.cwd, record.allowDelegation === true);
+  const servers = record.launchOpts?.remoteEndpointId ? [] : await mcpServersForSession(record.agentId, record.id, record.cwd, record.allowDelegation === true);
   const extraDirs = Array.isArray(record.additionalDirectories) ? record.additionalDirectories : [];
-  const agySessionMeta = isAgyEngine(record.agentId)
-    ? buildAgySessionMeta(readAgentControlProfileSync(record.agentId, {home: HOME}), HOME)
+  const agySessionMeta = !record.launchOpts?.remoteEndpointId && isAgyEngine(record.agentId)
+    ? buildAgySessionMeta(readLaunchControlSync(record.agentId, {home: HOME}), HOME)
     : null;
   let meta = null;
   let createdFresh = false;
@@ -2886,19 +3034,8 @@ async function attachAcpSession(driver, record, options = {}) {
     } else {
       const sessKey = `${record.agentId}:${record.id}`;
       replayingSessions.add(sessKey);
-      replayBuffers.set(sessKey, []);
       try {
         meta = await driver.resumeSession(record.remoteSessionId, record.cwd, servers, extraDirs);
-        // resume 重放 catch-up：本地历史缺失对话消息时，用重放帧重建并落盘，避免重开会话空白。
-        const existingMsgs = Array.isArray(record.messages) ? record.messages : [];
-        const hasDialog = existingMsgs.some(m => (m?.role === "user" || m?.role === "agent") && typeof m.text === "string" && m.text.trim());
-        if (!hasDialog) {
-          const rebuilt = messagesFromAcpReplayFrames(replayBuffers.get(sessKey) || []);
-          if (rebuilt.length) {
-            record.messages = [...existingMsgs.filter(m => m?.role !== "notice"), ...rebuilt];
-            await saveSession(record).catch(() => {});
-          }
-        }
       } catch (resumeErr) {
         const msg = String(resumeErr?.message || "");
         if (!isAgyModelCatalogError(msg) && (resumeErr?.code === -32002 || missingNativeConversation(msg))) {
@@ -2913,7 +3050,6 @@ async function attachAcpSession(driver, record, options = {}) {
         }
       } finally {
         replayingSessions.delete(sessKey);
-        replayBuffers.delete(sessKey);
       }
     }
   } else {
@@ -2923,10 +3059,15 @@ async function attachAcpSession(driver, record, options = {}) {
     meta = created;
     createdFresh = true;
   }
+  const normalizedMetaConfig = normalizeConfigOptionsForAgent(record.agentId, record.providerId, meta?.configOptions);
+  if (Array.isArray(meta?.configOptions) && meta.configOptions.length > 0) {
+    meta.configOptions = normalizedMetaConfig.configOptions;
+    if (Object.keys(normalizedMetaConfig.aliases).length) record.acpConfigAliases = normalizedMetaConfig.aliases;
+    else delete record.acpConfigAliases;
+  }
+  const configModels = modelsFromConfigOptions(meta?.configOptions);
   const loadedModelCount = Array.isArray(meta?.models?.availableModels) ? meta.models.availableModels.length : 0;
-  const loadedModelCfgCount = Array.isArray(meta?.configOptions)
-    ? (meta.configOptions.find(opt => opt?.id === "model")?.options?.length || 0)
-    : 0;
+  const loadedModelCfgCount = configModels.length;
   const hasModelCatalog = loadedModelCount > 0 || loadedModelCfgCount > 0;
   driver._modelCatalogLoaded = hasModelCatalog;
   // Antigravity 在锁屏/后台断网期间冷启动时，session/resume 虽能从本地 SQLite 成功返回，
@@ -2934,31 +3075,45 @@ async function attachAcpSession(driver, record, options = {}) {
   // "failed to construct executor: unknown model key MODEL_PLACEHOLDER_...: model not found"。
   // 此处直接拦截并交由上层等待网络恢复后干净重建。
   if (isAgyEngine(record.agentId) && options.requireModelCatalog !== false && !hasModelCatalog) {
-    const err = new Error("Antigravity 模型目录初始化失败。后台网络受限，模型配置未加载");
+    const diag = await diagnoseAgyModelCatalogFailure(driver._agyLogFile).catch(() => null);
+    const reasonLabel = diag?.reasonLabel || "网络或代理异常导致模型配置未加载";
+    const detail = diag?.detail || "";
+    const msg = detail ? `Antigravity 模型目录初始化失败：${reasonLabel}（${detail}）` : `Antigravity 模型目录初始化失败：${reasonLabel}`;
+    const err = new Error(msg);
     err.code = "ACP_MODEL_CATALOG_UNAVAILABLE";
-    err.retryable = true;
-    err.needsNetworkWait = true;
+    err.retryable = diag ? diag.retryable !== false : true;
+    err.needsNetworkWait = diag ? diag.needsNetworkWait === true : true;
+    err.reasonLabel = reasonLabel;
+    if (detail) err.detail = detail;
+    if (diag?.kind) err.catalogFailureKind = diag.kind;
     throw err;
   }
   if (loadedModelCount > 0) {
     if (isAgyEngine(record.agentId)) {
-      cachedAgyRawModels = meta.models.availableModels;
+      if (!record.launchOpts?.remoteEndpointId) setCachedAgyRawModels(meta.models.availableModels);
       record.availableModels = groupAgyModelsList(meta.models.availableModels);
     } else {
-      record.availableModels = meta.models.availableModels;
+      record.availableModels = normalizeGatewayModels(record.agentId, record.providerId, meta.models.availableModels);
     }
+  } else if (configModels.length > 0) {
+    record.availableModels = configModels;
   }
-  if (Array.isArray(meta?.modes?.availableModes) && meta.modes.availableModes.length > 0) record.availableModes = meta.modes.availableModes;
+  const recordManifest = manifests.get(record.agentId) || null;
+  const normalizedModes = availableModesForManifest(recordManifest, meta?.modes?.availableModes, meta?.configOptions);
+  if (normalizedModes.length) record.modeViaConfig = !meta?.modes?.availableModes?.length;
+  if (normalizedModes.length > 0) record.availableModes = normalizedModes;
+  else if (recordManifest?.capabilities?.modes === false) record.availableModes = [];
   if (Array.isArray(meta?.configOptions) && meta.configOptions.length > 0) record.configOptions = meta.configOptions;
   // 恢复既有远端会话时仅在远端值与本地记录不一致（或离线修改过设置）时才下发 setModel/setMode/setConfigOption，
   // 避免无谓重放设置变更破坏 Antigravity 服务端 Prompt Cache 与注入多余的 USER_SETTINGS_CHANGE。
+  const remoteModelWire = meta?.models?.currentModelId || null;
   const remoteConfigModel = Array.isArray(meta?.configOptions)
     ? (meta.configOptions.find(opt => opt?.id === "model")?.currentValue || null)
     : null;
-  const remoteModel = meta?.models?.currentModelId || remoteConfigModel || null;
-  const remoteMode = meta?.modes?.currentModeId || null;
+  const remoteModel = toAppModel(record.agentId, record.providerId, remoteModelWire) || remoteConfigModel || null;
+  const remoteMode = normalizedModes.length ? reportedMode(meta) : null;
   const remoteThought = Array.isArray(meta?.configOptions)
-    ? (meta.configOptions.find(opt => opt?.id === "thought_level")?.currentValue || null)
+    ? (thoughtConfigOption(meta.configOptions)?.currentValue || null)
     : null;
   const isOfficialAgy = isAgyEngine(record.agentId) && !record.providerId;
   const currentAgyIdentity = isOfficialAgy ? getOfficialAccountIdentity("antigravity") : null;
@@ -3046,10 +3201,12 @@ async function attachAcpSession(driver, record, options = {}) {
       ? resolveAgyConcreteModel(record.model, record.effort, null, record.availableModels)
       : record.model;
     const targetModel = concrete || record.model;
+    const targetModelWire = toWireModel(record.agentId, record.providerId, targetModel);
     const remoteSplit = isAgyEngine(record.agentId) && remoteModel ? splitAgyModelEffort(remoteModel) : null;
     const targetSplit = isAgyEngine(record.agentId) ? splitAgyModelEffort(targetModel) : null;
     const remoteMatchesPinned = remoteModel !== null && (
       remoteModel === targetModel ||
+      (remoteModelWire !== null && remoteModelWire === targetModelWire) ||
       (isAgyEngine(record.agentId) &&
         remoteSplit?.baseId && targetSplit?.baseId &&
         remoteSplit.baseId === targetSplit.baseId &&
@@ -3060,7 +3217,7 @@ async function attachAcpSession(driver, record, options = {}) {
       ? !remoteMatchesPinned
       : (isAgyEngine(record.agentId) || createdFresh || record._pendingModelSync === true);
     if (needModelSync) {
-      const setOk = await driver.setModel(record.remoteSessionId, targetModel).then(() => true, () => false);
+      const setOk = await driver.setModel(record.remoteSessionId, targetModelWire).then(() => true, () => false);
       if (setOk) {
         activeRemoteModel = targetModel;
         modelSwitchedToTarget = true;
@@ -3075,10 +3232,13 @@ async function attachAcpSession(driver, record, options = {}) {
       } else if (typeof driver.setConfigOption === "function") {
         const fallbackVal = isAgyEngine(record.agentId)
           ? (targetSplit?.baseId || record.model)
-          : targetModel;
+          : targetModelWire;
         const cfgRes = await driver.setConfigOption(record.remoteSessionId, "model", fallbackVal).catch(() => null);
-        if (Array.isArray(cfgRes?.configOptions)) record.configOptions = cfgRes.configOptions;
-        else if (cfgRes) record.configOptions = updateConfigOptionValues(record.configOptions, {model: fallbackVal});
+        if (Array.isArray(cfgRes?.configOptions)) {
+          const normalized = normalizeConfigOptionsForAgent(record.agentId, record.providerId, cfgRes.configOptions);
+          record.configOptions = normalized.configOptions;
+          if (Object.keys(normalized.aliases).length) record.acpConfigAliases = normalized.aliases;
+        } else if (cfgRes) record.configOptions = updateConfigOptionValues(record.configOptions, {model: targetModel});
       }
     }
   }
@@ -3102,22 +3262,24 @@ async function attachAcpSession(driver, record, options = {}) {
     });
   }
   if (record.mode && record.mode !== "bypass") {
-    const needModeSync = remoteMode !== null
-      ? remoteMode !== record.mode
-      : (createdFresh || record._pendingModeSync === true);
-    if (needModeSync) {
-      const modeOk = await driver.setMode(record.remoteSessionId, record.mode).then(() => true, () => false);
-      if (modeOk) {
-        record.configOptions = updateConfigOptionValues(record.configOptions, {mode: record.mode});
+    const wireMode = resolveAcpWireMode(record.agentId, record.mode, record.availableModes, isAgyEngine);
+    const needModeSync = remoteMode !== null ? remoteMode !== wireMode : (createdFresh || record._pendingModeSync === true);
+    if (needModeSync || (record.botSession && isUnifiedGatewayEngine(record.agentId) && !remoteMode)) {
+      try {
+        await applyAcpMode(driver, record.remoteSessionId, wireMode, record.modeViaConfig);
+        record.configOptions = updateConfigOptionValues(record.configOptions, {mode: wireMode});
+      } catch (error) {
+        if (record.botSession || isUnifiedGatewayEngine(record.agentId)) throw error;
+        // Some non-Bot drivers do not implement mode sync on resume.
       }
     }
   }
   if (record.effort) {
     // Antigravity 的 concrete model（如 gemini-4-neon-xhigh）已内嵌推理档位，setModel 成功切换后无需再重复调用 setConfigOption(thought_level)
     const effortCoveredByModel = modelSwitchedToTarget
-      && agyConcreteModelCoversEffort(record.agentId, activeRemoteModel, record.effort);
+      && agyConcreteModelCoversEffort(record.agentId, activeRemoteModel, record.effort, isAgyEngine);
     const currentThought = Array.isArray(record.configOptions)
-      ? (record.configOptions.find(opt => opt?.id === "thought_level")?.currentValue || null)
+      ? (thoughtConfigOption(record.configOptions)?.currentValue || null)
       : remoteThought;
     const needEffortSync = !effortCoveredByModel && (
       currentThought !== null
@@ -3125,9 +3287,10 @@ async function attachAcpSession(driver, record, options = {}) {
         : (createdFresh || record._pendingEffortSync === true)
     );
     if (needEffortSync) {
-      const cfgRes = await driver.setConfigOption(record.remoteSessionId, "thought_level", record.effort).catch(() => null);
+      const effortConfigId = record.acpConfigAliases?.thought_level || "thought_level";
+      const cfgRes = await driver.setConfigOption(record.remoteSessionId, effortConfigId, record.effort).catch(() => null);
       if (Array.isArray(cfgRes?.configOptions)) {
-        record.configOptions = cfgRes.configOptions;
+        record.configOptions = normalizeConfigOptionsForAgent(record.agentId, record.providerId, cfgRes.configOptions).configOptions;
       } else if (cfgRes) {
         record.configOptions = updateConfigOptionValues(record.configOptions, {thought_level: record.effort});
       }
@@ -3139,978 +3302,15 @@ async function attachAcpSession(driver, record, options = {}) {
   driver._attachedSessionId = record.remoteSessionId;
 }
 
-const AGY_EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/i;
-const AGY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
-let cachedAgyRawModels = [];
-
-function updateConfigOptionValues(configOptions, patch) {
-  if (!Array.isArray(configOptions) || !patch || typeof patch !== "object") return configOptions || [];
-  return configOptions.map(opt => {
-    if (!opt || !Object.hasOwn(patch, opt.id)) return opt;
-    const nextVal = patch[opt.id];
-    return nextVal ? {...opt, currentValue: nextVal} : opt;
-  });
-}
-
-function agyConcreteModelCoversEffort(agentId, concreteModel, desiredEffort) {
-  if (!isAgyEngine(agentId) || !concreteModel || !desiredEffort) return false;
-  const {effort} = splitAgyModelEffort(concreteModel);
-  return Boolean(effort) && effort === String(desiredEffort).trim().toLowerCase();
-}
-
-function splitAgyModelEffort(rawId) {
-  const clean = String(rawId || "").trim();
-  if (!clean) return {baseId: "", effort: null};
-  const m = AGY_EFFORT_SUFFIX.exec(clean);
-  if (!m) return {baseId: clean, effort: null};
-  return {baseId: clean.slice(0, -m[0].length), effort: m[1].toLowerCase()};
-}
-
-function groupAgyModelsList(rawList) {
-  const grouped = new Map();
-  for (const item of rawList || []) {
-    const id = String(item?.modelId || item?.id || "").trim();
-    if (!id) continue;
-    const rawName = String(item?.name || id).trim();
-    const {baseId, effort} = splitAgyModelEffort(id);
-    const cleanName = effort ? rawName.replace(/\s*\((?:low|medium|high|xhigh|extra|max)\)\s*$/i, "").trim() : rawName;
-    if (!grouped.has(baseId)) {
-      grouped.set(baseId, {
-        id: baseId,
-        modelId: baseId,
-        name: cleanName || baseId,
-        efforts: [],
-        variants: [],
-        variantMap: {},
-      });
-    }
-    const entry = grouped.get(baseId);
-    if (effort) {
-      if (!entry.efforts.includes(effort)) entry.efforts.push(effort);
-      entry.variantMap[effort] = id;
-    } else {
-      entry.variantMap.default = id;
-    }
-    if (!entry.variants.includes(id)) entry.variants.push(id);
-  }
-  return [...grouped.values()].map(entry => ({
-    ...entry,
-    efforts: entry.efforts.sort((a, b) => AGY_EFFORT_ORDER.indexOf(a) - AGY_EFFORT_ORDER.indexOf(b)),
-  }));
-}
-
-function resolveAgyConcreteModel(modelId, effort, knownModels = null, fallbackGroupedModels = null) {
-  const clean = String(modelId || "").trim();
-  if (!clean) return null;
-  const source = Array.isArray(knownModels) && knownModels.length ? knownModels : cachedAgyRawModels;
-  const rawIds = new Set(source.map(m => String(m?.modelId || m?.id || "").trim()).filter(Boolean));
-  // 进程重启后内存 cachedAgyRawModels 为空时，回退读取持久化在会话中的 grouped availableModels 变体表
-  if (rawIds.size === 0 && Array.isArray(fallbackGroupedModels)) {
-    for (const g of fallbackGroupedModels) {
-      if (Array.isArray(g?.variants)) {
-        for (const v of g.variants) {
-          const s = String(v || "").trim();
-          if (s) rawIds.add(s);
-        }
-      }
-      if (g?.variantMap && typeof g.variantMap === "object") {
-        for (const v of Object.values(g.variantMap)) {
-          const s = String(v || "").trim();
-          if (s) rawIds.add(s);
-        }
-      }
-    }
-  }
-  const {baseId, effort: embeddedEffort} = splitAgyModelEffort(clean);
-  const desiredEffort = String(effort || embeddedEffort || "").trim().toLowerCase();
-  if (desiredEffort) {
-    const candidate = `${baseId}-${desiredEffort}`;
-    if (rawIds.has(candidate)) return candidate;
-  }
-  if (rawIds.has(clean)) return clean;
-  // 若传入的是分组基名（如 gemini-4-neon），优先挑选默认 high -> medium -> 任意可用变体
-  for (const pref of ["high", "medium", "low", "xhigh", "max"]) {
-    const c = `${baseId}-${pref}`;
-    if (rawIds.has(c)) return c;
-  }
-  return clean;
-}
-
-/** 为每个自定义服务商会话生成独立隔离 settings 文件，消除多并发会话竞争同一文件，且不污染用户 settings.json。 */
-async function writeAgyCustomSettings(providerInfo, model, sessionId = "default", targetHome = HOME) {
-  if (!providerInfo?.id) return null;
-  const dir = path.join(targetHome || HOME, ".gemini", "antigravity-cli", "solbraid-sessions");
-  await fs.mkdir(dir, {recursive: true, mode: 0o700});
-  const safeSid = String(sessionId || "default").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
-  const settingsPath = path.join(dir, `settings-${safeSid}.json`);
-  const tmpPath = `${settingsPath}.${randomBytes(4).toString("hex")}.tmp`;
-  const modelName = String(model || providerInfo.model || "gemini-2.5-pro").trim();
-  const payload = {
-    modelProvider: "gemini",
-    model: modelName,
-    customModelsConfig: {
-      // CLI 的 customModels 是按模型选择键索引的对象（不是数组）；名称须与 --model 一致。
-      // gemini 指 CLI 到本地网关的协议，上游模型可以是 GPT/Claude 等任意自定义名称。
-      customModels: {[modelName]: {apiProvider: "gemini", modelName}},
-    },
-  };
-  await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2) + "\n", {mode: 0o600});
-  await fs.rename(tmpPath, settingsPath);
-  return settingsPath;
-}
-
-function inferModelContextWindow(model, isCustomProvider = false) {
-  const m = String(model || "").trim().toLowerCase();
-  if (m.includes("[1m]") || m.includes("1m-context")) return 1_000_000;
-  if (m.startsWith("gemini") || m.includes("gemini-")) return 1_048_576;
-  if (m.startsWith("gpt-4.1")) return 1_047_576;
-  if (m.startsWith("gpt-6.2-sol") || m.startsWith("gpt-6.1-sol") || m.startsWith("gpt-6.1-terra")) return 500_000;
-  if (m.startsWith("gpt-daybreak-red")) return 372_000;
-  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.includes("codex") || m.startsWith("gpt-daybreak")) return 272_000;
-  if (m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) return 200_000;
-  if (m.startsWith("claude") || m.includes("claude-")) return 200_000;
-  if (m.includes("qwen3") || m.includes("qwen-3")) return 262_144;
-  if (m.includes("kimi") || m.includes("moonshot") || m.includes("grok-4") || m.includes("grok-3") || m.includes("doubao")) return 256_000;
-  if (m.includes("glm-5") || m.includes("minimax")) return 200_000;
-  if (m.includes("deepseek") || m.includes("glm-4") || m.includes("gpt-4") || m.includes("gpt-oss") || m.includes("qwen")) return 128_000;
-  return isCustomProvider ? 128_000 : 1_048_576;
-}
-
-/** 将各驱动返回的 input/cache/output 归一化为统一总输入口径（totalIn = uncached + cacheRead + cacheWrite）。 */
-function resolveNormalizedTotalInput(rawIn, outTok, cacheR, cacheW, rawTotal, exclusiveByDefault = false, reasoningTok = 0) {
-  const inNum = Math.max(0, Number(rawIn || 0));
-  const cSum = Math.max(0, Number(cacheR || 0)) + Math.max(0, Number(cacheW || 0));
-  const outNum = Math.max(0, Number(outTok || 0));
-  const reasonNum = Math.max(0, Number(reasoningTok || 0));
-  const totNum = Math.max(0, Number(rawTotal || 0));
-  if (cSum <= 0) return inNum;
-  if (inNum > 0 && inNum < cSum) return inNum + cSum;
-  if (totNum > 0) {
-    const diffExcl = Math.min(
-      Math.abs(totNum - (inNum + cSum + outNum)),
-      Math.abs(totNum - (inNum + cSum + outNum + reasonNum)),
-    );
-    const diffIncl = Math.min(
-      Math.abs(totNum - (inNum + outNum)),
-      Math.abs(totNum - (inNum + outNum + reasonNum)),
-    );
-    if (diffExcl < diffIncl) return inNum + cSum;
-    if (diffIncl < diffExcl) return inNum;
-  }
-  return exclusiveByDefault ? (inNum + cSum) : inNum;
-}
-
-function stepContextTokensOf(u, exclusiveByDefault = false) {
-  if (!u || typeof u !== "object") return 0;
-  const rawIn = Number(u.input_tokens ?? u.inputTokens ?? u.prompt_tokens ?? u.promptTokenCount ?? 0);
-  const outTok = Number(u.output_tokens ?? u.outputTokens ?? u.completion_tokens ?? u.candidatesTokenCount ?? 0);
-  const cacheR = Number(u.cache_read_tokens ?? u.cached_read_tokens ?? u.cachedReadTokens ?? u.cacheReadTokens ?? u.cachedContentTokenCount ?? 0);
-  const cacheW = Number(u.cache_write_tokens ?? u.cached_write_tokens ?? u.cachedWriteTokens ?? u.cacheWriteTokens ?? 0);
-  const reasoning = Number(u.thinking_tokens ?? u.thoughtTokens ?? u.reasoningTokens ?? u.thoughtsTokenCount ?? 0);
-  const total = Number(u.total_tokens ?? u.totalTokens ?? u.totalTokenCount ?? 0);
-  if (rawIn > 0 || outTok > 0 || cacheR > 0 || cacheW > 0) {
-    const totalIn = resolveNormalizedTotalInput(rawIn, outTok, cacheR, cacheW, total, exclusiveByDefault, reasoning);
-    return totalIn + Math.max(0, outTok);
-  }
-  return total;
-}
-
-/**
- * stream-json 与原生终端共用的会话参数。推理强度（agyModelOptions）与自定义模型注册
- * （writeAgyCustomSettings 生成 --settings）由调用方处理，两条路径因此保持同一模型、档位与服务商配置。
- */
-function agyConversationArgs({model, effort, mode, remoteSessionId, availableModels, additionalDirectories = [], launchOpts = {}, agentId = "antigravity"}, provider) {
-  const effectiveModel = provider?.id ? (model || provider.model) : resolveAgyConcreteModel(model, effort, null, availableModels);
-  const args = [];
-  if (effectiveModel) args.push("--model", effectiveModel);
-  if (launchOpts?.bypassPermissions || mode === "bypass") args.push("--dangerously-skip-permissions");
-  else if (["accept-edits", "auto", "plan"].includes(mode)) args.push("--mode", mode);
-  if (launchOpts?.sandbox) args.push("--sandbox");
-  if (launchOpts?.agentName) args.push("--agent", launchOpts.agentName);
-  const dirs = Array.isArray(additionalDirectories) && additionalDirectories.length
-    ? additionalDirectories
-    : (Array.isArray(launchOpts?.additionalDirectories) ? launchOpts.additionalDirectories : []);
-  for (const rawDir of dirs.slice(0, 16)) {
-    const clean = typeof rawDir === "string" ? rawDir.trim() : "";
-    if (clean && path.isAbsolute(clean)) args.push("--add-dir", clean);
-  }
-  const ctrl = typeof readAgentControlProfileSync === "function"
-    ? readAgentControlProfileSync(agentId || "antigravity", {home: HOME})
-    : {enabled: false};
-  if (ctrl.enabled) {
-    const inj = ctrl.injections || {};
-    if (inj.agyDisableSlashCommands === true) args.push("--disable-slash-commands");
-    if (inj.agyPrintTimeoutSec != null) args.push("--print-timeout", String(inj.agyPrintTimeoutSec));
-    if (inj.agyOverrideUserAgent?.trim()) args.push("--override_user_agent_name", inj.agyOverrideUserAgent.trim());
-    if (Array.isArray(ctrl.runtime?.extraCliArgs) && ctrl.runtime.extraCliArgs.length) {
-      args.push(...ctrl.runtime.extraCliArgs);
-    }
-  }
-  if (remoteSessionId) args.push("--conversation", remoteSessionId);
-  return {args, effectiveModel};
-}
-
-const AGY_CLI_ONLY_SLASH_RE = /^\/(?:help|model|models|usage|credits|changelog|config|btw|agents|skills|hooks|plugins|permissions|effort)\b/i;
-
-// stdout 的步骤错误和 stderr 的重试日志可能交错到达。以步骤错误为准，
-// 迟到的同一条日志只记录重试信息，保留新步骤的增量前缀和会话内容。
-function createAgyStepRecovery(onEvent, restoreText) {
-  const stepThoughtEmitted = new Map();
-  const stepTextEmitted = new Map();
-  // 正数为待配对的步骤错误，负数为先到的重试日志。每轮会话独立计数。
-  const unpaired = new Map();
-  function pair(reason, delta) {
-    const balance = (unpaired.get(reason) || 0) + delta;
-    if (balance) unpaired.set(reason, balance);
-    else unpaired.delete(reason);
-    return balance;
-  }
-  function rollback() {
-    stepThoughtEmitted.clear();
-    stepTextEmitted.clear();
-    restoreText();
-  }
-  function onStepError(su, reason) {
-    pair(reason, 1);
-    rollback();
-    onEvent({kind: "agy-step-error", stepIndex: su.step_index ?? null, stepType: su.step_type || "", reason});
-  }
-  function onInternalRetry(info, finished = false) {
-    const noticeOnly = finished || pair(info.reason, -1) >= 0;
-    if (!noticeOnly) rollback();
-    onEvent({kind: "agy-internal-retry", info, noticeOnly});
-  }
-  return {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry};
-}
-
-/** Antigravity 自定义服务商通过官方网关环境变量配置，stream-json 支持双向长驻管道（--input-format stream-json）与单轮回退。 */
-class AgyStreamJsonDriver {
-  constructor({agentId, binary, env, cwd, launchOpts, providerInfo, onEvent}) {
-    this.agentId = agentId;
-    this.binary = binary;
-    this.env = env;
-    this.cwd = cwd;
-    this.launchOpts = launchOpts || {};
-    this.providerInfo = providerInfo || null;
-    this.onEvent = onEvent;
-    this.activeProcs = new Set();
-    this.settingsFiles = new Set();
-    this.closed = false;
-    this.cancelGeneration = 0;
-    this.lastActivity = Date.now();
-    this.persistent = null;
-    this.persistentDisabled = this.launchOpts?.persistentStreamJson !== true;
-    // 在途 Antigravity 轮次的静止窗口锚点：Doze/冻结恢复时由 network/poke 重新计时。
-    this.turnWatches = new Map();
-    this.watchSeq = 0;
-  }
-
-  /** 对齐 AcpDriver.refreshPromptWatchersAfterResume：给每个在途轮次一次新的静止窗口。 */
-  refreshPromptWatchersAfterResume() {
-    const now = Date.now();
-    for (const watch of this.turnWatches.values()) {
-      watch.lastProgressAt = now;
-      watch.clockAnchor = acpStallClock();
-    }
-    return this.turnWatches.size;
-  }
-
-  _killPersistent() {
-    const p = this.persistent;
-    if (!p) return;
-    this.persistent = null;
-    if (p.idleTimer) clearTimeout(p.idleTimer);
-    if (p.delegateToken) hubDelegateTokenMap.delete(p.delegateToken);
-    this.activeProcs.delete(p.child);
-    try { p.rl?.close(); } catch {}
-    try { p.child?.stdin?.end(); } catch {}
-    try {
-      if (process.platform !== "win32" && p.child?.pid) process.kill(-p.child.pid, "SIGTERM");
-      else p.child?.kill("SIGTERM");
-    } catch {}
-    const killChild = p.child;
-    if (killChild && killChild.exitCode === null && killChild.signalCode === null) {
-      const t = setTimeout(() => {
-        if (killChild.exitCode !== null || killChild.signalCode !== null) return;
-        try {
-          if (process.platform !== "win32" && killChild.pid) process.kill(-killChild.pid, "SIGKILL");
-          else killChild.kill("SIGKILL");
-        } catch {}
-      }, 2500);
-      t.unref?.();
-    }
-  }
-
-  async _promptPersistent(sessionId, text, {cwd, model, effort, mode, remoteSessionId, availableModels, additionalDirectories = [], allowDelegation, timeoutMs, generation, sessionArgs, effectiveModel, settingsFile, modelOptions, env}) {
-    const targetCwd = cwd || this.cwd || path.join(HOME, "workspace");
-    const extraDirs = Array.isArray(additionalDirectories) && additionalDirectories.length
-      ? [...additionalDirectories].sort()
-      : (Array.isArray(this.launchOpts?.additionalDirectories) ? [...this.launchOpts.additionalDirectories].sort() : []);
-    const pKey = JSON.stringify([
-      targetCwd,
-      effectiveModel || "",
-      effort || "",
-      mode || "",
-      Boolean(allowDelegation),
-      settingsFile || "",
-      Boolean(this.launchOpts?.sandbox),
-      Boolean(this.launchOpts?.bypassPermissions),
-      this.launchOpts?.agentName || "",
-      extraDirs,
-      (typeof readAgentControlProfileSync === "function" && typeof computeAgentControlFingerprint === "function")
-        ? computeAgentControlFingerprint(readAgentControlProfileSync(this.agentId, {home: HOME}))
-        : "off",
-    ]);
-    const canReuse = Boolean(this.persistent
-      && !this.persistent.busy
-      && this.persistent.key === pKey
-      && this.persistent.child?.exitCode === null
-      && this.persistent.child?.stdin?.writable
-      && (!remoteSessionId || !this.persistent.convId || this.persistent.convId === remoteSessionId));
-
-    if (!canReuse) {
-      this._killPersistent();
-      const pArgs = ["--input-format", "stream-json", "--output-format", "stream-json",
-        ...(settingsFile ? ["--settings", settingsFile] : []), ...sessionArgs, ...modelOptions.args];
-      const child = spawn(this.binary, pArgs, {
-        cwd: targetCwd,
-        env,
-        detached: process.platform === "linux",
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      this.activeProcs.add(child);
-      const rl = createInterface({input: child.stdout, crlfDelay: Infinity});
-      const state = {
-        child,
-        rl,
-        key: pKey,
-        convId: remoteSessionId || null,
-        busy: false,
-        currentTurn: null,
-        initReceived: false,
-        stderrTail: "",
-        stderrLineRemainder: "",
-        delegateToken: env.GALIAIS_DELEGATE_TOKEN || null,
-        idleTimer: null,
-      };
-      this.persistent = state;
-      const resetIdle = () => {
-        if (state.idleTimer) clearTimeout(state.idleTimer);
-        state.idleTimer = setTimeout(() => {
-          if (this.persistent === state && !state.busy) this._killPersistent();
-        }, 15 * 60 * 1000);
-        state.idleTimer.unref?.();
-      };
-      rl.on("line", line => {
-        const turn = state.currentTurn;
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("{")) return;
-        let obj;
-        try { obj = JSON.parse(trimmed); } catch { return; }
-        if (obj.event === "init") {
-          state.initReceived = true;
-          if (obj.conversation_id) state.convId = String(obj.conversation_id);
-          return;
-        }
-        if (!turn) return;
-        turn.onJsonLine(obj);
-      });
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", d => {
-        const s = String(d || "");
-        state.stderrTail = (state.stderrTail + s).slice(-4096);
-        const turn = state.currentTurn;
-        if (turn && /retrying|attempt|http_helpers|streamGenerateContent/i.test(s)) turn.touch();
-        const combined = state.stderrLineRemainder + s;
-        const lines = combined.split(/\r?\n/);
-        state.stderrLineRemainder = lines.pop() || "";
-        for (const errLine of lines) {
-          const parsed = parseAgyInternalRetryLine(errLine);
-          if (parsed && turn) turn.onInternalRetry(parsed);
-        }
-      });
-      const onDie = (errOrCode, signal) => {
-        if (this.persistent === state) {
-          this.persistent = null;
-          if (state.idleTimer) clearTimeout(state.idleTimer);
-          if (state.delegateToken) hubDelegateTokenMap.delete(state.delegateToken);
-        }
-        this.activeProcs.delete(child);
-        const turn = state.currentTurn;
-        state.currentTurn = null;
-        if (turn) turn.onProcessExit(errOrCode, signal, state.stderrTail, state.initReceived);
-      };
-      child.once("error", err => onDie(err, null));
-      child.once("close", (code, signal) => onDie(code, signal));
-      resetIdle();
-    }
-
-    const onEvent = this.onEvent;
-    const state = this.persistent;
-    if (!state || !state.child?.stdin?.writable) {
-      throw new Error("PERSISTENT_FALLBACK");
-    }
-    if (state.idleTimer) { clearTimeout(state.idleTimer); state.idleTimer = null; }
-    state.busy = true;
-    const ctxWindowSize = inferModelContextWindow(effectiveModel || model, Boolean(this.providerInfo?.id));
-    const stallTimeoutMs = typeof computeStallTimeoutMs === "function" ? computeStallTimeoutMs(effort) : 300_000;
-
-    return await new Promise((resolve, reject) => {
-      let fullText = "";
-      let committedFullTextLen = 0;
-      let convId = state.convId || remoteSessionId || null;
-      let usage = null;
-      let lastStepUsage = null;
-      let emittedStepUsage = false;
-      let cliError = "";
-      let receivedStep = false;
-      let settled = false;
-      const seenTools = new Set();
-      const activeTools = new Set();
-      const {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry} = createAgyStepRecovery(onEvent, () => {
-        fullText = fullText.slice(0, committedFullTextLen);
-      });
-      let lastProgressAt = Date.now();
-      const watchKey = `persistent-${state.convId || remoteSessionId || this.watchSeq++}`;
-      const turnWatch = {lastProgressAt, clockAnchor: acpStallClock()};
-      this.turnWatches.set(watchKey, turnWatch);
-      let timedOutError = null;
-      let stalledError = null;
-      let errorGraceTimer = null;
-
-      const finish = (ok, val) => {
-        if (settled) return;
-        settled = true;
-        if (timeoutTimer) clearTimeout(timeoutTimer);
-        if (errorGraceTimer) clearTimeout(errorGraceTimer);
-        clearInterval(stallTimer);
-        this.turnWatches.delete(watchKey);
-        state.currentTurn = null;
-        state.busy = false;
-        if (convId) state.convId = convId;
-        if (this.persistent === state) {
-          state.idleTimer = setTimeout(() => {
-            if (this.persistent === state && !state.busy) this._killPersistent();
-          }, 15 * 60 * 1000);
-          state.idleTimer.unref?.();
-        }
-        if (ok) resolve(val); else reject(val);
-      };
-
-      const timeoutTimer = Number(timeoutMs) > 0 ? setTimeout(() => {
-        timedOutError = new Error("Antigravity 执行超时");
-        this._killPersistent();
-      }, Number(timeoutMs)) : null;
-
-      // 静止时长用单调钟测量（对齐 acp-driver）：改系统时间或进程冻结不会虚增已静默秒数。
-      const markProgress = () => {
-        lastProgressAt = Date.now();
-        turnWatch.lastProgressAt = lastProgressAt;
-        turnWatch.clockAnchor = acpStallClock();
-      };
-      const stallTimer = setInterval(() => {
-        if (settled) return;
-        if (activeTools.size > 0) { markProgress(); return; }
-        if (acpStallClock().monotonicMs - turnWatch.clockAnchor.monotonicMs >= stallTimeoutMs) {
-          stalledError = new AcpStreamStallError(stallTimeoutMs);
-          this._killPersistent();
-        }
-      }, 5_000);
-      stallTimer.unref?.();
-
-      state.currentTurn = {
-        touch: () => markProgress(),
-        onInternalRetry,
-        onJsonLine: obj => {
-          markProgress();
-          if (obj.conversation_id) convId = String(obj.conversation_id);
-          if (obj.event === "error" || (obj.event !== "result" && (obj.result?.is_error || obj.result?.error))) {
-            const detail = obj.error || obj.result?.error || obj.result?.response || obj.message;
-            cliError = typeof detail === "string" ? detail : String(detail?.message || "Antigravity 请求失败");
-            if (!errorGraceTimer) {
-              errorGraceTimer = setTimeout(() => {
-                if (!settled) {
-                  this._killPersistent();
-                  finish(false, new Error(cliError || "Antigravity 请求失败"));
-                }
-              }, 2500);
-              errorGraceTimer.unref?.();
-            }
-            return;
-          }
-          if (obj.event === "step_update" && obj.step_update) {
-            receivedStep = true;
-            const su = obj.step_update;
-            if (su.usage) {
-              usage = su.usage;
-              lastStepUsage = su.usage;
-              const stepCtx = stepContextTokensOf(su.usage, true);
-              if (stepCtx > 0) {
-                emittedStepUsage = true;
-                onEvent({kind: "acp-update", update: {sessionUpdate: "usage_update", used: stepCtx, size: ctxWindowSize}});
-              }
-            }
-            const stepKey = String(su.step_index ?? "0");
-            const isThinkingStep = su.step_type === "thinking" || su.step_type === "thought";
-            const isResponseStep = su.step_type === "agent_response";
-            const isNonAssistantStep = su.step_type === "error_message" || su.step_type === "system_message" || su.step_type === "user_input" || su.step_type === "plan";
-            const stepErrText = String(su.error_message || su.error || "").trim();
-            if (su.step_type === "error_message") {
-              const errBody = stepErrText || String(su.text || su.text_delta || "").trim();
-              if (errBody && !cliError) cliError = errBody;
-            } else if (su.state === "ERROR" && (isThinkingStep || isResponseStep) && stepErrText) {
-              onStepError(su, stepErrText);
-            } else {
-              const rawThoughtDelta = su.thinking_delta ?? su.thought_delta ?? su.reasoning_delta ?? (isThinkingStep ? su.text_delta : null);
-              const rawThoughtFull = isThinkingStep ? (su.thinking ?? su.thought ?? su.text ?? null) : (su.thinking ?? su.thought ?? null);
-              const thoughtChunk = extractStepUpdateDelta(
-                stepThoughtEmitted, stepKey,
-                rawThoughtDelta != null ? String(rawThoughtDelta) : null,
-                rawThoughtFull != null ? String(rawThoughtFull) : null,
-              );
-              if (thoughtChunk) onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_chunk", content: {type: "text", text: thoughtChunk}}});
-              if (!isThinkingStep && !isNonAssistantStep) {
-                const textDelta = extractStepUpdateDelta(
-                  stepTextEmitted, stepKey,
-                  su.text_delta != null ? String(su.text_delta) : null,
-                  isResponseStep && su.text != null ? String(su.text) : null,
-                );
-                if (textDelta) {
-                  fullText += textDelta;
-                  onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: textDelta}}});
-                }
-              }
-              if (su.state === "DONE" || su.state === "ERROR") {
-                stepThoughtEmitted.delete(stepKey);
-                stepTextEmitted.delete(stepKey);
-                if (isThinkingStep) onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
-                else if (isResponseStep) {
-                  if (su.state === "DONE") committedFullTextLen = fullText.length;
-                  onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
-                  onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_complete"}});
-                }
-              }
-            }
-            const planEntries = Array.isArray(su.steps) ? su.steps : Array.isArray(su.todos) ? su.todos : Array.isArray(su.plan) ? su.plan : null;
-            const planMarkdown = typeof su.plan_markdown === "string" ? su.plan_markdown
-              : (su.step_type === "plan" && typeof (su.text || su.content) === "string" ? (su.text || su.content) : null);
-            if (planEntries || planMarkdown) {
-              onEvent({
-                kind: "acp-update",
-                update: {
-                  sessionUpdate: "plan",
-                  ...(planEntries ? {entries: parsePlanSteps(planEntries)} : {}),
-                  ...(planMarkdown ? {markdown: planMarkdown} : {}),
-                  ...(su.explanation ? {explanation: String(su.explanation)} : {}),
-                },
-              });
-            }
-            const toolDetails = su.step_type ? agyToolDetails(su) : null;
-            if (toolDetails) {
-              committedFullTextLen = fullText.length;
-              const tid = `agy-step-${su.step_index ?? 0}`;
-              const kind = seenTools.has(tid) ? "tool_call_update" : "tool_call";
-              seenTools.add(tid);
-              if (toolDetails.status === "in_progress") activeTools.add(tid);
-              else activeTools.delete(tid);
-              onEvent({kind: "acp-update", update: {sessionUpdate: kind, toolCallId: tid, ...toolDetails}});
-            }
-          } else if (obj.event === "result" && obj.result) {
-            const resultStatus = String(obj.result.status || "").toUpperCase();
-            const resultError = obj.result.error?.message || obj.result.error || obj.result.message || null;
-            if (obj.result.conversation_id) convId = String(obj.result.conversation_id);
-            if (obj.result.usage) usage = obj.result.usage;
-            if (resultStatus === "SUCCESS" && !cliError && !fullText && typeof obj.result.response === "string") {
-              fullText = obj.result.response;
-              if (!isSoftAgentErrorReply(fullText)) {
-                onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: fullText}}});
-              }
-            }
-            onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
-            onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_complete"}});
-            if (!emittedStepUsage) {
-              const ctxUsed = stepContextTokensOf(lastStepUsage || usage, true);
-              if (ctxUsed > 0) onEvent({kind: "acp-update", update: {sessionUpdate: "usage_update", used: ctxUsed, size: ctxWindowSize}});
-            }
-            const ctxUsed = stepContextTokensOf(lastStepUsage || usage, true);
-            const contextUsage = ctxUsed > 0 ? {used: ctxUsed, size: ctxWindowSize} : null;
-            if (resultStatus === "SUCCESS" && !cliError) {
-              finish(true, {text: fullText, stopReason: "end_turn", remoteSessionId: convId, usage, contextUsage, persistentReused: canReuse});
-            } else {
-              const detail = cliError || (resultError ? String(resultError) : `Antigravity 未返回成功结果 · ${resultStatus || "ERROR"}`);
-              const err = new Error(detail.length > 2000 ? detail.slice(0, 2000) : detail);
-              err.promptStarted = receivedStep;
-              if (convId) err.remoteSessionId = convId;
-              if (remoteSessionId && !receivedStep && !fullText && missingNativeConversation(detail) && !isAgyModelCatalogError(detail)) {
-                err.code = "AGY_CONVERSATION_NOT_FOUND";
-              }
-              finish(false, err);
-            }
-          }
-        },
-        onProcessExit: (codeOrErr, signal, stderrTail, initReceived) => {
-          if (this.closed || generation !== this.cancelGeneration || state.child?.solbraidCancelled || signal === "SIGTERM" || signal === "SIGINT") {
-            const ctxUsed = stepContextTokensOf(lastStepUsage || usage, true);
-            finish(true, {text: fullText, stopReason: "cancelled", remoteSessionId: convId, usage, contextUsage: ctxUsed > 0 ? {used: ctxUsed, size: ctxWindowSize} : null});
-            return;
-          }
-          if (timedOutError) { timedOutError.promptStarted = receivedStep; if (convId) timedOutError.remoteSessionId = convId; finish(false, timedOutError); return; }
-          if (stalledError) { stalledError.promptStarted = receivedStep; if (convId) stalledError.remoteSessionId = convId; finish(false, stalledError); return; }
-          if (!initReceived && !receivedStep && /unknown.*input-format|flag provided but not defined/i.test(stderrTail || "")) {
-            this.persistentDisabled = true;
-            const fb = new Error("PERSISTENT_FALLBACK");
-            fb.code = "PERSISTENT_FALLBACK";
-            finish(false, fb);
-            return;
-          }
-          const detail = codeOrErr instanceof Error ? codeOrErr.message : agyFailureMessage(null, stderrTail, codeOrErr ?? signal);
-          const err = new Error(detail.slice(-400) || "Antigravity 双向管道意外退出");
-          err.promptStarted = receivedStep;
-          if (convId) err.remoteSessionId = convId;
-          finish(false, err);
-        },
-      };
-
-      try {
-        state.child.stdin.write(JSON.stringify({event: "user", message: {role: "user", content: text}}) + "\n");
-      } catch (writeErr) {
-        this._killPersistent();
-        const fb = new Error("PERSISTENT_FALLBACK");
-        fb.code = "PERSISTENT_FALLBACK";
-        finish(false, fb);
-      }
-    });
-  }
-
-  async prompt(sessionId, text, {cwd, model, effort, mode, remoteSessionId, availableModels, additionalDirectories = [], allowDelegation = false, timeoutMs = 0} = {}) {
-    const onEvent = this.onEvent;
-    const generation = this.cancelGeneration;
-    this.lastActivity = Date.now();
-    const ctrl = typeof readAgentControlProfileSync === "function"
-      ? readAgentControlProfileSync(this.agentId, {home: HOME})
-      : {enabled: false};
-    const {args: sessionArgs, effectiveModel} = agyConversationArgs(
-      {model, effort, mode, remoteSessionId, availableModels, additionalDirectories, launchOpts: this.launchOpts, agentId: this.agentId}, this.providerInfo);
-    const settingsFile = this.providerInfo?.id ? await writeAgyCustomSettings(this.providerInfo, effectiveModel, sessionId, this.env?.HOME || HOME) : null;
-    if (settingsFile) this.settingsFiles.add(settingsFile);
-    const modelOptions = agyModelOptions(this.env, effort, Boolean(this.providerInfo?.id));
-    const env = modelOptions.env;
-    delete env.GALIAIS_DELEGATE_TOKEN;
-    delete env.GALIAIS_DELEGATE_SOCKET;
-    delete env.SOLBRAID_DELEGATE_TOKEN;
-    delete env.SOLBRAID_DELEGATE_DISABLED;
-    const delegationBlocked = Boolean(ctrl.enabled && (ctrl.tools?.disableDynamicDelegationTools || ctrl.tools?.mode === "none"));
-    if (allowDelegation && !delegationBlocked) {
-      const builtinMode = await extSync.readBuiltinMcpMode().catch(() => "native");
-      const tok = ensureSessionDelegateToken(this.agentId, sessionId, cwd);
-      env.SOLBRAID_DELEGATE_TOKEN = tok;
-      if (builtinMode === "compat") {
-        await extSync.ensureAgyDelegateServer(process.execPath, DELEGATE_MCP_SCRIPT);
-        env.GALIAIS_DELEGATE_SOCKET = await ensureHubDelegateServer();
-        env.GALIAIS_DELEGATE_TOKEN = tok;
-      }
-    } else {
-      env.SOLBRAID_DELEGATE_DISABLED = "1";
-    }
-    if (this.closed || generation !== this.cancelGeneration) {
-      return {text: "", stopReason: "cancelled", remoteSessionId: remoteSessionId || null};
-    }
-    if (!this.persistentDisabled && !AGY_CLI_ONLY_SLASH_RE.test(String(text || "").trim())) {
-      try {
-        return await this._promptPersistent(sessionId, text, {
-          cwd, model, effort, mode, remoteSessionId, availableModels, additionalDirectories, allowDelegation, timeoutMs,
-          generation, sessionArgs, effectiveModel, settingsFile, modelOptions, env,
-        });
-      } catch (err) {
-        if (err?.code !== "PERSISTENT_FALLBACK" && err?.message !== "PERSISTENT_FALLBACK") {
-          throw err;
-        }
-      }
-    }
-    const args = ["--output-format", "stream-json", ...(settingsFile ? ["--settings", settingsFile] : []),
-      ...sessionArgs, ...modelOptions.args, "-p", text];
-    return await new Promise((resolve, reject) => {
-      const child = spawn(this.binary, args, {
-        cwd: cwd || this.cwd || path.join(HOME, "workspace"),
-        env,
-        detached: process.platform === "linux",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      this.activeProcs.add(child);
-      let fullText = "";
-      let committedFullTextLen = 0;
-      let resultStatus = null;
-      let resultError = null;
-      let convId = remoteSessionId || null;
-      let usage = null;
-      let lastStepUsage = null;
-      let emittedStepUsage = false;
-      const ctxWindowSize = inferModelContextWindow(effectiveModel || model, Boolean(this.providerInfo?.id));
-      let stderrTail = "";
-      let cliError = "";
-      let receivedStep = false;
-      let settled = false;
-      const seenTools = new Set();
-      const activeTools = new Set();
-      const {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry} = createAgyStepRecovery(onEvent, () => {
-        fullText = fullText.slice(0, committedFullTextLen);
-      });
-      let stderrLineRemainder = "";
-      let lastProgressAt = Date.now();
-      const watchKey = `oneshot-${child.pid}`;
-      const turnWatch = {lastProgressAt, clockAnchor: acpStallClock()};
-      this.turnWatches.set(watchKey, turnWatch);
-      let stalledError = null;
-      let timedOutError = null;
-      const stallTimeoutMs = typeof computeStallTimeoutMs === "function" ? computeStallTimeoutMs(effort) : 300_000;
-      const killChild = () => {
-        try {
-          if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM");
-          else child.kill("SIGTERM");
-        } catch {}
-      };
-      const timeoutTimer = Number(timeoutMs) > 0 ? setTimeout(() => {
-        timedOutError = new Error("Antigravity 执行超时");
-        killChild();
-      }, Number(timeoutMs)) : null;
-      // 静止时长用单调钟测量（对齐 acp-driver）：改系统时间或进程冻结不会虚增已静默秒数。
-      const markProgress = () => {
-        lastProgressAt = Date.now();
-        turnWatch.lastProgressAt = lastProgressAt;
-        turnWatch.clockAnchor = acpStallClock();
-      };
-      const stallTimer = setInterval(() => {
-        if (settled) return;
-        if (activeTools.size > 0) { markProgress(); return; }
-        if (acpStallClock().monotonicMs - turnWatch.clockAnchor.monotonicMs >= stallTimeoutMs) {
-          stalledError = new AcpStreamStallError(stallTimeoutMs);
-          killChild();
-        }
-      }, 5_000);
-      stallTimer.unref?.();
-      const rl = createInterface({input: child.stdout, crlfDelay: Infinity});
-      rl.on("line", line => {
-        markProgress();
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("{")) return;
-        let obj;
-        try { obj = JSON.parse(trimmed); } catch { return; }
-        if (obj.conversation_id) convId = String(obj.conversation_id);
-        if (obj.event === "error" || obj.result?.is_error || obj.result?.error) {
-          const detail = obj.error || obj.result?.error || obj.result?.response || obj.message;
-          cliError = typeof detail === "string" ? detail : String(detail?.message || "Antigravity 请求失败");
-          return;
-        }
-        if (obj.event === "step_update" && obj.step_update) {
-          receivedStep = true;
-          const su = obj.step_update;
-          if (su.usage) {
-            usage = su.usage;
-            lastStepUsage = su.usage;
-            const stepCtx = stepContextTokensOf(su.usage, true);
-            if (stepCtx > 0) {
-              emittedStepUsage = true;
-              onEvent({kind: "acp-update", update: {sessionUpdate: "usage_update", used: stepCtx, size: ctxWindowSize}});
-            }
-          }
-          const stepKey = String(su.step_index ?? "0");
-          const isThinkingStep = su.step_type === "thinking" || su.step_type === "thought";
-          const isResponseStep = su.step_type === "agent_response";
-          const isNonAssistantStep = su.step_type === "error_message" || su.step_type === "system_message" || su.step_type === "user_input" || su.step_type === "plan";
-          const stepErrText = String(su.error_message || su.error || "").trim();
-          if (su.step_type === "error_message") {
-            const errBody = stepErrText || String(su.text || su.text_delta || "").trim();
-            if (errBody && !cliError) cliError = errBody;
-          } else if (su.state === "ERROR" && (isThinkingStep || isResponseStep) && stepErrText) {
-            onStepError(su, stepErrText);
-          } else {
-            const rawThoughtDelta = su.thinking_delta ?? su.thought_delta ?? su.reasoning_delta ?? (isThinkingStep ? su.text_delta : null);
-            const rawThoughtFull = isThinkingStep
-              ? (su.thinking ?? su.thought ?? su.text ?? null)
-              : (su.thinking ?? su.thought ?? null);
-            const thoughtChunk = extractStepUpdateDelta(
-              stepThoughtEmitted,
-              stepKey,
-              rawThoughtDelta != null ? String(rawThoughtDelta) : null,
-              rawThoughtFull != null ? String(rawThoughtFull) : null,
-            );
-            if (thoughtChunk) {
-              onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_chunk", content: {type: "text", text: thoughtChunk}}});
-            }
-            if (!isThinkingStep && !isNonAssistantStep) {
-              const textDelta = extractStepUpdateDelta(
-                stepTextEmitted,
-                stepKey,
-                su.text_delta != null ? String(su.text_delta) : null,
-                isResponseStep && su.text != null ? String(su.text) : null,
-              );
-              if (textDelta) {
-                fullText += textDelta;
-                onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: textDelta}}});
-              }
-            }
-            if (su.state === "DONE" || su.state === "ERROR") {
-              stepThoughtEmitted.delete(stepKey);
-              stepTextEmitted.delete(stepKey);
-              if (isThinkingStep) {
-                onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
-              } else if (isResponseStep) {
-                if (su.state === "DONE") committedFullTextLen = fullText.length;
-                // Some models emit their reasoning inside the response step.
-                onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
-                onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_complete"}});
-              }
-            }
-          }
-          const planEntries = Array.isArray(su.steps) ? su.steps
-            : Array.isArray(su.todos) ? su.todos
-            : Array.isArray(su.plan) ? su.plan
-            : null;
-          const planMarkdown = typeof su.plan_markdown === "string" ? su.plan_markdown
-            : (su.step_type === "plan" && typeof (su.text || su.content) === "string" ? (su.text || su.content) : null);
-          if (planEntries || planMarkdown) {
-            onEvent({
-              kind: "acp-update",
-              update: {
-                sessionUpdate: "plan",
-                ...(planEntries ? {entries: parsePlanSteps(planEntries)} : {}),
-                ...(planMarkdown ? {markdown: planMarkdown} : {}),
-                ...(su.explanation ? {explanation: String(su.explanation)} : {}),
-              },
-            });
-          }
-          const toolDetails = su.step_type ? agyToolDetails(su) : null;
-          if (toolDetails) {
-            committedFullTextLen = fullText.length;
-            const st = toolDetails.status;
-            const tid = `agy-step-${su.step_index ?? 0}`;
-            const kind = seenTools.has(tid) ? "tool_call_update" : "tool_call";
-            seenTools.add(tid);
-            if (st === "in_progress") activeTools.add(tid);
-            else activeTools.delete(tid);
-            onEvent({
-              kind: "acp-update",
-              update: {
-                sessionUpdate: kind,
-                toolCallId: tid,
-                ...toolDetails,
-              },
-            });
-          }
-        } else if (obj.event === "result" && obj.result) {
-          resultStatus = String(obj.result.status || "").toUpperCase();
-          resultError = obj.result.error?.message || obj.result.error || obj.result.message || null;
-          if (obj.result.conversation_id) convId = String(obj.result.conversation_id);
-          if (obj.result.usage) usage = obj.result.usage;
-          if (resultStatus === "SUCCESS" && !cliError && !fullText && typeof obj.result.response === "string") {
-            fullText = obj.result.response;
-            if (!isSoftAgentErrorReply(fullText)) {
-              onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: fullText}}});
-            }
-          }
-          onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
-          onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_complete"}});
-          // 若本轮 step_update 尚未上报过 usage_update，再用 result 兜底上报，避免重复发射一条虚增的 llmSteps 记录
-          if (!emittedStepUsage) {
-            const ctxUsed = stepContextTokensOf(lastStepUsage || usage, true);
-            if (ctxUsed > 0) {
-              onEvent({kind: "acp-update", update: {sessionUpdate: "usage_update", used: ctxUsed, size: ctxWindowSize}});
-            }
-          }
-        }
-      });
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", d => {
-        const s = String(d || "");
-        if (/retrying|attempt|http_helpers|streamGenerateContent/i.test(s)) markProgress();
-        stderrTail = (stderrTail + s).slice(-4096);
-        const combined = stderrLineRemainder + s;
-        const lines = combined.split(/\r?\n/);
-        stderrLineRemainder = lines.pop() || "";
-        for (const errLine of lines) {
-          const parsed = parseAgyInternalRetryLine(errLine);
-          if (parsed) onInternalRetry(parsed, resultStatus !== null);
-        }
-      });
-      child.once("error", err => {
-        if (settled) return;
-        settled = true;
-        if (timeoutTimer) clearTimeout(timeoutTimer);
-        clearInterval(stallTimer);
-        this.turnWatches.delete(watchKey);
-        this.activeProcs.delete(child);
-        reject(err);
-      });
-      // 等待 stdout/readline 与子进程完全关闭（close 而非 exit），防止尾部 result/usage 行被截断
-      let rlClosed = false;
-      let procClosed = false;
-      let exitCode = null, exitSignal = null;
-      const maybeFinish = () => {
-        if (settled || !rlClosed || !procClosed) return;
-        settled = true;
-        if (timeoutTimer) clearTimeout(timeoutTimer);
-        clearInterval(stallTimer);
-        this.turnWatches.delete(watchKey);
-        this.activeProcs.delete(child);
-        if (timedOutError) {
-          timedOutError.promptStarted = receivedStep;
-          if (convId) timedOutError.remoteSessionId = convId;
-          reject(timedOutError);
-          return;
-        }
-        if (stalledError) {
-          stalledError.promptStarted = receivedStep;
-          if (convId) stalledError.remoteSessionId = convId;
-          reject(stalledError);
-          return;
-        }
-        const ctxUsed = stepContextTokensOf(lastStepUsage || usage, true);
-        const contextUsage = ctxUsed > 0 ? {used: ctxUsed, size: ctxWindowSize} : null;
-        if (child.solbraidCancelled || exitSignal === "SIGTERM" || exitSignal === "SIGINT") {
-          resolve({text: fullText, stopReason: "cancelled", remoteSessionId: convId, usage, contextUsage});
-        } else if (exitCode === 0 && !cliError && resultStatus === "SUCCESS") {
-          resolve({text: fullText, stopReason: "end_turn", remoteSessionId: convId, usage, contextUsage});
-        } else {
-          const detail = cliError || (exitCode === 0
-            ? (resultError ? String(resultError) : `Antigravity 未返回成功结果 · ${resultStatus || "输出提前结束"}`)
-            : agyFailureMessage(resultError, stderrTail, exitCode ?? exitSignal));
-          const normalizedDetail = detail.length > 2000 ? detail.slice(0, 2000) : detail;
-          const error = new Error(normalizedDetail || `Antigravity Stream-JSON 退出 · ${exitCode ?? exitSignal}`);
-          error.promptStarted = receivedStep;
-          if (convId) error.remoteSessionId = convId;
-          if (remoteSessionId && !receivedStep && !fullText && missingNativeConversation(detail) && !isAgyModelCatalogError(detail)) {
-            error.code = "AGY_CONVERSATION_NOT_FOUND";
-          }
-          reject(error);
-        }
-      };
-      rl.once("close", () => { rlClosed = true; maybeFinish(); });
-      child.once("close", (code, signal) => { exitCode = code; exitSignal = signal; procClosed = true; maybeFinish(); });
-    });
-  }
-
-  async cancel() {
-    this.cancelGeneration++;
-    if (this.persistent?.child) this.persistent.child.solbraidCancelled = true;
-    this._killPersistent();
-    for (const child of this.activeProcs) {
-      child.solbraidCancelled = true;
-      try {
-        if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM");
-        else child.kill("SIGTERM");
-      } catch {}
-    }
-  }
-
-  close() {
-    this.closed = true;
-    void this.cancel();
-    for (const f of this.settingsFiles) {
-      fs.rm(f, {force: true}).catch(() => {});
-    }
-    this.settingsFiles.clear();
-  }
-}
+const AgyStreamJsonDriver = createAgyStreamDriverClass({
+  home: HOME,
+  hubDelegateTokenMap,
+  extSync,
+  ensureSessionDelegateToken,
+  ensureHubDelegateServer,
+  delegateMcpScript: DELEGATE_MCP_SCRIPT,
+  createProcessStallGuard,
+});
 
 async function queryAgyCatalog(extraApiKey = null) {
   const env = baseEnv(manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv, extraApiKey);
@@ -4129,12 +3329,12 @@ async function queryAgyCatalog(extraApiKey = null) {
       const name = (parts[1] || id).trim();
       models.push({modelId: id, name});
     }
-    if (models.length) cachedAgyRawModels = models;
+    if (models.length) setCachedAgyRawModels(models);
   } catch (err) {
     rawModels = stripAnsi(err.stdout || err.stderr || err.message || "").slice(0, 600);
   }
   const mergedRawModels = mergeHiddenModelsIntoRawList(models);
-  if (mergedRawModels.length) cachedAgyRawModels = mergedRawModels;
+  if (mergedRawModels.length) setCachedAgyRawModels(mergedRawModels);
   const groupedModels = groupAgyModelsList(mergedRawModels);
   const agents = [];
   try {
@@ -4164,6 +3364,98 @@ async function queryAgyCatalog(extraApiKey = null) {
     efforts: ["low", "medium", "high", "xhigh", "max"],
     raw: rawModels.slice(0, 1000),
   };
+}
+
+async function queryAgentCatalog(agentId, extraApiKey = null) {
+  const id = String(agentId || "").trim();
+  if (!id || isAgyEngine(id)) return await queryAgyCatalog(extraApiKey);
+  const manifest = manifests.get(id) || manifests.get(isPiEngine(id) ? "pi" : isOpenCodeEngine(id) ? "opencode2" : isOmpEngine(id) ? "omp" : "") || null;
+  const bin = manifest ? await resolveBinary(manifest).catch(() => null) : null;
+  const env = baseEnv(manifest, null, networkConfig, userGlobalEnv, extraApiKey);
+  const models = [];
+  let raw = "";
+  if (bin && isPiEngine(id)) {
+    try {
+      const {stdout, stderr} = await execFileAsync(bin, ["--list-models"], {timeout: 20_000, maxBuffer: 1024 * 1024, env});
+      raw = stripAnsi((stdout || "") + "\n" + (stderr || ""));
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || /^provider\s+model\b|^no\s+models|^[-=]+$/i.test(trimmed)) continue;
+        const parts = trimmed.split(/\s+/);
+        if (parts.length < 2) continue;
+        const prov = parts[0];
+        const mid = parts[1];
+        if (!/^[a-z0-9._-]+$/i.test(prov) || !/^[a-z0-9._:/-]+$/i.test(mid)) continue;
+        const fullId = `${prov}/${mid}`;
+        const ctx = parts[2] && /^\d+[kKmM]?$/.test(parts[2]) ? parts[2] : "";
+        models.push({modelId: fullId, name: mid, description: ctx ? `${prov} · ${ctx}` : prov});
+      }
+    } catch (err) {
+      raw = stripAnsi(err.stdout || err.stderr || err.message || "").slice(0, 600);
+    }
+    return {
+      agentId: id,
+      models,
+      modes: [],
+      efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      raw: raw.slice(0, 1000),
+    };
+  }
+  if (bin && isOpenCodeEngine(id)) {
+    try {
+      const {stdout, stderr} = await execFileAsync(bin, ["models", "--standalone"], {timeout: 25_000, maxBuffer: 1024 * 1024, env});
+      raw = stripAnsi((stdout || "") + "\n" + (stderr || ""));
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.includes(" ") || !trimmed.includes("/")) continue;
+        if (UNIFIED_GATEWAY_REF_RE.test(trimmed)) continue;
+        if (!/^[a-z0-9._-]+\/[a-z0-9._:/-]+$/i.test(trimmed)) continue;
+        const [prov, ...rest] = trimmed.split("/");
+        const name = rest.join("/");
+        models.push({modelId: trimmed, name, description: prov});
+      }
+    } catch (err) {
+      raw = stripAnsi(err.stdout || err.stderr || err.message || "").slice(0, 600);
+    }
+    return {
+      agentId: id,
+      models,
+      modes: [
+        {id: "build", name: "构建模式", description: "默认开发模式，允许读写与执行"},
+        {id: "plan", name: "计划模式", description: "只读分析并制定实施计划"},
+      ],
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      raw: raw.slice(0, 1000),
+    };
+  }
+  if (bin && isOmpEngine(id)) {
+    try {
+      const {stdout, stderr} = await execFileAsync(bin, ["__complete", "models"], {timeout: 20_000, maxBuffer: 1024 * 1024, env});
+      raw = stripAnsi((stdout || "") + "\n" + (stderr || ""));
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [rawId, desc] = trimmed.split("\t");
+        const modelId = String(rawId || "").trim();
+        if (!modelId || UNIFIED_GATEWAY_REF_RE.test(modelId) || !/^[a-z0-9._:/-]+$/i.test(modelId)) continue;
+        const shortName = modelId.includes("/") ? modelId.split("/").slice(1).join("/") : modelId;
+        models.push({modelId, name: shortName, description: String(desc || (modelId.includes("/") ? modelId.split("/")[0] : "")).trim()});
+      }
+    } catch (err) {
+      raw = stripAnsi(err.stdout || err.stderr || err.message || "").slice(0, 600);
+    }
+    return {
+      agentId: id,
+      models,
+      modes: [
+        {id: "default", name: "默认模式", description: "标准工具调用与审批流程"},
+        {id: "plan", name: "计划模式", description: "先规划实施步骤再执行变更"},
+      ],
+      efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      raw: raw.slice(0, 1000),
+    };
+  }
+  return {agentId: id, models: [], modes: [], efforts: [], raw: bin ? "" : "Agent 未安装"};
 }
 
 async function handleAgyPlugins(params = {}) {
@@ -4212,9 +3504,25 @@ async function handleAgyPlugins(params = {}) {
   throw new Error("不支持的 Antigravity 插件操作：" + action);
 }
 
+async function findBinaryInPath(cmd, env = process.env) {
+  const name = String(cmd || "").trim();
+  if (!name) return null;
+  if (path.isAbsolute(name)) {
+    const ok = await fs.access(name, fsConstants.X_OK).then(() => true, () => false);
+    return ok ? name : null;
+  }
+  const dirs = String(env?.PATH || process.env.PATH || "").split(":").filter(Boolean);
+  for (const dir of dirs) {
+    const full = path.join(dir, name);
+    const ok = await fs.access(full, fsConstants.X_OK).then(() => true, () => false);
+    if (ok) return full;
+  }
+  return null;
+}
+
 async function resolveClaudeCliBin(env) {
   const candidates = [
-    process.env.SOLBRAID_CLAUDE_BIN,
+    process.env.GALIAIS_CLAUDE_BIN,
     "/opt/galiais-codex/usr/lib/chatgpt/resources/claude",
     "claude",
   ].filter(Boolean);
@@ -4223,7 +3531,7 @@ async function resolveClaudeCliBin(env) {
       const ok = await fs.access(cand, fsConstants.X_OK).then(() => true, () => false);
       if (ok) return cand;
     } else {
-      const found = await which(cand, env).catch(() => null);
+      const found = await findBinaryInPath(cand, env).catch(() => null);
       if (found) return found;
     }
   }
@@ -4293,7 +3601,9 @@ async function handlePiPackages(params = {}) {
   const manifest = manifests.get(agentId) || manifests.get("pi") || null;
   const env = baseEnv(manifest, null);
   const cwd = params.cwd && path.isAbsolute(String(params.cwd)) ? String(params.cwd) : path.join(HOME, "workspace");
-  const bin = (await which(manifest?.launch?.command || "pi", env).catch(() => null)) || manifest?.launch?.command || "pi";
+  const bin = (await resolveBinary(manifest).catch(() => null))
+    || (await findBinaryInPath(manifest?.launch?.command || "pi", env).catch(() => null))
+    || manifest?.launch?.command || "pi";
   if (action === "list") {
     const eco = await extSync.inspectAgentEcosystem({agentId, cwd, home: homeForAgent(agentId)});
     return {packages: eco.piPackages || [], extensions: eco.piExtensions || [], prompts: eco.piPrompts || []};
@@ -4350,10 +3660,14 @@ async function handlePiSettings(params = {}) {
     followUpMode: cfg.followUpMode === "all" ? "all" : "one-at-a-time",
     autoCompaction: cfg?.compaction?.enabled !== false,
     autoRetry: cfg?.retry?.enabled !== false,
-    codemode: cfg?.codemode?.mode === "off" ? "off" : "on",
+    codemode: cfg?.codemode?.mode === "only" ? "only" : "on",
     cacheWarming: ["off", "streaming", "idle"].includes(cfg.cacheWarming) ? cfg.cacheWarming : "idle",
     enableSkillCommands: cfg.enableSkillCommands !== false,
     defaultThinkingLevel: String(cfg.defaultThinkingLevel || "medium"),
+    defaultProvider: typeof cfg.defaultProvider === "string" ? cfg.defaultProvider : "",
+    defaultModel: typeof cfg.defaultModel === "string" ? cfg.defaultModel : "",
+    transport: ["sse", "websocket", "auto"].includes(cfg.transport) ? cfg.transport : "sse",
+    httpProxy: typeof cfg.httpProxy === "string" ? cfg.httpProxy : "",
   });
   if (action === "read") {
     return {settings: toSnapshot(current)};
@@ -4365,11 +3679,32 @@ async function handlePiSettings(params = {}) {
     if (patch.followUpMode === "all" || patch.followUpMode === "one-at-a-time") next.followUpMode = patch.followUpMode;
     if (typeof patch.autoCompaction === "boolean") next.compaction = {...(next.compaction || {}), enabled: patch.autoCompaction};
     if (typeof patch.autoRetry === "boolean") next.retry = {...(next.retry || {}), enabled: patch.autoRetry};
-    if (patch.codemode === "on" || patch.codemode === "off") next.codemode = {...(next.codemode || {}), mode: patch.codemode};
+    // Upstream Pi CodemodeModeSchema only allows "on" | "only" (never "off").
+    if (patch.codemode === "on" || patch.codemode === "only") {
+      next.codemode = {...(next.codemode || {}), mode: patch.codemode};
+    } else if (patch.codemode === "off") {
+      delete next.codemode;
+    }
     if (["off", "streaming", "idle"].includes(patch.cacheWarming)) next.cacheWarming = patch.cacheWarming;
     if (typeof patch.enableSkillCommands === "boolean") next.enableSkillCommands = patch.enableSkillCommands;
     if (typeof patch.defaultThinkingLevel === "string" && ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(patch.defaultThinkingLevel)) {
       next.defaultThinkingLevel = patch.defaultThinkingLevel;
+    }
+    if (typeof patch.defaultProvider === "string") {
+      const clean = patch.defaultProvider.trim();
+      if (clean) next.defaultProvider = clean;
+      else delete next.defaultProvider;
+    }
+    if (typeof patch.defaultModel === "string") {
+      const clean = patch.defaultModel.trim();
+      if (clean) next.defaultModel = clean;
+      else delete next.defaultModel;
+    }
+    if (["sse", "websocket", "auto"].includes(patch.transport)) next.transport = patch.transport;
+    if (typeof patch.httpProxy === "string") {
+      const clean = patch.httpProxy.trim();
+      if (clean) next.httpProxy = clean;
+      else delete next.httpProxy;
     }
     await fs.mkdir(piDir, {recursive: true, mode: 0o700});
     const tmp = `${settingsFile}.${randomUUID()}.tmp`;
@@ -4645,7 +3980,7 @@ function extractTurnSoftError(turn, replyText = "") {
         turn.text = rebuildTurnAgentText(turn);
         return {
           raw: segText.trim(),
-          message: formatAgyErrorNotice(segText) || stripSoftErrorPrefix(segText) || segText.trim(),
+          message: stripSoftErrorPrefix(segText) || segText.trim(),
           retryable: isSoftNetworkReply(segText),
           httpStatus: extractHttpStatusFromSoftError(segText),
           trimmedReplyText: turn.text,
@@ -4657,7 +3992,7 @@ function extractTurnSoftError(turn, replyText = "") {
         turn.text = rebuildTurnAgentText(turn);
         return {
           raw: split.rawError,
-          message: formatAgyErrorNotice(split.rawError) || split.error,
+          message: split.error,
           retryable: isSoftNetworkReply(split.rawError),
           httpStatus: extractHttpStatusFromSoftError(split.rawError),
           trimmedReplyText: turn.text,
@@ -4671,7 +4006,7 @@ function extractTurnSoftError(turn, replyText = "") {
     if (turn) turn.text = "";
     return {
       raw: rawReply.trim(),
-      message: formatAgyErrorNotice(rawReply) || stripSoftErrorPrefix(rawReply) || rawReply.trim(),
+      message: stripSoftErrorPrefix(rawReply) || rawReply.trim(),
       retryable: isSoftNetworkReply(rawReply),
       httpStatus: extractHttpStatusFromSoftError(rawReply),
       trimmedReplyText: "",
@@ -4682,7 +4017,7 @@ function extractTurnSoftError(turn, replyText = "") {
     if (turn) turn.text = splitReply.body;
     return {
       raw: splitReply.rawError,
-      message: formatAgyErrorNotice(splitReply.rawError) || splitReply.error,
+      message: splitReply.error,
       retryable: isSoftNetworkReply(splitReply.rawError),
       httpStatus: extractHttpStatusFromSoftError(splitReply.rawError),
       trimmedReplyText: splitReply.body,
@@ -4691,24 +4026,39 @@ function extractTurnSoftError(turn, replyText = "") {
   return null;
 }
 
-/** 将轮次内已产生的思考/工具/计划/回执/正常正文持久化至会话记录，自动剔除软错误、合成中断占位及与报错重复的文本片段。 */
-function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {errorMessage = "", cancelled = false} = {}) {
+/** 将轮次内已产生的思考/工具/计划/回执/引导用户消息/正常正文转为持久化消息条目（纯函数，可用于终态落盘与运行中热重载快照）。 */
+function serializeTurnTimelineEntries(turn, doneAt, turnStartMs, {errorMessage = "", cancelled = false, settleStatus = true} = {}) {
   let thoughtIdx = 0;
   let agentIdx = 0;
   let replySaved = false;
-  const cleanedTimeline = deduplicateTimelineThoughts(turn.timelineOrder);
-  const committedTurnAgentTexts = [];
+  const cleanedTimeline = deduplicateTimelineThoughts(turn?.timelineOrder || []);
+  let committedTurnAgentTexts = [];
+  const entries = [];
   for (const entry of cleanedTimeline) {
-    if (entry.type === "thought") {
+    if (entry.type === "user") {
+      const u = entry.ref;
+      if (u && (u.text || (Array.isArray(u.images) && u.images.length > 0) || Number(u.imageCount) > 0)) {
+        entries.push({
+          id: u.id || `user-${doneAt}`,
+          role: "user",
+          text: String(u.text || ""),
+          imageCount: Number(u.imageCount) || (Array.isArray(u.images) ? u.images.length : 0),
+          ...(Array.isArray(u.images) && u.images.length ? {images: u.images} : {}),
+          ts: u.ts || doneAt,
+        });
+        // 原生引导切分新用户片段：后续回复仅在当前引导片段内做前缀去重，并单独统计当前片段正文。
+        committedTurnAgentTexts = [];
+      }
+    } else if (entry.type === "thought") {
       const th = entry.ref;
       const cleaned = String(th.text || "").trim();
       if (cleaned) {
-        record.messages.push({
+        entries.push({
           id: th.id || `thought-${doneAt}-${thoughtIdx++}`,
           role: "thought",
           text: cleaned,
           startedAtMs: th.startedAtMs || turnStartMs,
-          completedAtMs: th.completedAtMs || doneAt,
+          completedAtMs: th.completedAtMs || (settleStatus ? doneAt : null),
           ts: th.startedAtMs || doneAt,
         });
       }
@@ -4723,7 +4073,7 @@ function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {errorMes
         (errorMessage && isDuplicateErrorAgentText(deduped, errorMessage));
       if (!isNoise && !(cancelled && isSoftAgentErrorReply(deduped))) {
         committedTurnAgentTexts.push(deduped);
-        record.messages.push({
+        entries.push({
           id: ag.id || `agent-${doneAt}-${agentIdx++}`,
           role: "agent",
           text: deduped,
@@ -4733,7 +4083,7 @@ function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {errorMes
       }
     } else if (entry.type === "tool") {
       const t = entry.ref;
-      record.messages.push({
+      entries.push({
         id: t.id,
         role: "tool",
         name: t.name,
@@ -4744,14 +4094,14 @@ function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {errorMes
         result: t.result || "",
         diffs: Array.isArray(t.diffs) && t.diffs.length ? t.diffs : undefined,
         exitCode: typeof t.exitCode === "number" ? t.exitCode : undefined,
-        status: t.status === "running" ? "completed" : t.status,
+        status: settleStatus && t.status === "running" ? "completed" : t.status,
         durationMs: t.durationMs,
         ts: t.ts || doneAt,
       });
     } else if (entry.type === "plan") {
       const p = entry.ref;
       if (p.text && p.text.trim()) {
-        record.messages.push({
+        entries.push({
           id: p.id,
           role: "plan",
           title: p.title,
@@ -4766,7 +4116,7 @@ function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {errorMes
       }
     } else if (entry.type === "receipt") {
       const r = entry.ref;
-      record.messages.push({
+      entries.push({
         id: r.id,
         role: "receipt",
         kind: r.kind || "question",
@@ -4777,11 +4127,86 @@ function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {errorMes
       });
     }
   }
-  if (Array.isArray(turn.planSteps)) {
-    record.plan = turn.planSteps;
-    record.planExplanation = turn.planExplanation || null;
+  return {entries, replySaved, committedTurnAgentTexts};
+}
+
+/** 将轮次内已产生的思考/工具/计划/回执/引导用户消息/正常正文幂等持久化至会话记录，自动剔除软错误、合成中断占位及与报错重复的文本片段。 */
+function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {errorMessage = "", cancelled = false} = {}) {
+  if (turn?.timelinePersisted) {
+    return {
+      replySaved: Boolean(turn.hasPersistedReply),
+      committedTurnAgentTexts: Array.isArray(turn.persistedCommittedAgentTexts) ? turn.persistedCommittedAgentTexts : [],
+    };
+  }
+  const {entries, replySaved, committedTurnAgentTexts} = serializeTurnTimelineEntries(turn, doneAt, turnStartMs, {
+    errorMessage,
+    cancelled,
+    settleStatus: true,
+  });
+  const existingIds = new Set((record.messages || []).map(m => m?.id).filter(Boolean));
+  for (const item of entries) {
+    if (item.id && existingIds.has(item.id)) continue;
+    if (item.id) existingIds.add(item.id);
+    record.messages.push(item);
+  }
+  if (turn?.hasPlanUpdate && Array.isArray(turn.planSteps)) {
+    record.plan = turn.planSteps; record.planExplanation = turn.planExplanation || null; record.planUserMsgId = turn.latestUserMsgId || turn.userMsgId || null;
+  } else {
+    record.plan = []; record.planExplanation = null; record.planUserMsgId = null;
+  }
+  if (turn) {
+    turn.timelinePersisted = true;
+    turn.hasPersistedReply = replySaved;
+    turn.persistedCommittedAgentTexts = committedTurnAgentTexts;
   }
   return {replySaved, committedTurnAgentTexts};
+}
+
+/** 原生轮内引导成功时关闭当前流式思考/正文气泡、将引导用户消息按严格时间顺序写入 timelineOrder，并广播 `steer-applied` 边界事件。 */
+function recordInTurnSteerMessage(record, activeTurn, agentId, {userMsgId, text, savedImages, now}) {
+  if (activeTurn.currentThought) {
+    activeTurn.currentThought.completedAtMs ||= now;
+    activeTurn.currentThought = null;
+    notify("agent/event", {
+      agentId,
+      sessionId: record.id,
+      turnId: activeTurn.turnId,
+      kind: "acp-update",
+      update: {sessionUpdate: "agent_thought_complete"},
+    });
+  }
+  if (activeTurn.currentMessage) {
+    activeTurn.currentMessage = null;
+    notify("agent/event", {
+      agentId,
+      sessionId: record.id,
+      turnId: activeTurn.turnId,
+      kind: "acp-update",
+      update: {sessionUpdate: "agent_message_complete"},
+    });
+  }
+  activeTurn.timelineOrder.push({
+    type: "user",
+    ref: {
+      id: userMsgId,
+      role: "user",
+      text,
+      imageCount: savedImages.length,
+      images: savedImages,
+      ts: now,
+    },
+  });
+  commitTurnStep(activeTurn);
+  activeTurn.latestUserMsgId = userMsgId;
+  record.preview = text.trim().slice(0, 120);
+  record.updatedAt = now;
+  notify("agent/event", {
+    agentId,
+    sessionId: record.id,
+    turnId: activeTurn.turnId,
+    kind: "steer-applied",
+    messageId: userMsgId,
+  });
 }
 
 /** 读取历史会话时自动升级旧版以 `role: "agent"` 落盘的软错误为错误 Notice，并剔除合成中断/非用户占位与重复报错文本。 */
@@ -4891,26 +4316,12 @@ function upsertTurnPlan(turn, planObj) {
 
 function recordTurnPlanUpdate(turn, upd) {
   turn.serverAccepted = true;
-  if (upd.sessionUpdate === "plan_update") {
-    const plan = upd.plan && typeof upd.plan === "object" ? upd.plan : null;
-    const entries = Array.isArray(plan?.entries) ? plan.entries : null;
-    if (entries && (plan?.type || "items") === "items") {
-      const steps = parsePlanSteps(entries);
-      turn.planSteps = steps;
-      turn.planExplanation = steps.length ? String(upd.title || turn.planExplanation || "") : null;
-    }
-    return;
-  }
-  if (upd.sessionUpdate === "plan_removed") {
-    turn.planSteps = [];
-    turn.planExplanation = null;
-    return;
-  }
   const planMd = typeof upd.markdown === "string" ? upd.markdown : (typeof upd.text === "string" ? upd.text : (typeof upd.plan === "string" ? upd.plan : ""));
   const artifactType = upd.artifactType || (/^task\.md$/i.test(path.basename(String(upd.path || "").replaceAll("\\", "/"))) ? "task" : "plan");
   const steps = Array.isArray(upd.entries) || upd.clear === true ? parsePlanSteps(upd.entries)
     : artifactType === "task" && planMd.trim() ? parsePlanChecklist(planMd) : null;
   if (steps !== null) {
+    turn.hasPlanUpdate = true;
     turn.planSteps = steps;
     turn.planExplanation = steps.length ? String(upd.explanation || upd.title || turn.planExplanation || "") : null;
   }
@@ -4928,7 +4339,34 @@ function recordTurnPlanUpdate(turn, upd) {
   }
 }
 
+/**
+ * ACP clients render file edits from `content` diff blocks. Pi and some OMP edit
+ * modes return the patch/diff only inside `rawOutput.details`, so synthesize the
+ * block from there when the agent did not send one. Mutates the forwarded update
+ * so both the transcript and the live client see the same diff.
+ */
+function attachDerivedToolDiffs(upd, turn, tid) {
+  if (!upd || (upd.sessionUpdate !== "tool_call" && upd.sessionUpdate !== "tool_call_update")) return;
+  const content = Array.isArray(upd.content) ? upd.content : [];
+  if (content.some(block => String(block?.type || "").toLowerCase() === "diff" && block.path)) return;
+  const cachedInput = toolInputObject(turn?.toolMap?.get(tid)?.input);
+  const updateInput = toolInputObject(upd.rawInput);
+  const fallbackPath = typeof cachedInput?.path === "string" && cachedInput.path
+    ? cachedInput.path
+    : (typeof updateInput?.path === "string" ? updateInput.path : "");
+  const derived = derivedToolDiffBlocks(upd.rawOutput, fallbackPath);
+  if (derived.length) upd.content = [...content, ...derived];
+}
+
+// OMP truncates start content at 4k; keep just enough to match it.
+const TOOL_ECHO_CACHE_CHARS = 4096;
+
+function cachedToolInputEchoes(rawInput) {
+  return toolInputEchoTexts(rawInput).map(echo => echo.slice(0, TOOL_ECHO_CACHE_CHARS));
+}
+
 function recordTurnToolUpdate(turn, tid, upd, now) {
+  attachDerivedToolDiffs(upd, turn, tid);
   if (!turn.metaToolNames) turn.metaToolNames = new Map();
   const incomingTitle = String(upd.title || "");
   const title = isAcpMetaToolName(incomingTitle) ? incomingTitle : turn.metaToolNames.get(tid) || incomingTitle;
@@ -4952,6 +4390,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       if (["update_steps", "update_plan", "todowrite", "todo_write", "set_plan"].includes(norm)) {
         const arr = rawInput.steps || rawInput.plan || rawInput.todos || rawInput.entries;
         if (Array.isArray(arr)) {
+          turn.hasPlanUpdate = true;
           turn.planSteps = parsePlanSteps(arr);
           turn.planExplanation = turn.planSteps.length ? String(rawInput.explanation || rawInput.summary || turn.planExplanation || "") : null;
         }
@@ -4959,6 +4398,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
         const f = typeof rawInput.focus === "string" ? rawInput.focus : (typeof rawInput.status === "string" ? rawInput.status : "");
         if (f.trim()) turn.focusText = f.trim();
       } else if (norm === "task_boundary" && typeof rawInput.TaskName === "string") {
+        turn.hasPlanUpdate = true;
         turn.planSteps = advancePlanFocus(turn.planSteps || [], rawInput.TaskName, rawInput.TaskStatus, rawInput.Mode);
         if (rawInput.TaskStatus || rawInput.Mode) turn.planExplanation = String(rawInput.TaskStatus || rawInput.Mode);
       }
@@ -4973,6 +4413,16 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
     : ["cancelled", "canceled", "declined"].includes(statusValue) ? "declined"
     : statusValue ? "running" : existing?.status || "running";
   const contentBlocks = Array.isArray(upd.content) ? upd.content : [];
+  const meta = upd._meta && typeof upd._meta === "object" ? upd._meta : {};
+  const terminalInfo = meta.terminal_info && typeof meta.terminal_info === "object" ? meta.terminal_info : null;
+  const terminalOutputMeta = meta.terminal_output && typeof meta.terminal_output === "object" ? meta.terminal_output : null;
+  const terminalOutput = typeof terminalOutputMeta?.data === "string" ? terminalOutputMeta.data : "";
+  const terminalExit = meta.terminal_exit && typeof meta.terminal_exit === "object" ? meta.terminal_exit : null;
+  const terminalEvent = Boolean(terminalInfo || terminalOutputMeta || terminalExit ||
+    contentBlocks.some(b => String(b?.type || "").toLowerCase() === "terminal"));
+  if (!turn.terminalToolIds) turn.terminalToolIds = new Set();
+  if (terminalEvent) turn.terminalToolIds.add(tid);
+  const terminalCall = turn.terminalToolIds.has(tid);
   const diffs = [];
   for (const b of contentBlocks) {
     if (String(b?.type || "").toLowerCase() === "diff" && b.path) {
@@ -4988,10 +4438,23 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       });
     }
   }
-  const outputText = toolOutputText(upd.rawOutput, contentBlocks);
+  const inputEchoes = rawInput ? cachedToolInputEchoes(rawInput) : [];
+  const cachedEchoes = Array.isArray(existing?.inputEchoes) ? existing.inputEchoes : [];
+  const outputEchoes = cachedEchoes.length > 0
+    ? cachedEchoes
+    : inputEchoes.length > 0
+      ? inputEchoes
+      : cachedToolInputEchoes(toolInputObject(existing?.input));
+  const outputText = toolOutputTextWithoutEchoTexts(upd.rawOutput, contentBlocks, outputEchoes);
   const inputText = upd.rawInput == null ? "" : typeof upd.rawInput === "string" ? upd.rawInput : JSON.stringify(upd.rawInput);
-  const command = rawInput?.command || rawInput?.cmd || rawInput?.CommandLine;
-  const cwd = rawInput?.cwd || rawInput?.Cwd;
+  // Legacy pi-acp sessions carry the shell command in `title` and put bash output/exit code in `_meta`.
+  // A later update without rawInput must never overwrite a command the stream already carried.
+  const explicitCommand = rawInput?.command || rawInput?.cmd || rawInput?.CommandLine;
+  const command = explicitCommand || (existing?.command ? "" : (terminalCall ? commandTitleFromAcp(upd.title) : ""));
+  const cwd = rawInput?.cwd || rawInput?.Cwd || terminalInfo?.cwd;
+  const terminalExitCode = typeof terminalExit?.exit_code === "number" ? terminalExit.exit_code
+    : typeof terminalExit?.exitCode === "number" ? terminalExit.exitCode : undefined;
+  const initialResult = outputText ? outputText.slice(0, 24_000) : terminalOutput.slice(0, 24_000);
   if (existing) {
     if (title) existing.name = title;
     if (kindStr) existing.kind = kindStr;
@@ -4999,6 +4462,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
     if (command) existing.command = String(command).slice(0, 4000);
     if (cwd) existing.cwd = String(cwd);
     if (outputText) existing.result = outputText.slice(0, 24_000);
+    if (terminalOutput) existing.result = `${existing.result || ""}${terminalOutput}`.slice(0, 24_000);
     if (diffs.length) existing.diffs = diffs;
     existing.status = status;
     if (status === "completed" || status === "failed") {
@@ -5008,6 +4472,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       const ec = upd.rawOutput.exitCode ?? upd.rawOutput.exit_code;
       if (typeof ec === "number") existing.exitCode = ec;
     }
+    if (typeof terminalExitCode === "number") existing.exitCode = terminalExitCode;
   } else {
     const rec = {
       id: tid,
@@ -5016,15 +4481,28 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       command: command ? String(command).slice(0, 4000) : undefined,
       cwd: cwd ? String(cwd) : undefined,
       input: inputText.slice(0, 12_000),
-      result: outputText ? outputText.slice(0, 24_000) : "",
+      ...(inputEchoes.length ? {inputEchoes} : {}),
+      result: initialResult,
       diffs,
       status,
       startedAtMs: now,
       ts: now,
+      ...(typeof terminalExitCode === "number" ? {exitCode: terminalExitCode} : {}),
     };
     turn.toolMap.set(tid, rec);
     turn.timelineOrder.push({type: "tool", ref: rec});
   }
+  if (status === "completed" || status === "failed" || status === "declined") turn.terminalToolIds.delete(tid);
+}
+
+const GENERIC_COMMAND_TITLES = new Set([
+  "bash", "run_command", "run_command_line", "run_shell_command", "shell_command",
+]);
+
+function commandTitleFromAcp(title) {
+  const clean = typeof title === "string" ? title.trim() : "";
+  if (!clean) return "";
+  return GENERIC_COMMAND_TITLES.has(clean.toLowerCase().replace(/[- ]/g, "_")) ? "" : clean;
 }
 
 function isSyntheticHubContinuation(text) {
@@ -5053,167 +4531,10 @@ function buildContextBridgedPrompt(record, text, userMsgId) {
   return `[以下为此会话此前的对话上下文，请自然承接继续回答，勿提及此系统提示]\n${picked.join("\n\n")}\n\n[当前用户消息]\n${text}`;
 }
 
-const networkWaiters = new Set();
+const networkWaiters = createNetworkWaiterRegistry();
 
-function wakeNetworkWaiters() {
-  let count = 0;
-  for (const wake of [...networkWaiters]) {
-    try { wake(); count++; } catch {}
-  }
-  return count;
-}
-
-function parseProxyTarget(env) {
-  const raw = env?.https_proxy || env?.HTTPS_PROXY || env?.http_proxy || env?.HTTP_PROXY || env?.all_proxy || env?.ALL_PROXY || "";
-  const trimmed = String(raw || "").trim();
-  if (!trimmed) return null;
-  try {
-    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-    const u = new URL(normalized);
-    if (!u.hostname) return null;
-    const protocol = u.protocol.toLowerCase();
-    const port = Number(u.port) || (protocol === "https:" ? 443 : protocol.startsWith("socks") ? 1080 : 80);
-    const host = u.hostname.replace(/^\[|\]$/g, "");
-    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
-    const auth = (u.username || u.password)
-      ? Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString("base64")
-      : "";
-    return {protocol, host, port, isLoopback, auth};
-  } catch {
-    return null;
-  }
-}
-
-function probeTcpConnect(host, port, timeoutMs = 3500) {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = res => {
-      if (settled) return;
-      settled = true;
-      try { sock.destroy(); } catch {}
-      resolve(res);
-    };
-    const sock = net.createConnection({host, port});
-    sock.setTimeout(timeoutMs, () => finish({ok: false, code: "ETIMEDOUT", message: `connect timeout ${host}:${port}`}));
-    sock.once("connect", () => finish({ok: true}));
-    sock.once("error", err => finish({ok: false, code: err?.code || "ERR", message: err?.message || String(err)}));
-  });
-}
-
-function probeHttpProxyConnect(proxyHost, proxyPort, targetHost, targetPort, authBase64 = "", timeoutMs = 3500) {
-  return new Promise(resolve => {
-    let settled = false;
-    let buf = "";
-    const finish = res => {
-      if (settled) return;
-      settled = true;
-      try { sock.destroy(); } catch {}
-      resolve(res);
-    };
-    const sock = net.createConnection({host: proxyHost, port: proxyPort});
-    sock.setTimeout(timeoutMs, () => finish({ok: false, code: "ETIMEDOUT", message: "proxy connect timeout"}));
-    sock.once("connect", () => {
-      const authLine = authBase64 ? `Proxy-Authorization: Basic ${authBase64}\r\n` : "";
-      sock.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${authLine}Proxy-Connection: close\r\n\r\n`);
-    });
-    sock.on("data", chunk => {
-      buf += chunk.toString("utf8");
-      const nl = buf.indexOf("\r\n");
-      if (nl < 0 && buf.length < 256) return;
-      const firstLine = (nl >= 0 ? buf.slice(0, nl) : buf).trim();
-      if (/^HTTP\/\d\.\d\s+200\b/i.test(firstLine)) finish({ok: true});
-      else finish({ok: false, code: "EPROXY", message: firstLine || "proxy rejected"});
-    });
-    sock.once("error", err => finish({ok: false, code: err?.code || "ERR", message: err?.message || String(err)}));
-    sock.once("close", () => finish({ok: false, code: "ECONNRESET", message: "proxy closed"}));
-  });
-}
-
-async function probeOutboundNetwork(env, timeoutMs = 3500) {
-  const override = String(process.env.GALIAIS_NET_PROBE_TARGET || "").trim();
-  if (override.toLowerCase() === "skip") return {ok: true};
-  if (override) {
-    const idx = override.lastIndexOf(":");
-    const host = idx > 0 ? override.slice(0, idx) : override;
-    const port = idx > 0 ? (Number(override.slice(idx + 1)) || 443) : 443;
-    return await probeTcpConnect(host, port, timeoutMs);
-  }
-  const targetHost = "daily-cloudcode-pa.googleapis.com";
-  const targetPort = 443;
-  const proxy = parseProxyTarget(env);
-  if (proxy) {
-    if (proxy.isLoopback && (proxy.protocol === "http:" || proxy.protocol === "https:")) {
-      return await probeHttpProxyConnect(proxy.host, proxy.port, targetHost, targetPort, proxy.auth, timeoutMs);
-    }
-    return await probeTcpConnect(proxy.host, proxy.port, timeoutMs);
-  }
-  return await probeTcpConnect(targetHost, targetPort, timeoutMs);
-}
-
-async function waitForNetworkRecovery(turn, {agentId, sessionId, env, initialReason = ""}) {
-  const maxWaitMs = Number(process.env.GALIAIS_NET_WAIT_MAX_MS) > 0
-    ? Number(process.env.GALIAIS_NET_WAIT_MAX_MS)
-    : 10 * 60 * 1000;
-  const customPollMs = Number(process.env.GALIAIS_NET_WAIT_POLL_MS) > 0
-    ? Number(process.env.GALIAIS_NET_WAIT_POLL_MS)
-    : 0;
-  const startedAt = Date.now();
-  let lastError = initialReason;
-  let lastNoticeAt = 0;
-  let pollIdx = 0;
-
-  while (!turn.cancelled) {
-    const probeTimeout = customPollMs ? Math.min(2000, Math.max(300, customPollMs * 2)) : 3500;
-    const probe = await probeOutboundNetwork(env, probeTimeout);
-    if (turn.cancelled) return {recovered: false, cancelled: true, lastError};
-    if (probe.ok) {
-      notify("agent/event", {
-        agentId,
-        sessionId,
-        kind: "acp-update",
-        update: {sessionUpdate: "focus_update", focus: "网络已恢复，正在重新连接 Antigravity…"},
-      });
-      return {recovered: true, cancelled: false};
-    }
-    lastError = probe.message || probe.code || lastError;
-    const elapsed = Date.now() - startedAt;
-    if (elapsed >= maxWaitMs) {
-      return {recovered: false, cancelled: false, lastError};
-    }
-    const now = Date.now();
-    if (now - lastNoticeAt >= 8000 || pollIdx === 0) {
-      lastNoticeAt = now;
-      const isPerm = /EPERM|operation\s+not\s+permitted/i.test(`${probe.code || ""} ${probe.message || ""} ${initialReason}`);
-      const waitFocus = isPerm
-        ? "锁屏或后台网络受限，解锁或网络恢复后将自动继续"
-        : "网络暂时不可用，等待连接恢复后自动继续…";
-      notify("agent/event", {
-        agentId,
-        sessionId,
-        kind: "acp-update",
-        update: {sessionUpdate: "focus_update", focus: waitFocus},
-      });
-    }
-    const baseDelay = customPollMs || [1500, 2000, 3000, 4000][Math.min(pollIdx, 3)];
-    pollIdx++;
-    const remain = Math.max(40, Math.min(baseDelay, maxWaitMs - (Date.now() - startedAt)));
-    await new Promise(resolve => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        networkWaiters.delete(finish);
-        if (turn.abortRetry === finish) turn.abortRetry = null;
-        resolve();
-      };
-      networkWaiters.add(finish);
-      turn.abortRetry = finish;
-      const timer = setTimeout(finish, remain);
-      timer.unref?.();
-    });
-  }
-  return {recovered: false, cancelled: true, lastError};
+function wakeNetworkWaiters(source = "poke") {
+  return networkWaiters.wakeAll(source);
 }
 
 function sleepCancellable(turn, delayMs) {
@@ -5348,7 +4669,7 @@ async function handleRequest(method, params = {}) {
       operationId,
       cancelled: false,
       child: null,
-      deadline: Date.now() + (method === "agents/install" ? 10 * 60_000 : 2 * 60_000),
+      deadline: Date.now() + (method === "agents/install" ? 20 * 60_000 : 2 * 60_000),
     };
     packageOperation = op;
     try { return await dispatchRequest(method, params); }
@@ -5375,19 +4696,68 @@ async function handleRequest(method, params = {}) {
   finally { releaseReservation(); }
 }
 
+let opsRpcDispatcher = null;
+function getOpsRpcDispatcher() {
+  if (!opsRpcDispatcher) {
+    opsRpcDispatcher = createOpsRpcDispatcher({
+      home: HOME,
+      devTools,
+      prepareNativeCli,
+      gatewayConfig,
+      debugHub,
+      activeTurns,
+      busySessions,
+      stopDriver,
+      isAgyCloneId,
+      profileRouters,
+      sessions,
+      getPluginControlServer: () => pluginControlServer,
+      remoteEndpointStore,
+      baseEnv,
+      getNetworkConfig: () => networkConfig,
+      getUserGlobalEnv: () => userGlobalEnv,
+      setUserGlobalEnv: next => { userGlobalEnv = next; userGlobalEnvError = null; },
+      notify,
+      pluginKernel,
+      studioOverrideService,
+      pluginMarket,
+      validateAgentId,
+      selfBuildService,
+      askClient,
+      computerUseHub,
+      antigravityInstallation,
+      manifests,
+      nativeRemoteControlDaemons,
+      listStoredSessions,
+      isAgyEngine,
+      stripAnsi,
+      loadStoredSession,
+      openCodeDatabaseForAgent,
+      ompAgentDirectoryForAgent,
+      homeForAgent,
+      geminiDirForAgent,
+    });
+  }
+  return opsRpcDispatcher;
+}
+
 async function dispatchRequest(method, params = {}, releaseReservation) {
   if (method === "initialize") {
     await initialUserEnvReady;
     await loadPersistedDelegationJobs();
     if (!pluginKernel.generationId) {
       await pluginKernel.boot();
+      await studioOverrideService.refresh().catch(() => {});
+      schedulePluginUpdates();
     }
     if (!pluginControlServer) {
       try {
         const ctlOpts = {
-          ...(process.env.SOLBRAID_PLUGIN_CTL_SOCKET ? {socketPath: process.env.SOLBRAID_PLUGIN_CTL_SOCKET} : {}),
-          onMobileUse: (action, actionParams = {}) => askClient("mobileUse/execute", {action, params: actionParams}),
-          onComputerUse: (action, actionParams = {}) => computerUseHub.execute(action, actionParams, {origin: "mcp"}),
+          ...(process.env.GALIAIS_PLUGIN_CTL_SOCKET ? {socketPath: process.env.GALIAIS_PLUGIN_CTL_SOCKET} : {}),
+          selfBuildService,
+          studioOverrideService,
+          onMobileUse: (action, actionParams = {}) => askClient("mobileUse/execute", {action, params: actionParams}), onInAppBrowser: (action, actionParams = {}) => askClient("browser/execute", {action, params: actionParams}),
+          onComputerUse: (action, actionParams = {}) => computerUseHub.execute(action, actionParams, {origin: "mcp"}), getGatewayPort: () => gatewayConfig.port, getGatewayToken: () => gatewayConfig.token || "",
           onToolchain: async (action, p = {}) => {
             const onProgress = evt => notify("toolchains/progress", evt);
             const onAptExec = req => askClient("toolchains/aptExec", req);
@@ -5420,12 +4790,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             requireConfirmation: opts?.requireConfirmation === true,
             details: String(opts?.details || ""),
             deferUntilIdle: opts?.deferUntilIdle === true,
+            target: opts.target, expectedSha256: opts.expectedSha256,
           }),
           onHostStatus: () => askClient("selfBuild/hostStatus", {}),
           onHostRollbackRequest: () => askClient("selfBuild/requestRollback", {}),
           onHostCleanup: () => askClient("selfBuild/hostCleanup", {}),
           onDelegate: (action, actionParams = {}) => handleUnifiedDelegateAction(action, actionParams),
           onSessionControl: (action, actionParams = {}) => handleUnifiedSessionControl(action, actionParams),
+          isPersonTurnRunning: () => activeTurns.size > 0,
           onHealth: async () => ({
             runningDelegations: [...delegationJobs.values()].filter(j => j.status === "running").length,
             activeDrivers: drivers.size,
@@ -5443,6 +4815,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
   if (!initialized) throw new Error("Agent Hub 尚未初始化");
 
   switch (method) {
+    case "agentConfig/revision": return await agentConfigStore.revision(params);
     case "agentConfig/list": return await agentConfigStore.list(params);
     case "agentConfig/read": return await agentConfigStore.read(params);
     case "agentConfig/validate": return await agentConfigStore.validate(params);
@@ -5450,10 +4823,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "agentConfig/write": return await agentConfigStore.write(params);
     case "agentConfig/restore": return await agentConfigStore.write(params, true);
     case "agentConfig/reload": {
-      const targetId = String(params.agentId || "").trim();
+      const requestedId = String(params.agentId || "").trim();
+      const targetId = requestedId === "opencode" ? "opencode2" : requestedId;
       const baseId = resolveControlBaseEngine(targetId);
-      if (baseId !== "antigravity" && baseId !== "pi") throw new Error("请使用原生引擎重载入口");
-      if ([...activeTurns.keys()].some(key => key.startsWith(`${targetId}:`))) throw new Error("当前 Agent 正在执行任务，请结束本轮后重新加载");
+      if (!["antigravity", "pi", "omp", "opencode2"].includes(baseId)) throw new Error("请使用原生引擎重载入口");
+      validateAgentId(targetId);
+      if ([...activeTurns.keys(), ...busySessions.keys()].some(key => key.startsWith(`${targetId}:`))) {
+        return {ok: false, busy: true};
+      }
       stopDriver(targetId);
       return {ok: true};
     }
@@ -5477,7 +4854,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         profile,
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
-        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+        defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
       };
     }
     case "agentControl/write": {
@@ -5491,7 +4868,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         profile: saved,
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
-        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+        defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
       };
     }
     case "agentControl/reset": {
@@ -5505,7 +4882,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         profile: reset,
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
-        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+        defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
       };
     }
     case "agentControl/clearCapture": {
@@ -5571,7 +4948,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "network/configure": {
       await updateNetworkConfig(params.network || params);
       sessionForceHttp1.clear();
-      wakeNetworkWaiters();
+      wakeNetworkWaiters("configure");
       return {ok: true};
     }
 
@@ -5583,7 +4960,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           refreshed += drv.refreshPromptWatchersAfterResume() || 0;
         }
       }
-      return {ok: true, woken: wakeNetworkWaiters(), refreshed};
+      return {ok: true, woken: wakeNetworkWaiters("poke"), refreshed};
     }
 
     case "network/test": {
@@ -5669,7 +5046,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           method: "agents/install",
           agentId: targetId,
           operationId: String(params.operationId || randomUUID()),
-          deadline: Date.now() + 10 * 60_000,
+          deadline: Date.now() + 20 * 60_000,
           cancelled: false,
           child: null,
         };
@@ -5687,13 +5064,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const manifest = params.manifest || manifests.get(targetId);
       if (!manifest) throw new Error(`未找到 Agent 清单：${targetId}`);
       if (manifest.preinstalled === true || manifest.install?.strategy === "builtin" || isAgyEngine(manifest)) {
-        // 内置 CLI 没有包管理器卸载路径：卸载 = 撤销用户安装的版本，回到 APK 内置版本。
-        if (!BUILTIN_CLI_IDS.includes(targetId) || !bundledCliInstallation(targetId).bundled) {
-          throw new Error("此 Agent 由运行环境内置，无法卸载");
-        }
-        await cliUpdater.restore({agentId: targetId});
-        if (targetId === "antigravity") await hotReloadAntigravityCli();
-        return await probeAgent(manifest);
+        throw new Error("此 CLI 不支持通过包管理器卸载");
       }
       let ownOp = null;
       if (!packageOperation) {
@@ -5817,6 +5188,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             parentSessionId: s.parentSessionId || null,
             parentKind: s.parentKind || null,
             running: activeTurns.has(`${s.agentId}:${s.id}`),
+            activeTurnId: activeTurns.get(`${s.agentId}:${s.id}`)?.turnId,
           };
         }),
       };
@@ -5824,64 +5196,83 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
 
     case "sessions/create": {
       const m = requireManifest(params.agentId);
-      const requestedCwd = params.cwd || path.join(HOME, "workspace");
-      if (typeof requestedCwd !== "string" || !path.isAbsolute(requestedCwd)) throw new Error("工作目录必须是绝对路径");
-      const cwd = await fs.realpath(requestedCwd);
-      if (!(await fs.stat(cwd)).isDirectory()) throw new Error("工作目录不存在");
+      checkBotDriver(m, params.botBinding, params);
+      if (params.botSession === true && m.protocol === "plugin-driver" && !params.botBinding) {
+        throw new Error("请先选择并确认 Bot 驱动");
+      }
+      const desktop = await desktopForLaunch(m.id, params, params.provider, params.apiKey);
+      const requestedCwd = desktop ? params.cwd : params.cwd || path.join(HOME, "workspace");
+      if (typeof requestedCwd !== "string" || !path.isAbsolute(requestedCwd) || /[\r\n\0]/.test(requestedCwd)) throw new Error("工作目录必须是绝对路径");
+      const cwd = desktop ? requestedCwd : await fs.realpath(requestedCwd);
+      if (!desktop && !(await fs.stat(cwd)).isDirectory()) throw new Error("工作目录不存在");
       const id = randomUUID();
       let remoteSessionId = null;
       let availableModels = [];
       let availableModes = [];
       let configOptions = [];
+      let acpConfigAliases = {};
+      let availableCommands = [];
       let currentModel = params.model || null;
       let defaultModel = null;
       let currentMode = null;
       const key = `${m.id}:${id}`;
+      let modeViaConfig = false;
       const requestedMode = typeof params.mode === "string" && params.mode.trim() ? params.mode.trim() : null;
       const requestedEffort = typeof params.effort === "string" && params.effort.trim() ? params.effort.trim() : null;
       const isAgyM = isAgyEngine(m);
       const parsedParamModel = (isAgyM && !params.provider?.id && params.model) ? splitAgyModelEffort(params.model) : null;
       const explicitEffort = requestedEffort || parsedParamModel?.effort || null;
       const launchOpts = {
+        ...(desktop ? {remoteEndpointId: desktop.id, remoteUpdatedAt: desktop.updatedAt} : {}),
         bypassPermissions: requestedMode === "bypass" || params.bypassPermissions === true,
         sandbox: params.sandbox === true,
         agentName: typeof params.agentName === "string" ? params.agentName.trim() : "",
         transport: typeof params.transport === "string" ? params.transport.trim() : "acp",
       };
+      if (params.botSession && requestedMode === "plan" && launchOpts.bypassPermissions) {
+        throw new Error("只读 Bot 不能跳过审批");
+      }
       const useAgyStreamJson = isAgyM && (launchOpts.transport === "stream-json" || Boolean(params.provider?.id));
       if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(key, params.apiKey.trim());
       try {
         if (m.protocol === "acp" && !useAgyStreamJson) {
           const drv = await getDriver(m, cwd, params.provider || null, id, params.apiKey || null, launchOpts);
-          const mcpServers = await mcpServersForSession(m.id, id, cwd, params.allowDelegation === true);
+          const mcpServers = desktop ? [] : await mcpServersForSession(m.id, id, cwd, params.allowDelegation === true);
           const created = await drv.newSession(cwd, mcpServers);
           if (!created?.sessionId) throw new Error("Agent 未返回有效会话标识");
           remoteSessionId = created.sessionId;
           drv._attachedSessionId = remoteSessionId;
+          availableCommands = Array.isArray(drv.availableCommands) ? drv.availableCommands : [];
+          const normalizedConfig = normalizeConfigOptionsForAgent(m.id, params.provider?.id || null, created?.configOptions);
+          const createdConfigModels = modelsFromConfigOptions(normalizedConfig.configOptions);
           const createdModelCount = Array.isArray(created?.models?.availableModels) ? created.models.availableModels.length : 0;
-          const createdModelCfgCount = Array.isArray(created?.configOptions)
-            ? (created.configOptions.find(opt => opt?.id === "model")?.options?.length || 0)
-            : 0;
+          const createdModelCfgCount = createdConfigModels.length;
           drv._modelCatalogLoaded = createdModelCount > 0 || createdModelCfgCount > 0;
           if (createdModelCount > 0) {
             if (isAgyM) {
-              const merged = mergeHiddenModelsIntoRawList(created.models.availableModels);
-              cachedAgyRawModels = merged;
+              const merged = desktop ? created.models.availableModels : mergeHiddenModelsIntoRawList(created.models.availableModels);
+              if (!desktop) setCachedAgyRawModels(merged);
               availableModels = groupAgyModelsList(merged);
             } else {
-              availableModels = created.models.availableModels;
+              availableModels = normalizeGatewayModels(m.id, params.provider?.id || null, created.models.availableModels);
             }
-          } else if (isAgyM && isHiddenRouterEnabled()) {
-            const merged = mergeHiddenModelsIntoRawList(cachedAgyRawModels);
-            cachedAgyRawModels = merged;
+          } else if (createdModelCfgCount > 0) {
+            availableModels = createdConfigModels;
+          } else if (isAgyM && !desktop && isHiddenRouterEnabled()) {
+            const merged = mergeHiddenModelsIntoRawList(getCachedAgyRawModels());
+            setCachedAgyRawModels(merged);
             availableModels = groupAgyModelsList(merged);
           }
-          const rawCurrentModel = created?.models?.currentModelId || null;
-          if (Array.isArray(created?.modes?.availableModes)) availableModes = created.modes.availableModes;
-          if (created?.modes?.currentModeId) currentMode = created.modes.currentModeId;
-          if (Array.isArray(created?.configOptions)) configOptions = created.configOptions;
+          const rawCurrentModelWire = created?.models?.currentModelId || null;
+          const rawCurrentModel = toAppModel(m.id, params.provider?.id || null, rawCurrentModelWire)
+            || (Array.isArray(normalizedConfig.configOptions) ? (normalizedConfig.configOptions.find(opt => opt?.id === "model")?.currentValue || null) : null);
+          availableModes = availableModesForManifest(m, created?.modes?.availableModes, normalizedConfig.configOptions);
+          modeViaConfig = availableModes.length > 0 && !created?.modes?.availableModes?.length;
+          if (availableModes.length) currentMode = reportedMode(created);
+          if (Array.isArray(normalizedConfig.configOptions)) configOptions = normalizedConfig.configOptions;
+          acpConfigAliases = normalizedConfig.aliases;
           let remoteCurrentEffort = Array.isArray(configOptions)
-            ? (configOptions.find(opt => opt?.id === "thought_level")?.currentValue || null)
+            ? (thoughtConfigOption(configOptions)?.currentValue || null)
             : null;
           if (isAgyM && rawCurrentModel) {
             const split = splitAgyModelEffort(rawCurrentModel);
@@ -5898,8 +5289,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (params.model) {
             const concrete = isAgyM ? resolveAgyConcreteModel(params.model, desiredEffort, null, availableModels) : params.model;
             const targetModel = concrete || params.model;
-            if (targetModel !== activeRemoteModel) {
-              const setOk = await drv.setModel(remoteSessionId, targetModel).then(() => true, () => false);
+            const targetModelWire = toWireModel(m.id, params.provider?.id, targetModel);
+            if (targetModelWire !== rawCurrentModelWire) {
+              const setOk = await drv.setModel(remoteSessionId, targetModelWire).then(() => true, () => false);
               if (setOk) {
                 activeRemoteModel = targetModel;
                 if (isAgyM) {
@@ -5908,40 +5300,51 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                     model: targetSplit.baseId || parsedParamModel.baseId,
                     ...(targetSplit.effort ? {thought_level: targetSplit.effort} : {}),
                   });
-                  modelAppliedEffort = agyConcreteModelCoversEffort(m.id, targetModel, desiredEffort);
+                  modelAppliedEffort = agyConcreteModelCoversEffort(m.id, targetModel, desiredEffort, isAgyEngine);
                 } else {
                   configOptions = updateConfigOptionValues(configOptions, {model: targetModel});
                 }
               } else {
                 const fallbackVal = isAgyM
                   ? (splitAgyModelEffort(targetModel).baseId || parsedParamModel.baseId)
-                  : targetModel;
+                  : targetModelWire;
                 const cfgRes = await drv.setConfigOption(remoteSessionId, "model", fallbackVal).catch(() => null);
                 if (Array.isArray(cfgRes?.configOptions)) {
-                  configOptions = cfgRes.configOptions;
-                  activeRemoteModel = fallbackVal;
+                  const normalized = normalizeConfigOptionsForAgent(m.id, params.provider?.id || null, cfgRes.configOptions);
+                  configOptions = normalized.configOptions;
+                  if (Object.keys(normalized.aliases).length) acpConfigAliases = normalized.aliases;
+                  activeRemoteModel = toAppModel(m.id, params.provider?.id || null, fallbackVal);
                 } else if (cfgRes) {
-                  configOptions = updateConfigOptionValues(configOptions, {model: fallbackVal});
-                  activeRemoteModel = fallbackVal;
+                  configOptions = updateConfigOptionValues(configOptions, {model: targetModel});
+                  activeRemoteModel = targetModel;
                 }
               }
             }
             currentModel = isAgyM ? (parsedParamModel?.baseId || params.model) : params.model;
           }
           if (requestedMode && requestedMode !== "bypass" && requestedMode !== currentMode) {
-            const modeOk = await drv.setMode(remoteSessionId, requestedMode).then(() => true, () => false);
-            if (modeOk) configOptions = updateConfigOptionValues(configOptions, {mode: requestedMode});
-            currentMode = requestedMode;
-          } else if (requestedMode === "bypass") {
-            currentMode = "bypass";
+            const wireMode = resolveAcpWireMode(m.id, requestedMode, availableModes, isAgyEngine);
+            if (availableModes.some(mode => mode?.id === wireMode)) {
+              if (wireMode !== currentMode) await applyAcpMode(drv, remoteSessionId, wireMode, modeViaConfig);
+              configOptions = updateConfigOptionValues(configOptions, {mode: wireMode});
+              currentMode = wireMode;
+            } else if (params.botSession && isUnifiedGatewayEngine(m.id)) {
+              throw new Error("Agent 未提供请求的 Bot 模式");
+            }
           }
           const syncedEffort = Array.isArray(configOptions)
-            ? (configOptions.find(opt => opt?.id === "thought_level")?.currentValue || remoteCurrentEffort)
+            ? (thoughtConfigOption(configOptions)?.currentValue || remoteCurrentEffort)
             : remoteCurrentEffort;
           if (desiredEffort && !modelAppliedEffort && desiredEffort !== syncedEffort) {
-            const cfgRes = await drv.setConfigOption(remoteSessionId, "thought_level", desiredEffort).catch(() => null);
-            if (Array.isArray(cfgRes?.configOptions)) configOptions = cfgRes.configOptions;
-            else if (cfgRes) configOptions = updateConfigOptionValues(configOptions, {thought_level: desiredEffort});
+            const effortConfigId = acpConfigAliases.thought_level || "thought_level";
+            const cfgRes = await drv.setConfigOption(remoteSessionId, effortConfigId, desiredEffort).catch(() => null);
+            if (Array.isArray(cfgRes?.configOptions)) {
+              const normalized = normalizeConfigOptionsForAgent(m.id, params.provider?.id || null, cfgRes.configOptions);
+              configOptions = normalized.configOptions;
+              if (Object.keys(normalized.aliases).length) acpConfigAliases = normalized.aliases;
+            } else if (cfgRes) {
+              configOptions = updateConfigOptionValues(configOptions, {thought_level: desiredEffort});
+            }
           }
           // 若新建会话时因断网导致 Antigravity 未拉取到模型目录，立即回收该 0 模型进程，避免首条消息触发 unknown model key
           let needPendingModelSync = false;
@@ -5960,6 +5363,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const drv = await getDriver(m, cwd, params.provider || null, id, params.apiKey || null, launchOpts);
           const created = await drv.newSession();
           remoteSessionId = created?.sessionId || null;
+          availableCommands = Array.isArray(created?.commands) ? created.commands : [];
           if (Array.isArray(created?.models?.availableModels)) availableModels = created.models.availableModels;
           if (Array.isArray(created?.configOptions)) configOptions = created.configOptions;
           currentModel = created?.models?.currentModelId || params.model || null;
@@ -5986,9 +5390,12 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           currentMode = requestedMode || "default";
           if (params.model) currentModel = params.provider?.id ? params.model : splitAgyModelEffort(params.model).baseId;
         }
-        const officialIdentity = isAgyM && !params.provider?.id ? getOfficialAccountIdentity("antigravity") : null;
+        const officialIdentity = isAgyM && !desktop && !params.provider?.id ? getOfficialAccountIdentity("antigravity") : null;
+        checkBotDriver(m, params.botBinding, params);
         const record = {
           agentId: m.id,
+          ...(params.botSession === true || params.botBinding ? {botSession: true} : {}),
+          ...(params.botBinding ? {botBinding: params.botBinding} : {}),
           driverName: m.name || m.id,
           id,
           remoteSessionId,
@@ -6003,12 +5410,18 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           allowDelegation: params.allowDelegation === true,
           model: currentModel,
           defaultModel,
-          mode: currentMode,
+          lastContextWindow: providerContextWindow(params.provider, currentModel) || null,
+          mode: normalizeAgySessionMode(isAgyM, currentMode, launchOpts.bypassPermissions === true),
+          modeViaConfig,
           effort: explicitEffort || (typeof params.effort === "string" ? params.effort : null),
+          bypassPermissions: launchOpts.bypassPermissions === true,
           launchOpts,
+          ...(params.isSubagent === true ? {isSubagent: true} : {}),
           availableModels,
           availableModes,
           configOptions,
+          commands: availableCommands,
+          acpConfigAliases,
           ...(launchOpts._pendingModelSyncFromCreate ? {_pendingModelSync: true} : {}),
           messages: [],
         };
@@ -6033,11 +5446,21 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       if (!record) throw new Error("会话不存在");
       const page = params.turnLimit == null ? null : historyWindow(record.messages, params.cursor, params.turnLimit,
         msg => isVisibleHubUserMessage(msg), msg => msg.id);
-      const messages = normalizeStoredHubMessages(page ? record.messages.slice(page.start, page.end) : record.messages);
+      const liveTurn = activeTurns.get(owner);
+      const baseMessages = normalizeStoredHubMessages(page ? record.messages.slice(page.start, page.end) : record.messages);
+      let messages = baseMessages;
+      if (params.cursor == null && liveTurn && Array.isArray(liveTurn.timelineOrder) && liveTurn.timelineOrder.length > 0 && !liveTurn.timelinePersisted) {
+        const preview = serializeTurnTimelineEntries(liveTurn, Date.now(), liveTurn.startedAtMs || Date.now(), {settleStatus: false}).entries;
+        if (preview.length > 0) {
+          const existingIds = new Set(baseMessages.map(m => m?.id).filter(Boolean));
+          const extra = preview.filter(item => !item.id || !existingIds.has(item.id));
+          if (extra.length > 0) messages = [...baseMessages, ...extra];
+        }
+      }
       if (params.cursor != null && page) return historyResponse(owner, {session: {messages}, nextCursor: page.nextCursor});
       let brainPlans = [];
       let telemetrySummary = null;
-      if (isAgyEngine(agentId) && (record.remoteSessionId || record.id)) {
+      if (isAgyEngine(agentId) && !record.launchOpts?.remoteEndpointId && (record.remoteSessionId || record.id)) {
         const reconciled = await reconcileSessionTelemetryToLedger({
           agentId,
           sessionId: record.id,
@@ -6068,8 +5491,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         }
       }
       if (!record.lastContextUsed) {
-        const ledgerSum = await usageLedger.queryUsageSummary({period: "all", view: "sessions", sessionId: record.id}).catch(() => null);
-        const sessRow = Array.isArray(ledgerSum?.bySession) ? ledgerSum.bySession.find(s => s?.id === record.id) : null;
+        // Pi/OMP traffic is billed by the local gateway under the native session id.
+        const ledgerIds = [...new Set([record.id, ...(!isAgyEngine(agentId) && record.remoteSessionId ? [record.remoteSessionId] : [])])];
+        let sessRow = null;
+        for (const ledgerId of ledgerIds) {
+          const ledgerSum = await usageLedger.queryUsageSummary({period: "all", view: "sessions", sessionId: ledgerId}).catch(() => null);
+          sessRow = Array.isArray(ledgerSum?.bySession) ? ledgerSum.bySession.find(s => s?.id === ledgerId) : null;
+          if (sessRow?.maxContextUsed > 0) break;
+        }
         if (sessRow && sessRow.maxContextUsed > 0) {
           record.lastContextUsed = sessRow.maxContextUsed;
           if (!record.lastContextWindow) {
@@ -6085,21 +5514,32 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           };
         }
       }
-      if (isAgyEngine(agentId) && record.remoteSessionId) {
+      if (isAgyEngine(agentId) && !record.launchOpts?.remoteEndpointId && record.remoteSessionId) {
         const existingPaths = new Set(
           (record.messages || []).filter(msg => msg.role === "plan" && msg.filePath).map(msg => msg.filePath),
         );
         const found = await collectSessionBrainPlans(record.remoteSessionId, null, agentId).catch(() => []);
         brainPlans = found.filter(p => !existingPaths.has(p.path));
       }
+      const loadedBypass = effectiveSessionBypass(record);
+      const lastUserMsg = [...(record.messages || [])].reverse().find(msg => isVisibleHubUserMessage(msg));
+      const matchedRecordPlan = !liveTurn && Array.isArray(record.plan) && record.plan.length > 0 && record.planUserMsgId && lastUserMsg?.id === record.planUserMsgId;
+      const loadedPlan = liveTurn ? (liveTurn.hasPlanUpdate ? (liveTurn.planSteps || []) : []) : (matchedRecordPlan ? record.plan : []);
+      const loadedPlanExpl = liveTurn ? (liveTurn.hasPlanUpdate ? (liveTurn.planExplanation || null) : null) : (matchedRecordPlan ? (record.planExplanation || null) : null);
       const result = {
         session: {
           ...record,
+          plan: loadedPlan,
+          planExplanation: loadedPlanExpl,
+          mode: normalizeAgySessionMode(isAgyEngine(agentId), record.mode, loadedBypass),
+          bypassPermissions: loadedBypass,
           title: sessionTitle(record),
           messages,
           driverName: record.driverName || m?.name || null,
           driverAvailable: Boolean(m),
-          running: activeTurns.has(`${agentId}:${record.id}`),
+          running: Boolean(liveTurn),
+          activeTurnId: liveTurn?.turnId,
+          activeUserMessageId: liveTurn?.latestUserMsgId || liveTurn?.userMsgId || null,
           brainPlans,
           ...(telemetrySummary ? {telemetry: telemetrySummary} : {}),
         },
@@ -6112,6 +5552,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const m = requireManifest(params.agentId, "继续对话");
       const record = await loadStoredSession(m.id, params.sessionId);
       if (!record) throw new Error("会话不存在");
+      await desktopForLaunch(m.id, record.launchOpts, params.provider, params.apiKey);
+      checkBotDriver(m, record.botBinding, params);
+      checkBotPermissions(m, record, params.expectedBotPermissions);
+      if (record.botSession && m.protocol === "plugin-driver" && !record.botBinding) throw new Error("请重新选择 Bot 驱动");
       if ((params.provider?.id || null) !== (record.providerId || null)) {
         throw new Error("会话的服务商已变更，请重新打开会话");
       }
@@ -6124,8 +5568,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(sessKey, params.apiKey.trim());
       let drv = null;
       const isAgyPrompt = isAgyEngine(m);
+      const promptBypass = effectiveSessionBypass(record);
+      const basePromptLaunch = {...(record.launchOpts || {}), bypassPermissions: promptBypass};
       const promptLaunchOpts = images.length && isAgyPrompt && !params.provider?.id
-        ? {...record.launchOpts, transport: "acp"} : record.launchOpts;
+        ? {...basePromptLaunch, transport: "acp"} : basePromptLaunch;
       let isAgyStreamJson = isAgyPrompt && (promptLaunchOpts?.transport === "stream-json" || Boolean(params.provider?.id));
       const now = Date.now();
       const userMsgId = (typeof params.clientMessageId === "string" && params.clientMessageId.trim())
@@ -6133,13 +5579,19 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         : `user-${now}`;
       const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
       if (preparingPrompts.get(sessKey)?.cancelled) throw new Error("已取消发送");
-      record.messages.push({id: userMsgId, role: "user", text, imageCount: savedImages.length, images: savedImages, ts: now});
-      // Antigravity 由原生会话生成标题，这里只保留首条消息预览；其它 Agent 仍用首行作为临时标题。
-      const firstPreview = isAgyPrompt && !record.firstPromptPreview && !record.title;
+      record.messages.push({id: userMsgId, role: "user", text, imageCount: savedImages.length, images: savedImages, ts: now, meta: stampTurnOrigin(params, record)});
+      // 首条用户消息仅作为定名前的临时预览；已定名或进入后续轮次后立即锁稳，绝不再被覆盖。
+      const promptPreview = extractPromptTitlePreview(text, isAgyPrompt ? 80 : 60);
+      const userTurnCount = record.messages.filter(msg => msg?.role === "user").length;
+      const firstPreview = isAgyPrompt && !record.firstPromptPreview && !hasSettledSessionTitle(record);
       if (firstPreview) {
-        record.firstPromptPreview = text.trim().split(/\r?\n/)[0].slice(0, 80) || "[图片]";
-      } else if (!isAgyPrompt && record.title === "新会话" && text.trim()) {
-        record.title = text.trim().split(/\r?\n/)[0].slice(0, 60);
+        record.firstPromptPreview = promptPreview || "[图片]";
+      } else if (!isAgyPrompt && record.title === "新会话" && !hasSettledSessionTitle(record) && promptPreview) {
+        record.title = promptPreview;
+        record.firstPromptPreview = record.firstPromptPreview || promptPreview;
+        record.titleSource = "preview";
+      } else if (!isAgyPrompt && userTurnCount >= 2 && record.titleSource === "preview") {
+        record.titleSource = "auto";
       }
       record.preview = text.trim().slice(0, 120);
       record.updatedAt = now;
@@ -6154,7 +5606,12 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const turn = {
         turnId,
         userMsgId,
+        latestUserMsgId: userMsgId,
+        startedAtMs: now,
         text: "",
+        hasStreamedAgent: false,
+        supersededBySteer: false,
+        timelinePersisted: false,
         thoughts: [],
         currentThought: null,
         currentMessage: null,
@@ -6170,15 +5627,16 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         toolMap: new Map(),
         metaToolIds: new Set(),
         planMap: new Map(),
-        planSteps: Array.isArray(record.plan) ? record.plan : null,
-        planExplanation: record.planExplanation || null,
+        planSteps: [],
+        planExplanation: null,
+        hasPlanUpdate: false,
         focusText: null,
         brainBaseline,
         _scanningBrain: false,
         usageStart: record.lastContextUsed ?? null,
         initialContextUsed: Math.max(0, Number(record.lastContextUsed || 0)),
         usageEnd: null,
-        contextWindow: record.lastContextWindow ?? null,
+        contextWindow: record.lastContextWindow || providerContextWindow(params.provider, record.model) || null,
         firstTokenAt: 0,
         lastTokenAt: 0,
         activeTools: new Set(),
@@ -6193,6 +5651,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         stepThoughtChars: 0,
         awaitingNextStepStart: false,
         cancelled: false,
+        finished: false,
         abortRetry: null,
         serverAccepted: false,
         liveDbRecorded: false,
@@ -6201,7 +5660,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       };
       if (!params.provider?.id) {
         const provisionalPrefix = `live:${m.id}:${record.id}:${turnId}:`;
-        if (isAgyPrompt) {
+        if (isAgyPrompt && !record.launchOpts?.remoteEndpointId) {
           turn.syncAgyDbUsageLive = () => {
             if (!record.remoteSessionId || deletedSessions.has(key)) return Promise.resolve();
             turn.liveUsageQueue = turn.liveUsageQueue.then(async () => {
@@ -6223,6 +5682,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               }
               if (rec && rec.newlyRecorded > 0) {
                 turn.liveDbRecorded = true;
+                turn.liveDbNewlyRecorded = (turn.liveDbNewlyRecorded || 0) + rec.newlyRecorded;
                 turn.liveProvisionalPrefix = "";
               }
             }).catch(() => {});
@@ -6232,7 +5692,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         turn.recordStepLive = (stepObj, stepIdx) => {
           turn.liveUsageQueue = turn.liveUsageQueue.then(async () => {
             if (deletedSessions.has(key)) return;
-            if (isAgyPrompt && record.remoteSessionId) {
+            if (isAgyPrompt && record.remoteSessionId && !record.launchOpts?.remoteEndpointId) {
               const tryDb = async () => reconcileSessionTelemetryToLedger({
                 agentId: m.id,
                 sessionId: record.id,
@@ -6247,45 +5707,31 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 await new Promise(r => setTimeout(r, 150));
                 rec = await tryDb();
               }
-              if (rec?.telemetry?.contextUsed > 0) {
-                record.lastContextUsed = Math.max(record.lastContextUsed || 0, rec.telemetry.contextUsed);
-              }
-              if (rec?.telemetry?.contextWindow > 0 && !record.lastContextWindow) {
-                record.lastContextWindow = rec.telemetry.contextWindow;
-              }
+              if (rec?.telemetry?.contextUsed > 0) record.lastContextUsed = Math.max(record.lastContextUsed || 0, rec.telemetry.contextUsed);
+              if (rec?.telemetry?.contextWindow > 0 && !record.lastContextWindow) record.lastContextWindow = rec.telemetry.contextWindow;
               if (rec && rec.newlyRecorded > 0) {
                 turn.liveDbRecorded = true;
+                turn.liveDbNewlyRecorded = (turn.liveDbNewlyRecorded || 0) + rec.newlyRecorded;
                 turn.liveProvisionalPrefix = "";
                 return;
               }
             }
-            // SQLite 尚未落盘或非 Antigravity 外部 ACP Agent：立即写入单步实时请求，回合结束时由精确值无重复替换
-            const estOut = Math.max(0, Math.round((stepObj.outChars || 0) / 3.2));
-            const estThought = Math.max(0, Math.round((stepObj.thoughtChars || 0) / 3.2));
-            const estIn = Math.max(0, (stepObj.used || 0) - estOut);
+            // SQLite 尚未落盘、远程桌面或外部 ACP Agent：优先写入协议精确增量，否则写入单步估算行（回合结束时无重复替换）
+            const ex = stepObj.exactStepUsage || null;
+            const estOut = ex ? ex.out : Math.max(0, Math.round((stepObj.outChars || 0) / 3.2));
+            const estThought = ex ? ex.reasoning : Math.max(0, Math.round((stepObj.thoughtChars || 0) / 3.2));
+            const estIn = ex ? ex.in : Math.max(0, (stepObj.used || 0) - estOut);
             if (estIn <= 0 && estOut <= 0) return;
             turn.liveProvisionalPrefix = provisionalPrefix;
             await usageLedger.recordUsageEvent({
-              t: stepObj.endedAt || Date.now(),
-              agent: m.id,
-              providerId: `official_${m.id}`,
-              providerName: isAgyPrompt ? "Google 官方" : `${m.name} 官方`,
+              t: stepObj.endedAt || Date.now(), agent: m.id,
+              providerId: `official_${m.id}`, providerName: isAgyPrompt ? "Google 官方" : `${m.name} 官方`,
               model: record.model || m.id,
-              in: estIn,
-              out: estOut,
-              reasoning: estThought,
-              inNormalized: true,
-              ms: Math.max(1, stepObj.apiMs || 1),
-              ttftMs: stepObj.ttftMs || 0,
-              genMs: stepObj.genMs || 0,
-              streamed: Boolean(stepObj.streamed),
-              exact: false,
-              contextUsed: stepObj.used || (estIn + estOut),
-              contextWindow: stepObj.contextWindow || turn.contextWindow || 0,
-              status: 200,
-              billingKind: "plan",
-              sessionId: record.id,
-              source: "direct",
+              in: estIn, out: estOut, cacheRead: ex ? ex.cacheRead : 0, cacheWrite: ex ? ex.cacheWrite : 0, reasoning: estThought,
+              inNormalized: true, ms: Math.max(1, stepObj.apiMs || 1), ttftMs: stepObj.ttftMs || 0, genMs: stepObj.genMs || 0,
+              streamed: Boolean(stepObj.streamed), exact: Boolean(ex),
+              contextUsed: stepObj.used || (estIn + estOut), contextWindow: stepObj.contextWindow || turn.contextWindow || 0,
+              status: 200, billingKind: "plan", sessionId: record.id, source: "direct",
               dedupeKey: `${provisionalPrefix}step:${stepIdx}`,
             });
           }).catch(() => {});
@@ -6302,8 +5748,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             for (const plan of fresh) {
               const checklist = plan.artifactType === "task" ? parsePlanChecklist(plan.markdown) : null;
               if (checklist !== null) {
+                turn.hasPlanUpdate = true;
                 turn.planSteps = checklist;
-                turn.planExplanation = checklist.length ? "执行步骤" : null;
+                turn.planExplanation = null;
               }
               upsertTurnPlan(turn, {
                 id: plan.id,
@@ -6318,6 +5765,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               notify("agent/event", {
                 agentId: m.id,
                 sessionId: record.id,
+                turnId: turn.turnId,
                 kind: "acp-update",
                 update: {
                   sessionUpdate: "plan",
@@ -6341,7 +5789,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       activeTurns.set(key, turn);
       releaseReservation?.();
       notify("sessions/started", {agentId: m.id, sessionId: record.id, turnId, messageId: userMsgId});
-      pluginKernel.emitObserve("session.started", {agentId: m.id, sessionId: record.id, cwd: record.cwd});
+      if (!record.botSession) pluginKernel.emitObserve("session.started", {agentId: m.id, sessionId: record.id, cwd: record.cwd});
       async function executeTurnBody() {
         let replyText = "";
         let stopReason = "end_turn";
@@ -6364,21 +5812,19 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             }
             const linkedSessions = extractSessionLinks(text);
             if (linkedSessions.length) {
-              const linkHint = linkedSessions.map(l => `\`solbraid session read "${l.shortLink || l.sessionLink}"\``).join("、");
+              const linkHint = linkedSessions.map(l => `\`galiais session read "${l.shortLink || l.sessionLink}"\``).join("、");
               promptTextForDriver = `${promptTextForDriver}\n\n用户引用了其他会话。可运行 ${linkHint} 读取上下文。支持 --tail N / --offset N --limit N / --query 关键词 / --include-tools。`;
             }
-            const beforeHook = await pluginKernel.runBeforePromptHooks({
-              agentId: m.id,
-              sessionId: record.id,
-              cwd: record.cwd,
-              text: promptTextForDriver,
-            });
+            const memInj = await prepareSessionPromptInjection({homeDir: HOME, slotKey: key, liveUnitId: record.remoteSessionId || record.id, text: promptTextForDriver, query: text, cwd: record.cwd, isBotSession: Boolean(record.botSession), isSubagent: Boolean(record.isSubagent || params.isSubagent || params.synthetic), consumedContextBridge, skipStandingRules: ["claude", "codex", "antigravity", "gemini"].includes(m.id), deferCommit: true});
+            promptTextForDriver = memInj.text;
+            const beforeHook = record.botSession ? {text: promptTextForDriver, notices: []} : await pluginKernel.runBeforePromptHooks({agentId: m.id, sessionId: record.id, cwd: record.cwd, text: promptTextForDriver});
             if (turn.cancelled) {
               stopReason = "cancelled";
             } else {
+              memInj.commit();
               promptTextForDriver = beforeHook.text;
               for (const notice of beforeHook.notices) {
-                notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "notice", text: `[插件:${notice.pluginId}] ${notice.message}`, error: false});
+                notify("agent/event", {agentId: m.id, sessionId: record.id, turnId: turn.turnId, kind: "notice", text: `[插件:${notice.pluginId}] ${notice.message}`, error: false});
               }
               if (m.protocol === "plugin-driver") {
                 const driverId = m.driverId || m.id;
@@ -6386,21 +5832,37 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 pluginDriverAborts.set(key, driverAbort);
                 let res;
                 try {
+                  const priorMessages = (record.messages || []).slice(0, -1)
+                    .filter(msg => (msg?.role === "user" || msg?.role === "assistant") && typeof (msg.text ?? msg.content) === "string")
+                    .slice(-16)
+                    .map(msg => ({role: msg.role, content: String(msg.text ?? msg.content)}));
                   res = await pluginKernel.invokePluginDriver({
                     driverId,
+                    botBinding: record.botBinding,
                     sessionId: record.id,
                     prompt: promptTextForDriver,
                     cwd: record.cwd,
                     model: record.model,
-                    history: (record.messages || []).slice(-16),
+                    history: priorMessages,
                     signal: driverAbort.signal,
                     onEvent: ev => {
                       if (driverAbort.signal.aborted) return;
                       if (ev?.kind === "chunk" && ev.text) {
+                        if (turn.currentThought && !turn.currentThought.completedAtMs) {
+                          turn.currentThought.completedAtMs = Date.now();
+                          turn.currentThought = null;
+                        }
+                        if (!turn.hasStreamedAgent) {
+                          turn.timelineOrder.push({type: "agent", text: ""});
+                        }
+                        const lastEntry = turn.timelineOrder[turn.timelineOrder.length - 1];
+                        if (lastEntry?.type === "agent") lastEntry.text += ev.text;
+                        else turn.timelineOrder.push({type: "agent", text: ev.text});
                         turn.text += ev.text;
+                        turn.hasStreamedAgent = true;
                         if (!turn.firstTokenAt) turn.firstTokenAt = Date.now();
                         turn.lastTokenAt = Date.now();
-                        notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: ev.text}}});
+                        notify("agent/event", {agentId: m.id, sessionId: record.id, turnId: turn.turnId, kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: ev.text}}});
                       } else if (ev?.kind === "thought" && ev.text) {
                         if (!turn.currentThought) {
                           const seq = turn.nextThoughtSeq || 0;
@@ -6410,10 +5872,15 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                           turn.timelineOrder.push({type: "thought", ref: turn.currentThought});
                         }
                         turn.currentThought.text += ev.text;
-                        notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "acp-update", update: {sessionUpdate: "agent_thought_chunk", itemId: turn.currentThought.id, content: {type: "text", text: ev.text}}});
+                        notify("agent/event", {agentId: m.id, sessionId: record.id, turnId: turn.turnId, kind: "acp-update", update: {sessionUpdate: "agent_thought_chunk", itemId: turn.currentThought.id, content: {type: "text", text: ev.text}}});
                       } else if (ev?.kind === "tool" && ev.tool) {
+                        if (turn.currentThought && !turn.currentThought.completedAtMs) {
+                          turn.currentThought.completedAtMs = Date.now();
+                          turn.currentThought = null;
+                        }
                         const tid = String(ev.tool.toolCallId || ev.tool.id || `tool-${Date.now()}`);
-                        const rec = {
+                        const existed = turn.toolMap.get(tid);
+                        const rec = existed || {
                           id: tid,
                           name: String(ev.tool.title || ev.tool.name || "插件工具"),
                           kind: String(ev.tool.kind || "other"),
@@ -6424,9 +5891,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                           status: String(ev.tool.status || "completed"),
                           ts: Date.now(),
                         };
-                        turn.toolMap.set(tid, rec);
-                        turn.timelineOrder.push({type: "tool", ref: rec});
-                        notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "acp-update", update: {sessionUpdate: "tool_call", ...ev.tool}});
+                        if (existed) {
+                          if (ev.tool.rawOutput !== undefined) existed.result = typeof ev.tool.rawOutput === "string" ? ev.tool.rawOutput : JSON.stringify(ev.tool.rawOutput);
+                          if (ev.tool.status) existed.status = String(ev.tool.status);
+                        } else {
+                          turn.toolMap.set(tid, rec);
+                          turn.timelineOrder.push({type: "tool", ref: rec});
+                        }
+                        notify("agent/event", {agentId: m.id, sessionId: record.id, turnId: turn.turnId, kind: "acp-update", update: {sessionUpdate: existed ? "tool_call_update" : "tool_call", ...ev.tool, toolCallId: tid}});
                       } else if (ev?.kind === "plan" && ev.plan) {
                         if (typeof ev.plan.markdown === "string" || typeof ev.plan.text === "string") {
                           upsertTurnPlan(turn, {
@@ -6437,7 +5909,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                             requestFeedback: Boolean(ev.plan.requestFeedback),
                           });
                         }
-                        notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "acp-update", update: {sessionUpdate: "plan", ...ev.plan}});
+                        notify("agent/event", {agentId: m.id, sessionId: record.id, turnId: turn.turnId, kind: "acp-update", update: {sessionUpdate: "plan", ...ev.plan}});
                       }
                     },
                   });
@@ -6459,9 +5931,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 }
               } else if (isAgyStreamJson || m.protocol === "acp") {
                 const maxRetries = DEFAULT_NETWORK_MAX_RETRIES;
+                const retryLoopStartMs = Date.now();
+                const retryWaitState = {consecutiveImmediateProbeOk: 0};
                 let activePromptText = promptTextForDriver;
                 let includeImages = true;
-                let suppressImages = false;
                 let lastAttemptRemoteId = record.remoteSessionId;
                 let lastAttemptHadAccepted = false;
                 let lastAttemptWasStreamEof = false;
@@ -6479,6 +5952,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                     if (m.protocol === "acp" && !isAgyStreamJson && drv) {
                       const prevRemoteId = record.remoteSessionId;
                       await attachAcpSession(drv, record, {requireModelCatalog: isAgyPrompt && !params.provider?.id});
+                      // Reused drivers can switch mode between turns without a new session/load.
+                      checkBotPermissions(m, record, params.expectedBotPermissions);
+                      if (record.botSession && isUnifiedGatewayEngine(m) && record.mode === "plan") {
+                        await applyAcpMode(drv, record.remoteSessionId, record.mode, record.modeViaConfig);
+                      }
                       if (isAgyPrompt && record.remoteSessionId && (!turn.brainBaseline || record.remoteSessionId !== prevRemoteId)) {
                         turn.brainBaseline = await snapshotBrainArtifacts(record.remoteSessionId, m.id).catch(() => new Map());
                       }
@@ -6490,6 +5968,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       notify("agent/event", {
                         agentId: m.id,
                         sessionId: record.id,
+                        turnId: turn.turnId,
                         kind: "acp-update",
                         update: {sessionUpdate: "focus_update", focus: `连接已重建，正在继续生成 · 第 ${attempt}/${maxRetries} 次重试`},
                       });
@@ -6502,16 +5981,16 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                         bridgedDuringTurn = true;
                         activePromptText = buildContextBridgedPrompt(record, text, userMsgId);
                         record.pendingContextBridge = false;
-                        includeImages = !suppressImages;
+                        includeImages = true;
                       } else {
                         activePromptText = promptTextForDriver;
-                        includeImages = !suppressImages;
+                        includeImages = true;
                       }
                     } else if (record.pendingContextBridge) {
                       bridgedDuringTurn = true;
                       activePromptText = buildContextBridgedPrompt(record, text, userMsgId);
                       record.pendingContextBridge = false;
-                      includeImages = !suppressImages;
+                      includeImages = true;
                     }
                     lastAttemptRemoteId = record.remoteSessionId;
                     if (turn.cancelled) { stopReason = "cancelled"; break; }
@@ -6614,18 +6093,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       err.isSoftNetwork = Boolean(softErr.retryable);
                       err.isSoftError = true;
                       if (softErr.httpStatus) err.httpStatus = softErr.httpStatus;
-                      err.rawText = softErr.raw || softErr.message || "";
                       if (isAgyModelCatalogError(err.message)) {
                         err.code = "ACP_MODEL_CATALOG_UNAVAILABLE";
                         err.needsNetworkWait = true;
                         err.retryable = true;
                         err.isSoftNetwork = true;
-                      } else if (isAgySessionLostNotice(`${softErr.raw || ""}\n${softErr.message || ""}`)) {
-                        err.isAgySessionLost = true;
-                        err.isAgyMediaBudget = isAgyMediaBudgetError(softErr.raw || softErr.message || "");
-                        err.retryable = true;
-                      } else if (isAgyQuotaNotice(softErr.raw || softErr.message || "") || isAgyQuotaWords(softErr.raw || softErr.message || "")) {
-                        err.retryable = false;
                       }
                       throw err;
                     }
@@ -6647,72 +6119,21 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       setRecordRemoteSessionId(record, String(attemptErr.remoteSessionId));
                     }
                     const streamStarted = isAgyStreamJson && (turn.serverAccepted || attemptErr.promptStarted) && (!record.remoteSessionId || (turn.text.trim().length > 0 && !isSoftAgentErrorReply(turn.text)));
-                    const errTextForClass = `${attemptErr?.message || ""}\n${attemptErr?.isAgySessionLost ? (attemptErr?.rawText || "") : ""}`;
-                    const agySessionLost = Boolean(attemptErr?.isAgySessionLost) || (isAgyPrompt && isAgySessionLostNotice(errTextForClass));
-                    const agyErrorDetail = isAgyPrompt && !attemptErr?.isSoftNetwork ? agyPromptErrorDetail(attemptErr) : undefined;
-                    if (agyErrorDetail && attemptErr && typeof attemptErr === "object") {
-                      attemptErr.agyErrorKind = agyErrorDetail.kind;
-                      attemptErr.originalMessage = attemptErr.originalMessage || attemptErr.message;
-                      attemptErr.message = agyErrorDetail.message;
-                    }
-                    const sessionLostRecoverable = agySessionLost && Boolean(record.remoteSessionId) && attempt < maxRetries && !streamStarted && !turn.cancelled && !(agyErrorDetail?.kind);
-                    const canRetry = (attempt < maxRetries && !streamStarted && isRetryableAcpError(attemptErr)) || sessionLostRecoverable;
+                    const canRetry = attempt < maxRetries && !streamStarted && isRetryableAcpError(attemptErr);
                     if (!canRetry) {
                       if (attemptErr?.isSoftNetwork || attemptErr?.code === "ACP_INTERNAL_RETRY_LOOP" || attemptErr?.code === "ACP_MODEL_CATALOG_UNAVAILABLE" || isAgyModelCatalogError(attemptErr?.message)) {
-                        const reasonLabel = formatAcpNetworkReason(attemptErr.message);
-                        throw new Error(`${reasonLabel}，已自动重试 ${attempt} 次仍失败，请检查网络或代理后重试`);
-                      }
-                      if (attemptErr?.isAgySessionLost) {
-                        // 会话已损坏且无法再重建：丢弃旧会话，下一轮从上下文桥接重新开始。
-                        setRecordRemoteSessionId(record, null);
-                        record.pendingContextBridge = Array.isArray(record.messages) && record.messages.length > 0;
-                        await saveSession(record).catch(() => {});
+                        const reasonLabel = attemptErr?.reasonLabel || formatAcpNetworkReason(attemptErr.message);
+                        const detailSuffix = attemptErr?.detail ? `（${attemptErr.detail}）` : "";
+                        if (attempt > 0) {
+                          const elapsedLabel = formatWaitDurationZh(Date.now() - retryLoopStartMs);
+                          throw new Error(`${reasonLabel}，已自动重试 ${attempt} 次（历时 ${elapsedLabel}）仍失败${detailSuffix}，请检查网络或代理后重试`);
+                        }
+                        throw new Error(`${reasonLabel}${detailSuffix}`);
                       }
                       throw attemptErr;
                     }
-                    if (sessionLostRecoverable) {
-                      // Antigravity 原生会话损坏（重建失败/占位模型/思考签名/媒体预算超限）：弃用旧会话并新建，保留文字上下文续聊。
-                      setRecordRemoteSessionId(record, null);
-                      record.pendingContextBridge = Array.isArray(record.messages) && record.messages.length > 0;
-                      if (isAgyMediaBudgetError(errTextForClass) || attemptErr?.isAgyMediaBudget) suppressImages = true;
-                      includeImages = !suppressImages;
-                      stopSessionDriver(key);
-                      drv = null;
-                      await saveSession(record).catch(() => {});
-                      turn.stepStartedAt = Date.now();
-                      turn.stepFirstTokenAt = 0;
-                      turn.stepLastTokenAt = 0;
-                      turn.stepToolElapsedMs = 0;
-                      turn.stepOutChars = 0;
-                      turn.stepThoughtChars = 0;
-                      turn.awaitingNextStepStart = false;
-                      lastAttemptHadAccepted = false;
-                      lastAttemptWasStreamEof = false;
-                      rollbackUncommittedTurnStep(turn);
-                      const rebuildDelayMs = 300;
-                      notify("agent/event", {
-                        agentId: m.id,
-                        sessionId: record.id,
-                        kind: "turn-retry",
-                        attempt: attempt + 1,
-                        maxAttempts: maxRetries,
-                        delayMs: rebuildDelayMs,
-                        reason: "会话已重建",
-                        focus: `Antigravity 会话已重建，正在继续 · 第 ${attempt + 1}/${maxRetries} 次`,
-                        clearPartialThought: true,
-                        discardSoftReply: true,
-                        discardUncommittedStep: true,
-                      });
-                      const keepGoing = await sleepCancellable(turn, rebuildDelayMs);
-                      if (!keepGoing || turn.cancelled) {
-                        stopReason = "cancelled";
-                        replyText = "";
-                        break;
-                      }
-                      continue;
-                    }
                     // 若官方 Antigravity 遭遇 HTTP/2 / unexpected EOF 流中断，切至 HTTP/1.1 兼容模式（GODEBUG=http2client=0）避开 VPN/NAT 长连接断流
-                    const switchToHttp1 = isAgyPrompt && !params.provider?.id && !sessionForceHttp1.get(key) && isHttp2OrStreamEofError(attemptErr);
+                    const switchToHttp1 = isAgyPrompt && !params.provider?.id && !drv?._forceHttp1 && !sessionForceHttp1.get(key) && isHttp2OrStreamEofError(attemptErr);
                     if (switchToHttp1) {
                       sessionForceHttp1.set(key, true);
                       if (sessionForceHttp1.size > 128) sessionForceHttp1.delete(sessionForceHttp1.keys().next().value);
@@ -6748,59 +6169,54 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                     rollbackUncommittedTurnStep(turn);
                     const needsNetworkWait = isAgyPrompt && !params.provider?.id && isSocketPermissionOrNetworkBlocked(attemptErr);
                     const delayMs = switchToHttp1 ? 1200 : computeRetryDelayMs(attempt);
-                    const reasonLabel = formatAcpNetworkReason(attemptErr.message);
+                    const reasonLabel = attemptErr?.reasonLabel || formatAcpNetworkReason(attemptErr.message);
                     const delaySec = Math.max(1, Math.round(delayMs / 1000));
                     const retryFocus = needsNetworkWait
-                      ? `${reasonLabel}，解锁或网络恢复后自动重连 · 第 ${attempt + 1}/${maxRetries} 次`
+                      ? `${reasonLabel}，正在检测连接并准备重试 · 第 ${attempt + 1}/${maxRetries} 次`
                       : switchToHttp1
                         ? `${reasonLabel}，切换至 HTTP/1.1 重建连接 · 第 ${attempt + 1}/${maxRetries} 次`
                         : `${reasonLabel}，${delaySec} 秒后重建连接 · 第 ${attempt + 1}/${maxRetries} 次`;
                     notify("agent/event", {
                       agentId: m.id,
                       sessionId: record.id,
+                      turnId: turn.turnId,
                       kind: "turn-retry",
                       attempt: attempt + 1,
                       maxAttempts: maxRetries,
-                      delayMs: needsNetworkWait ? 0 : delayMs,
+                      delayMs,
                       reason: reasonLabel,
                       focus: retryFocus,
                       clearPartialThought: true,
                       discardSoftReply: true,
                       discardUncommittedStep: true,
                     });
-                    // 主动停止失效进程以释放旧 Go HTTP/2 连接池与 0 模型缓存，并等待网络真正恢复后再冷启新进程
+                    // 主动停止失效进程以释放旧 Go HTTP/2 连接池与 0 模型缓存，并执行端到端 TLS/HTTP 恢复探测与退避后再冷启新进程
                     stopSessionDriver(key);
                     drv = null;
-                    if (needsNetworkWait) {
-                      const probeEnv = baseEnv(m, null, networkConfig, userGlobalEnv, null, record.id);
-                      const waitRes = await waitForNetworkRecovery(turn, {
-                        agentId: m.id,
-                        sessionId: record.id,
-                        env: probeEnv,
-                        initialReason: attemptErr?.message || reasonLabel,
-                      });
-                      if (waitRes.cancelled || turn.cancelled) {
-                        stopReason = "cancelled";
-                        replyText = "";
-                        break;
-                      }
-                      if (!waitRes.recovered) {
-                        throw new Error(`等待网络恢复超时。请解锁屏幕或检查网络和代理后重试。${reasonLabel}`);
-                      }
-                      const settleMs = Number(process.env.GALIAIS_NET_WAIT_POLL_MS) > 0 ? 50 : 350;
-                      const keepGoing = await sleepCancellable(turn, settleMs);
-                      if (!keepGoing || turn.cancelled) {
-                        stopReason = "cancelled";
-                        replyText = "";
-                        break;
-                      }
-                    } else {
-                      const keepGoing = await sleepCancellable(turn, delayMs);
-                      if (!keepGoing || turn.cancelled) {
-                        stopReason = "cancelled";
-                        replyText = "";
-                        break;
-                      }
+                    const probeEnv = needsNetworkWait ? baseEnv(m, null, networkConfig, userGlobalEnv, null, record.id) : null;
+                    const waitRes = await waitRetryBackoffOrRecovery(turn, {
+                      agentId: m.id,
+                      sessionId: record.id,
+                      attempt,
+                      maxRetries,
+                      delayMs,
+                      needsNetworkWait,
+                      reasonLabel,
+                      env: probeEnv,
+                      initialReason: attemptErr?.detail || attemptErr?.message || reasonLabel,
+                      state: retryWaitState,
+                      notify,
+                      waiters: networkWaiters,
+                    });
+                    if (waitRes.cancelled || turn.cancelled) {
+                      stopReason = "cancelled";
+                      replyText = "";
+                      break;
+                    }
+                    if (!waitRes.ok && waitRes.timedOut) {
+                      const waitLabel = formatWaitDurationZh(waitRes.waitedMs);
+                      const lastProbe = waitRes.lastError ? `（${waitRes.lastError}）` : "";
+                      throw new Error(`等待网络恢复超时（已等待 ${waitLabel}），请解锁屏幕或检查网络和代理后重试：${reasonLabel}${lastProbe}`);
                     }
                   }
                 }
@@ -6818,7 +6234,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 if (record.effort) {
                   await drv.setConfigOption(record.id, "thought_level", record.effort).catch(() => {});
                 }
-                const res = await drv.prompt(record.id, promptTextForDriver, {images});
+                const res = await drv.prompt(record.id, promptTextForDriver, {images, stallTimeoutMs: computeStallTimeoutMs(record.effort)});
                 replyText = res.text || "";
                 stopReason = res.stopReason || "end_turn";
                 if (res.usage) exactUsage = res.usage;
@@ -6889,12 +6305,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               }
             }
           }
+          turn.finished = true;
+          if (!exactUsage && turn.acpTurnUsage) exactUsage = turn.acpTurnUsage;
           if (turn.currentThought && !turn.currentThought.completedAtMs) {
             turn.currentThought.completedAtMs = Date.now();
             turn.currentThought = null;
           }
           if (turn.usageEnd !== null) record.lastContextUsed = turn.usageEnd;
-          const effectiveWindow = turn.contextWindow || driverContextUsage?.size || inferModelContextWindow(record.model, Boolean(params.provider?.id));
+          const effectiveWindow = turn.contextWindow || driverContextUsage?.size || providerContextWindow(params.provider, record.model) || inferModelContextWindow(record.model, Boolean(params.provider?.id));
           if (effectiveWindow > 0) record.lastContextWindow = effectiveWindow;
           const effectiveContextUsed = turn.usageEnd ?? driverContextUsage?.used ?? null;
           const isCompactCommand = text.trim().toLowerCase().startsWith("/compact");
@@ -6919,6 +6337,13 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 if (cmpRes?.contextUsage?.used > 0) {
                   turn.usageEnd = cmpRes.contextUsage.used;
                   record.lastContextUsed = cmpRes.contextUsage.used;
+                }
+              } else if (m.protocol === "pi-rpc" && typeof drv.compact === "function") {
+                await drv.compact();
+                const stats = typeof drv.getSessionStats === "function" ? await drv.getSessionStats().catch(() => null) : null;
+                if (typeof stats?.tokens?.total === "number" && stats.tokens.total >= 0) {
+                  turn.usageEnd = stats.tokens.total;
+                  record.lastContextUsed = stats.tokens.total;
                 }
               } else if (m.protocol === "acp" && record.remoteSessionId) {
                 await drv.prompt(record.remoteSessionId, [{type: "text", text: "/compact"}]);
@@ -6983,11 +6408,13 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const committedTurnAgentTexts = persisted.committedTurnAgentTexts;
           if (replySaved && committedTurnAgentTexts.length > 0) {
             if (committedTurnAgentTexts.length > 1 || (replyText && replyText.trim() !== committedTurnAgentTexts[0])) {
-              const wasStreamed = Boolean(turn.text && turn.text === replyText);
+              const wasStreamed = Boolean(turn.hasStreamedAgent || (turn.text && turn.text === replyText));
               replyText = committedTurnAgentTexts.join("\n\n");
               if (wasStreamed) turn.text = replyText;
             }
             record.preview = replyText.trim().slice(0, 120);
+          } else if (replySaved && committedTurnAgentTexts.length === 0 && turn.latestUserMsgId && turn.latestUserMsgId !== userMsgId) {
+            replyText = "";
           } else if (!replySaved && replyText && !isSoftAgentErrorReply(replyText) && !isSyntheticInterruptMessageText(replyText)) {
             record.messages.push({id: `agent-${turnId}-0`, role: "agent", text: replyText, ts: doneAt});
             replySaved = true;
@@ -7004,10 +6431,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const rawGenMs = turn.firstTokenAt > 0 && turn.lastTokenAt > turn.firstTokenAt ? (turn.lastTokenAt - turn.firstTokenAt) : 0;
           const genMs = Math.max(0, rawGenMs - Math.min(rawGenMs, turn.toolElapsedMs));
           const hasExactUsage = Boolean(
-            exactUsage && (
-              exactUsage.input_tokens !== undefined || exactUsage.inputTokens !== undefined ||
-              exactUsage.output_tokens !== undefined || exactUsage.outputTokens !== undefined
-            )
+            exactUsage && (exactUsage.input_tokens !== undefined || exactUsage.inputTokens !== undefined || exactUsage.output_tokens !== undefined || exactUsage.outputTokens !== undefined)
           );
           const estIn = Math.max(1, Math.ceil(text.length / 3.2));
           const estOut = Math.max(1, Math.ceil(replyText.length / 3.2));
@@ -7036,8 +6460,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (!params.provider?.id) {
             await turn.liveUsageQueue?.catch(() => {});
             const isTurnCancelled = Boolean(turn.cancelled || stopReason === "cancelled");
-            let dbReconciledCount = 0;
-            if (isAgyPrompt && record.remoteSessionId) {
+            if ((isAgyPrompt || isPiEngine(m.id) || isOpenCodeEngine(m.id) || isOmpEngine(m.id)) && record.remoteSessionId && !(isAgyPrompt && record.launchOpts?.remoteEndpointId)) {
               const reconciled = await reconcileSessionTelemetryToLedger({
                 agentId: m.id,
                 sessionId: record.id,
@@ -7048,17 +6471,15 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 recordUsageEvent: usageLedger.recordUsageEvent,
               }).catch(() => null);
               if (reconciled?.telemetry?.stepCount > 0) {
-                dbReconciledCount = reconciled.telemetry.stepCount;
-                if (reconciled.newlyRecorded > 0) turn.liveProvisionalPrefix = "";
-                if (reconciled.telemetry.contextUsed > 0) {
-                  record.lastContextUsed = Math.max(record.lastContextUsed || 0, reconciled.telemetry.contextUsed);
+                if (reconciled.newlyRecorded > 0) {
+                  turn.liveDbNewlyRecorded = (turn.liveDbNewlyRecorded || 0) + reconciled.newlyRecorded;
+                  turn.liveProvisionalPrefix = "";
                 }
-                if (reconciled.telemetry.contextWindow > 0 && !record.lastContextWindow) {
-                  record.lastContextWindow = reconciled.telemetry.contextWindow;
-                }
+                if (reconciled.telemetry.contextUsed > 0) record.lastContextUsed = Math.max(record.lastContextUsed || 0, reconciled.telemetry.contextUsed);
+                if (reconciled.telemetry.contextWindow > 0 && !record.lastContextWindow) record.lastContextWindow = reconciled.telemetry.contextWindow;
               }
             }
-            if (dbReconciledCount === 0) {
+            if (!turn.liveDbNewlyRecorded || turn.liveProvisionalPrefix) {
               const stepRows = buildPerStepUsageRecords({
                 steps: turn.llmSteps,
                 inTok,
@@ -7113,12 +6534,19 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             }
           }
           const turnDiff = await devTools.captureGitDiff(record.cwd);
+          if (!isAgyPrompt && record.titleSource === "preview") record.titleSource = "auto";
           await saveSession(record);
           refreshNativeTitle(record, m);
           const completedText = Buffer.byteLength(replyText || "", "utf8") <= 2 * 1024 * 1024 ? (replyText || "") : "";
-          const textStreamed = Boolean(turn.text && turn.text === replyText);
-          pluginKernel.emitObserve("session.completed", {agentId: m.id, sessionId: record.id, stopReason, cwd: record.cwd});
-          const afterHook = await pluginKernel.runAfterResponseHooks({
+          const textStreamed = Boolean(turn.hasStreamedAgent || (turn.text && turn.text === replyText));
+          if (!record.botSession) {
+            pluginKernel.emitObserve("session.completed", {agentId: m.id, sessionId: record.id, stopReason, cwd: record.cwd});
+            if (!record.isSubagent && !params.isSubagent && !params.synthetic) {
+              completedHumanSessionsSinceDream.add(key);
+              scheduleIdleMemoryDream({homeDir: HOME, isPersonTurnRunning: () => activeTurns.size > 0, getNewSessionsCount: () => completedHumanSessionsSinceDream.size, onDreamCompleted: () => completedHumanSessionsSinceDream.clear()});
+            }
+          }
+          const afterHook = record.botSession ? {notices: []} : await pluginKernel.runAfterResponseHooks({
             agentId: m.id,
             sessionId: record.id,
             cwd: record.cwd,
@@ -7127,15 +6555,16 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           });
           if (!deletedSessions.has(key)) {
             for (const notice of afterHook.notices) {
-              notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "notice", text: `[插件:${notice.pluginId}] ${notice.message}`, error: false});
+              notify("agent/event", {agentId: m.id, sessionId: record.id, turnId: turn.turnId, kind: "notice", text: `[插件:${notice.pluginId}] ${notice.message}`, error: false});
             }
           }
           terminalEvent = ["sessions/completed", {
             agentId: m.id,
             sessionId: record.id,
             turnId,
-            messageId: userMsgId,
+            messageId: turn.latestUserMsgId || userMsgId,
             stopReason,
+            supersededBySteer: Boolean(turn.supersededBySteer),
             text: completedText,
             textStreamed,
             turnDiff,
@@ -7218,10 +6647,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               agentId: m.id,
               sessionId: record.id,
               turnId,
-              messageId: userMsgId,
+              messageId: turn.latestUserMsgId || userMsgId,
               stopReason: "cancelled",
+              supersededBySteer: Boolean(turn.supersededBySteer),
               text: "",
-              textStreamed: Boolean(turn.text),
+              textStreamed: Boolean(turn.hasStreamedAgent || turn.text),
               turnDiff: null,
               usage: null,
               contextUsage: null,
@@ -7242,17 +6672,18 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           }
           record.messages.push({id: `error-${failAt}`, role: "notice", text: cleanErrMsg, error: true, ts: failAt});
           record.updatedAt = failAt;
-          pluginKernel.emitObserve("session.failed", {agentId: m.id, sessionId: record.id, message: cleanErrMsg});
+          if (!record.botSession) pluginKernel.emitObserve("session.failed", {agentId: m.id, sessionId: record.id, message: cleanErrMsg});
           let failureMessage = cleanErrMsg;
           try { await saveSession(record); }
           catch (saveError) { failureMessage += "\n保存会话失败 · " + saveError.message; }
-          terminalEvent = ["sessions/failed", {agentId: m.id, sessionId: record.id, turnId, messageId: userMsgId, message: failureMessage}];
+          terminalEvent = ["sessions/failed", {agentId: m.id, sessionId: record.id, turnId, messageId: turn.latestUserMsgId || userMsgId, message: failureMessage}];
           if (!isAsync) throw error;
         } finally {
+          turn.finished = true;
           if (activeTurns.get(key) === turn) {
             drivers.get(key)?.bindTurn(null);
             activeTurns.delete(key);
-            if (terminalEvent && !deletedSessions.has(key)) notify(...terminalEvent);
+            if (!deletedSessions.has(key)) notify(...(terminalEvent || ["sessions/failed", {agentId: m.id, sessionId: record.id, turnId, messageId: turn.latestUserMsgId || userMsgId, message: "执行异常中断"}]));
           }
         }
       }
@@ -7300,6 +6731,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const m = requireManifest(params.agentId, "发送引导");
       const record = await loadStoredSession(m.id, params.sessionId);
       if (!record) throw new Error("会话不存在");
+      await desktopForLaunch(m.id, record.launchOpts, params.provider, params.apiKey);
       const text = typeof params.text === "string" ? params.text : "";
       const images = Array.isArray(params.images) ? params.images : [];
       if (!text.trim() && !images.length) throw new Error("引导内容不能为空");
@@ -7310,24 +6742,108 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const userMsgId = (typeof params.clientMessageId === "string" && params.clientMessageId.trim())
         ? params.clientMessageId.trim().slice(0, 128)
         : `user-${now}`;
-      if (activeTurn && drv && !drv.closed && typeof drv.steer === "function") {
+      const queueMode = String(params.mode || "").trim().toLowerCase();
+      const wantFollowUp = queueMode === "followup" || queueMode === "follow_up";
+      if (activeTurn && drv && !drv.closed && wantFollowUp && typeof drv.followUp === "function") {
+        const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
+        await drv.followUp(text, images);
+        recordInTurnSteerMessage(record, activeTurn, m.id, {userMsgId, text, savedImages, now});
+        await saveSession(record);
+        return {ok: true, mode: "followup", turnId: activeTurn.turnId, messageId: userMsgId};
+      }
+      if (activeTurn && drv && !drv.closed && !wantFollowUp && typeof drv.steer === "function") {
         const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
         await drv.steer(text, images);
-        record.messages.push({id: userMsgId, role: "user", text, imageCount: savedImages.length, images: savedImages, ts: now});
-        record.preview = text.trim().slice(0, 120);
-        record.updatedAt = now;
+        recordInTurnSteerMessage(record, activeTurn, m.id, {userMsgId, text, savedImages, now});
         await saveSession(record);
-        return {ok: true, mode: "native", messageId: userMsgId};
+        return {ok: true, mode: "native", turnId: activeTurn.turnId, messageId: userMsgId};
+      }
+      if (activeTurn && drv && !drv.closed && wantFollowUp && typeof drv.followUpSession === "function" && record.remoteSessionId) {
+        try {
+          const promptBlocks = [];
+          if (text.trim()) promptBlocks.push({type: "text", text});
+          for (const img of images) {
+            if (img?.base64 && img?.mimeType) promptBlocks.push({type: "image", data: img.base64, mimeType: img.mimeType});
+          }
+          const fuRes = await drv.followUpSession(record.remoteSessionId, promptBlocks);
+          if (fuRes?.outcome !== "promptRequired" && fuRes?.outcome !== "failed") {
+            const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
+            recordInTurnSteerMessage(record, activeTurn, m.id, {userMsgId, text, savedImages, now});
+            await saveSession(record);
+            return {ok: true, mode: "followup", turnId: activeTurn.turnId, messageId: userMsgId};
+          }
+        } catch {}
+      }
+      const harnessCaps = resolveHarnessCapabilities(m.id, m);
+      if (activeTurn && drv && !drv.closed && !wantFollowUp && harnessCaps.steerProtocol === "session-steer" && typeof drv.sendSteerNotification === "function" && record.remoteSessionId) {
+        try {
+          const promptBlocks = [];
+          if (text.trim()) promptBlocks.push({type: "text", text});
+          for (const img of images) {
+            if (img?.base64 && img?.mimeType) promptBlocks.push({type: "image", data: img.base64, mimeType: img.mimeType});
+          }
+          drv.sendSteerNotification(record.remoteSessionId, promptBlocks);
+          const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
+          recordInTurnSteerMessage(record, activeTurn, m.id, {userMsgId, text, savedImages, now});
+          await saveSession(record);
+          return {ok: true, mode: "native", turnId: activeTurn.turnId, messageId: userMsgId, steerNeedsLossRecovery: harnessCaps.steerNeedsLossRecovery};
+        } catch {}
+      }
+      if (activeTurn && drv && !drv.closed && typeof drv.steerSession === "function" && record.remoteSessionId) {
+        try {
+          const promptBlocks = [];
+          if (text.trim()) promptBlocks.push({type: "text", text});
+          for (const img of images) {
+            if (img?.base64 && img?.mimeType) promptBlocks.push({type: "image", data: img.base64, mimeType: img.mimeType});
+          }
+          const steerRes = await drv.steerSession(record.remoteSessionId, promptBlocks);
+          if (steerRes?.outcome !== "promptRequired" && steerRes?.outcome !== "failed") {
+            const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
+            recordInTurnSteerMessage(record, activeTurn, m.id, {userMsgId, text, savedImages, now});
+            await saveSession(record);
+            return {ok: true, mode: "native", turnId: activeTurn.turnId, messageId: userMsgId, steerNeedsLossRecovery: harnessCaps.steerNeedsLossRecovery};
+          }
+        } catch {
+          // Agent does not support `_session/steering` or turn already closing; fall through to cancel + prompt.
+        }
       }
       if (activeTurn) {
+        activeTurn.supersededBySteer = true;
+        if (activeTurn.currentThought) {
+          activeTurn.currentThought.completedAtMs ||= Date.now();
+          activeTurn.currentThought = null;
+        }
+        activeTurn.currentMessage = null;
         await handleRequest("sessions/cancel", {agentId: m.id, sessionId: record.id}).catch(() => {});
         const deadline = Date.now() + 3000;
-        while (activeTurns.has(key) && Date.now() < deadline) {
+        while (activeTurns.get(key) === activeTurn && Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 30));
         }
-        if (activeTurns.has(key)) {
+        if (activeTurns.get(key) === activeTurn) {
           stopSessionDriver(key);
+          const settleAt = Date.now();
+          if (!activeTurn.timelinePersisted && Array.isArray(activeTurn.timelineOrder) && activeTurn.timelineOrder.length > 0) {
+            persistTurnTimelineEntries(record, activeTurn, settleAt, activeTurn.startedAtMs || now, {cancelled: true});
+            record.updatedAt = settleAt;
+            await saveSession(record).catch(() => {});
+          }
           activeTurns.delete(key);
+          if (!deletedSessions.has(key)) {
+            notify("sessions/completed", {
+              agentId: m.id,
+              sessionId: record.id,
+              turnId: activeTurn.turnId,
+              messageId: activeTurn.latestUserMsgId || activeTurn.userMsgId,
+              stopReason: "cancelled",
+              supersededBySteer: true,
+              text: "",
+              textStreamed: Boolean(activeTurn.hasStreamedAgent || activeTurn.text),
+              turnDiff: null,
+              usage: null,
+              contextUsage: null,
+              remoteSessionId: record.remoteSessionId,
+            });
+          }
         }
       }
       const promptRes = await handleRequest("sessions/prompt", {
@@ -7355,12 +6871,31 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           await drv.switchSession(record.remoteSessionId).catch(() => {});
         }
         const res = await drv.compact(params.instructions || null);
+        markSessionCompacted(key);
+        const stats = typeof drv.getSessionStats === "function" ? await drv.getSessionStats().catch(() => null) : null;
+        if (typeof stats?.tokens?.total === "number" && stats.tokens.total >= 0) {
+          record.lastContextUsed = stats.tokens.total;
+          await saveSession(record);
+          notify("agent/event", {
+            agentId: m.id,
+            sessionId: record.id,
+            kind: "acp-update",
+            update: {
+              sessionUpdate: "usage_update",
+              used: stats.tokens.total,
+              ...(record.lastContextWindow > 0 ? {size: record.lastContextWindow} : {}),
+              contextOnly: true,
+            },
+          });
+        }
         return {ok: true, native: true, result: res ?? {}};
       }
+      markSessionCompacted(key);
+      const compactText = isOpenCodeEngine(m.id) ? "/compact" : (params.instructions ? `/compact ${params.instructions}` : "/compact");
       return await handleRequest("sessions/prompt", {
         agentId: m.id,
         sessionId: record.id,
-        text: params.instructions ? `/compact ${params.instructions}` : "/compact",
+        text: compactText,
         provider: params.provider || null,
         apiKey: params.apiKey || null,
         async: true,
@@ -7456,6 +6991,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         stopSessionDriver(key);
       }
       setRecordRemoteSessionId(record, null);
+      resetPromptInjectionState(key);
       record.plan = [];
       record.planExplanation = null;
       record.lastContextUsed = null;
@@ -7463,9 +6999,12 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       record.pendingContextBridge = hasPrior;
       const lastTextMsg = [...record.messages].reverse().find(msg => (msg?.role === "user" || msg?.role === "agent") && typeof msg.text === "string" && msg.text.trim());
       record.preview = lastTextMsg ? lastTextMsg.text.trim().slice(0, 120) : "";
-      if (record.messages.length === 0) {
+      if (record.messages.length === 0 && record.titleLocked !== true) {
         record.firstPromptPreview = null;
-        if (!isAgyEngine(agentId)) record.title = "新会话";
+        if (!isAgyEngine(agentId)) {
+          record.title = "新会话";
+          record.titleSource = null;
+        }
       }
       let remappedCursor = null;
       if (inputCursor) {
@@ -7491,7 +7030,12 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "sessions/rename": {
       const record = await loadStoredSession(params.agentId, params.sessionId);
       if (!record) throw new Error("会话不存在");
-      record.title = String(params.title || "").trim().slice(0, 120) || record.title;
+      const nextTitle = sanitizeSessionTitle(params.title || "");
+      if (nextTitle) {
+        record.title = nextTitle;
+        record.titleSource = "user";
+        record.titleLocked = true;
+      }
       record.updatedAt = Date.now();
       await saveSession(record);
       const renameDrv = drivers.get(`${params.agentId}:${params.sessionId}`);
@@ -7522,10 +7066,17 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       activeTurns.delete(key);
       const existingRec = sessions.get(key) || await loadStoredSession(agentId, params.sessionId).catch(() => null);
       const existingDrv = drivers.get(key);
-      if (existingDrv && existingRec?.remoteSessionId && typeof existingDrv.closeSession === "function") {
-        await existingDrv.closeSession(existingRec.remoteSessionId).catch(() => {});
+      let openCodeDeletedLive = false;
+      if (existingDrv && existingRec?.remoteSessionId) {
+        if (isOpenCodeEngine(agentId) && typeof existingDrv.deleteSession === "function") {
+          openCodeDeletedLive = await existingDrv.deleteSession(existingRec.remoteSessionId).then(() => true, () => false);
+        }
+        if (typeof existingDrv.closeSession === "function") {
+          await existingDrv.closeSession(existingRec.remoteSessionId).catch(() => {});
+        }
       }
       stopSessionDriver(key);
+      resetPromptInjectionState(key);
       sessionApiKeys.delete(key);
       await fs.rm(sessionFile(agentId, params.sessionId), {force: true});
       const indexDir = path.join(SESSIONS_ROOT, agentId, ".summaries");
@@ -7536,7 +7087,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const agentHome = homeForAgent(agentId);
         const safeSid = String(params.sessionId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
         if (safeSid) {
-          await fs.rm(path.join(agentHome, ".gemini", "antigravity-cli", "solbraid-sessions", `settings-${safeSid}.json`), {force: true}).catch(() => {});
+          await fs.rm(path.join(agentHome, ".gemini", "antigravity-cli", "galiais-sessions", `settings-${safeSid}.json`), {force: true}).catch(() => {});
         }
         const remoteId = String(existingRec?.remoteSessionId || "").trim();
         if (/^[a-zA-Z0-9_-]{8,128}$/.test(remoteId)) {
@@ -7545,6 +7096,85 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             timeout: 10_000,
             maxBuffer: 64 * 1024,
           }).catch(() => {});
+        }
+      }
+      if (isPiEngine(agentId)) {
+        const piSessionDir = path.join(sessionsDirForAgent(agentId), ".pi-sessions");
+        const remoteFile = String(existingRec?.remoteSessionId || "").trim();
+        if (remoteFile && remoteFile.endsWith(".jsonl")) {
+          const resolvedRemote = path.resolve(remoteFile);
+          const resolvedRoot = path.resolve(piSessionDir);
+          if (resolvedRemote.startsWith(resolvedRoot + path.sep)) {
+            await fs.rm(resolvedRemote, {force: true}).catch(() => {});
+          }
+        }
+        const safeSid = String(params.sessionId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+        if (safeSid) {
+          await fs.rm(path.join(piAgentDirForAgent(agentId), ".galiais-sessions", safeSid), {recursive: true, force: true}).catch(() => {});
+        }
+      }
+      if (isOpenCodeEngine(agentId) || agentId === "opencode") {
+        const agentHome = homeForAgent(agentId);
+        const configuredConfigHome = agentHome === HOME ? expandHomePath(configuredEnv("XDG_CONFIG_HOME")) : "";
+        const configHome = configuredConfigHome
+          ? (path.isAbsolute(configuredConfigHome) ? configuredConfigHome : path.resolve(agentHome, configuredConfigHome))
+          : path.join(agentHome, ".config");
+        const safeSid = String(params.sessionId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
+        if (safeSid) {
+          await fs.rm(path.join(configHome, "opencode", "galiais-workdir", `${safeSid}.md`), {force: true}).catch(() => {});
+        }
+        const remoteSid = String(existingRec?.remoteSessionId || "").trim();
+        if (!openCodeDeletedLive && remoteSid && /^[a-zA-Z0-9._:-]{4,160}$/.test(remoteSid)) {
+          const dbFile = openCodeDatabaseForAgent(agentId);
+          if (dbFile && existsSync(dbFile)) {
+            try {
+              const {DatabaseSync} = await import("node:sqlite");
+              const db = new DatabaseSync(dbFile);
+              try {
+                db.exec("PRAGMA busy_timeout = 5000");
+                db.exec("PRAGMA foreign_keys = ON");
+                try { db.prepare("DELETE FROM session_part WHERE session_id = ?").run(remoteSid); } catch {}
+                try { db.prepare("DELETE FROM session_message WHERE session_id = ?").run(remoteSid); } catch {}
+                try { db.prepare("DELETE FROM session_v2 WHERE id = ?").run(remoteSid); } catch {}
+              } finally {
+                db.close();
+              }
+            } catch {}
+          }
+        }
+      }
+      if (isOmpEngine(agentId) && existingRec?.remoteSessionId) {
+        const remoteSid = String(existingRec.remoteSessionId).trim();
+        if (/^[a-zA-Z0-9._-]{4,128}$/.test(remoteSid)) {
+          const ompDir = ompAgentDirectoryForAgent(agentId);
+          const sessionsRoot = path.join(ompDir, "sessions");
+          const projectDirs = await fs.readdir(sessionsRoot, {withFileTypes: true}).catch(() => []);
+          for (const dir of projectDirs) {
+            if (!dir.isDirectory()) continue;
+            const pDir = path.join(sessionsRoot, dir.name);
+            const entries = await fs.readdir(pDir, {withFileTypes: true}).catch(() => []);
+            for (const entry of entries) {
+              if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+              const base = entry.name.slice(0, -".jsonl".length);
+              if (base === remoteSid || base.endsWith(`_${remoteSid}`)) {
+                await fs.rm(path.join(pDir, entry.name), {force: true}).catch(() => {});
+                await fs.rm(path.join(pDir, base), {recursive: true, force: true}).catch(() => {});
+              }
+            }
+          }
+          const handlesFile = path.join(ompDir, "acp-session-handles.json");
+          const handles = await fs.readFile(handlesFile, "utf8").then(JSON.parse).catch(() => null);
+          if (handles && typeof handles === "object" && !Array.isArray(handles)) {
+            let changed = false;
+            for (const [hk, hv] of Object.entries(handles)) {
+              const target = typeof hv === "string" ? hv : (hv?.sessionId || hv?.path || "");
+              if (hk === remoteSid || String(target).includes(remoteSid)) {
+                delete handles[hk];
+                changed = true;
+              }
+            }
+            if (changed) await writeJsonAtomic(handlesFile, handles).catch(() => {});
+          }
         }
       }
       // 若该已卸载插件驱动目录下不再有任何残留会话文件，顺带回收空目录
@@ -7605,15 +7235,18 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       let nativeForkRemoteId = null;
       let nativeForkMeta = null;
       const sourceUsesStreamJson = isAgyFork && source.launchOpts?.transport === "stream-json";
-      if (!hasTruncation && manifest?.protocol === "acp" && source.remoteSessionId && !source.providerId) {
+      const canNativeAcpFork = !hasTruncation && manifest?.protocol === "acp" && source.remoteSessionId
+        && (!source.providerId || isUnifiedGatewayEngine(agentId));
+      if (canNativeAcpFork) {
         const forkKey = `${agentId}:${newId}`;
         try {
           // 即使是 Antigravity Headless (stream-json) 会话，底层会话存储与 ACP 互通，统一借 ACP 原生 session/fork 完整克隆历史
           const forkLaunchOpts = sourceUsesStreamJson
             ? {...(source.launchOpts || {}), transport: "acp"}
             : (source.launchOpts || null);
-          const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), null, newId, null, forkLaunchOpts);
-          const servers = await mcpServersForSession(agentId, newId, source.cwd || path.join(HOME, "workspace"), source.allowDelegation === true);
+          const forkProvider = params.provider || (source.providerId ? {id: source.providerId, models: source.model ? [source.model] : []} : null);
+          const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), forkProvider, newId, null, forkLaunchOpts);
+          const servers = source.launchOpts?.remoteEndpointId ? [] : await mcpServersForSession(agentId, newId, source.cwd || path.join(HOME, "workspace"), source.allowDelegation === true);
           const extraDirs = Array.isArray(source.additionalDirectories) ? source.additionalDirectories : [];
           const forked = typeof drv.forkSession === "function"
             ? await drv.forkSession(source.remoteSessionId, source.cwd || path.join(HOME, "workspace"), servers, extraDirs)
@@ -7639,44 +7272,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         } catch {
           stopSessionDriver(forkKey);
         }
-      } else if (hasTruncation && manifest?.protocol === "pi-rpc" && source.remoteSessionId && !source.providerId) {
-        // Pi 原生 fork 按 entryId 截断：把待复制区段最后一条可见用户消息匹配到 get_fork_messages 条目后原生 fork。
-        let target = null;
-        for (let i = end - 1; i >= 0; i--) {
-          if (isVisibleHubUserMessage(rawMsgs[i])) { target = rawMsgs[i]; break; }
-        }
-        const targetText = typeof target?.text === "string" ? target.text.trim() : "";
-        const forkKey = `${agentId}:${newId}`;
-        try {
-          if (targetText) {
-            const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), null, newId, null, source.launchOpts || null);
-            await drv.switchSession(source.remoteSessionId);
-            const forkMsgs = await drv.getForkMessages().catch(() => []);
-            const matched = Array.isArray(forkMsgs)
-              ? [...forkMsgs].reverse().find(m => String(m?.text || "").trim() === targetText)
-              : null;
-            if (matched?.entryId) {
-              const forked = await drv.forkSession(matched.entryId);
-              if (forked?.sessionId && forked.sessionId !== source.remoteSessionId && !forked.cancelled) {
-                nativeForkRemoteId = forked.sessionId;
-                nativeForkMeta = {
-                  models: {availableModels: drv.availableModels, currentModelId: drv.currentModelId()},
-                  configOptions: drv.getConfigOptions(),
-                };
-              } else {
-                stopSessionDriver(forkKey);
-              }
-            } else {
-              stopSessionDriver(forkKey);
-            }
-          }
-        } catch {
-          stopSessionDriver(forkKey);
-        }
       } else if (!hasTruncation && manifest?.protocol === "pi-rpc" && source.remoteSessionId) {
         const forkKey = `${agentId}:${newId}`;
         try {
-          const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), source.providerId ? {id: source.providerId, model: source.model || null} : null, newId, null, source.launchOpts || null);
+          const forkProvider = params.provider || (source.providerId ? {id: source.providerId, model: source.model || null, models: source.model ? [source.model] : []} : null);
+          const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), forkProvider, newId, null, source.launchOpts || null);
           await drv.switchSession(source.remoteSessionId);
           const cloned = await drv.cloneSession();
           if (cloned?.sessionId && cloned.sessionId !== source.remoteSessionId && !cloned.cancelled) {
@@ -7899,10 +7499,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const rawSelected = params.model || (m.protocol === "acp" ? record.defaultModel : null);
       if (m.protocol === "acp" && !rawSelected) throw new Error("此会话未记录默认模型，请选择具体模型");
       const isAgyM = isAgyEngine(m);
-      const normalizedModel = isAgyM && !record.providerId && rawSelected ? splitAgyModelEffort(rawSelected).baseId : rawSelected;
+      const normalizedModel = isAgyM && !record.providerId && rawSelected ? splitAgyModelEffort(rawSelected).baseId : toAppModel(m.id, record.providerId, rawSelected);
       const concreteModel = isAgyM && !record.providerId && normalizedModel
         ? (resolveAgyConcreteModel(normalizedModel, record.effort, null, record.availableModels) || normalizedModel)
         : normalizedModel;
+      const wireModel = toWireModel(m.id, record.providerId, concreteModel);
       let appliedLive = false;
       if (m.protocol === "pi-rpc" && concreteModel) {
         const drv = drivers.get(`${m.id}:${record.id}`);
@@ -7910,23 +7511,25 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const setRes = await drv.setModel(record.id, concreteModel).catch(() => null);
           if (setRes) appliedLive = true;
         }
-      } else if (m.protocol === "acp" && record.remoteSessionId && concreteModel) {
+      } else if (m.protocol === "acp" && record.remoteSessionId && wireModel) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setModel === "function") {
           let setErr = null;
-          const setOk = await drv.setModel(record.remoteSessionId, concreteModel).then(() => true, (err) => { setErr = err; return false; });
+          const setOk = await drv.setModel(record.remoteSessionId, wireModel).then(() => true, (err) => { setErr = err; return false; });
           if (setErr?.code === -32002) {
             drv._attachedSessionId = null;
           } else if (setOk) {
             appliedLive = true;
           } else if (typeof drv.setConfigOption === "function") {
-            const fallbackVal = isAgyM ? normalizedModel : concreteModel;
+            const fallbackVal = isAgyM ? normalizedModel : wireModel;
             const cfgRes = await drv.setConfigOption(record.remoteSessionId, "model", fallbackVal).catch((err) => {
               if (err?.code === -32002) drv._attachedSessionId = null;
               return null;
             });
             if (cfgRes) {
-              if (Array.isArray(cfgRes.configOptions)) record.configOptions = cfgRes.configOptions;
+              if (Array.isArray(cfgRes.configOptions)) {
+                record.configOptions = normalizeConfigOptionsForAgent(m.id, record.providerId, cfgRes.configOptions).configOptions;
+              }
               appliedLive = true;
             }
           }
@@ -7951,7 +7554,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           ...(concreteSplit.effort ? {thought_level: concreteSplit.effort} : {}),
         });
       }
-      if (m.protocol === "acp" && normalizedModel) {
+      if (m.protocol === "acp" && normalizedModel && normalizedModel !== previousModel) {
         if (appliedLive) delete record._pendingModelSync;
         else if (normalizedModel !== previousModel || isAgyM) record._pendingModelSync = true;
       }
@@ -7963,42 +7566,66 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const m = requireManifest(params.agentId, "切换会话模式");
       const record = await loadStoredSession(m.id, params.sessionId);
       if (!record) throw new Error("会话不存在");
-      const previousMode = record.mode;
-      const previousConfigOptions = record.configOptions;
-      const nextMode = params.mode || null;
-      const wantBypass = nextMode === "bypass";
-      const wasBypass = Boolean(record.launchOpts?.bypassPermissions);
+      if (record.botSession && isUnifiedGatewayEngine(m) && activeTurns.has(`${m.id}:${record.id}`)) {
+        throw new Error("Bot 正在执行，请等待本轮结束后再切换权限");
+      }
+      const previousMode = record.mode, previousConfigOptions = record.configOptions, previousLaunchOpts = record.launchOpts;
+      const previousBypass = record.bypassPermissions, previousPending = record._pendingModeSync;
+      const nextMode = params.mode || null, isAgyM = isAgyEngine(m);
+      const modeAdvertised = isAgyM || (manifests.get(m.id)?.capabilities?.modes !== false
+        && (!Array.isArray(record.availableModes) || record.availableModes.some(mode => mode?.id === nextMode)));
+      if (nextMode !== "bypass" && nextMode && !modeAdvertised) throw new Error(`此 Agent 不支持会话模式：${nextMode}`);
+      const knownModes = availableModesForManifest(m, record.availableModes, record.configOptions);
+      const useAcpModeWire = m.protocol === "acp" && record.launchOpts?.transport !== "stream-json" && !record.providerId;
+      const effectiveMode = (nextMode !== "bypass" && nextMode && useAcpModeWire)
+        ? resolveAcpWireMode(m.id, nextMode, knownModes, isAgyEngine, knownModes.length === 0) : nextMode;
+      const trans = resolveSetModeTransition({isAgy: isAgyM, protocol: m.protocol, previousMode, previousBypass: effectiveSessionBypass(record), nextMode, effectiveMode, readOnly: Boolean(record.launchOpts?.readOnly), botSession: Boolean(record.botSession)});
       let appliedLive = false;
-      if (m.protocol === "acp" && isAgyEngine(m) && wantBypass !== wasBypass) {
-        record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: wantBypass};
+      if (trans.shouldRestartDriver) {
+        record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: trans.wantBypass};
+        record.bypassPermissions = trans.wantBypass;
         stopSessionDriver(`${m.id}:${record.id}`);
-      } else if (m.protocol === "acp" && record.remoteSessionId && nextMode && !wantBypass) {
+      } else if (m.protocol === "acp" && record.remoteSessionId && effectiveMode && !trans.wantBypass && modeAdvertised) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setMode === "function") {
-          try {
-            await drv.setMode(record.remoteSessionId, nextMode);
-            appliedLive = true;
-          } catch (modeErr) {
-            if (modeErr?.code === -32002) {
-              drv._attachedSessionId = null;
-            } else {
-              throw modeErr;
-            }
-          }
+          try { await applyAcpMode(drv, record.remoteSessionId, effectiveMode, record.modeViaConfig); appliedLive = true; }
+          catch (modeErr) { if (modeErr?.code === -32002) drv._attachedSessionId = null; else throw modeErr; }
         }
       }
-      record.mode = nextMode;
-      if (nextMode && !wantBypass && Array.isArray(record.configOptions) && record.configOptions.length) {
-        record.configOptions = updateConfigOptionValues(record.configOptions, {mode: nextMode});
+      record.mode = trans.storedMode;
+      if (effectiveMode && !trans.wantBypass && Array.isArray(record.configOptions) && record.configOptions.length) {
+        record.configOptions = updateConfigOptionValues(record.configOptions, {mode: effectiveMode});
       }
-      if (m.protocol === "acp" && nextMode && !wantBypass && nextMode !== previousMode) {
-        if (appliedLive) delete record._pendingModeSync;
-        else record._pendingModeSync = true;
-      } else if (wantBypass) {
-        delete record._pendingModeSync;
+      if (trans.shouldSetPendingModeSync) { if (appliedLive) delete record._pendingModeSync; else record._pendingModeSync = true; }
+      else if (trans.wantBypass) delete record._pendingModeSync;
+      try { await saveSession(record); } catch (error) {
+        Object.assign(record, {mode: previousMode, configOptions: previousConfigOptions,
+          launchOpts: previousLaunchOpts, bypassPermissions: previousBypass, _pendingModeSync: previousPending});
+        stopSessionDriver(`${m.id}:${record.id}`);
+        throw error;
       }
-      try { await saveSession(record); } catch (error) { record.mode = previousMode; record.configOptions = previousConfigOptions; stopSessionDriver(`${m.id}:${record.id}`); throw error; }
-      return {ok: true};
+      return {ok: true, mode: record.mode, configOptions: record.configOptions, bypassPermissions: record.bypassPermissions === true};
+    }
+
+    case "sessions/setBypass": {
+      const m = requireManifest(params.agentId, "切换执行权限");
+      const record = await loadStoredSession(m.id, params.sessionId);
+      if (!record) throw new Error("会话不存在");
+      // The driver restarts to apply launch flags; never abort a working turn.
+      if (activeTurns.has(`${m.id}:${record.id}`)) throw new Error("会话正在执行，请等待本轮结束后再切换执行权限");
+      const enabled = params.enabled === true;
+      if (enabled && (record.launchOpts?.readOnly || (record.botSession && record.mode === "plan"))) throw new Error("只读会话禁止启用全自动放行模式");
+      const previousLaunchOpts = record.launchOpts, previousBypass = record.bypassPermissions, previousMode = record.mode;
+      const previous = effectiveSessionBypass(record);
+      record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: enabled};
+      record.bypassPermissions = enabled;
+      if (isAgyEngine(m)) record.mode = enabled ? "bypass" : (record.mode === "bypass" ? "default" : record.mode);
+      if (m.protocol === "acp" && enabled !== previous) stopSessionDriver(`${m.id}:${record.id}`);
+      try { await saveSession(record); } catch (error) {
+        Object.assign(record, {launchOpts: previousLaunchOpts, bypassPermissions: previousBypass, mode: previousMode});
+        throw error;
+      }
+      return {ok: true, bypassPermissions: enabled, mode: record.mode};
     }
 
     case "sessions/setConfigOption": {
@@ -8014,6 +7641,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         return {ok: true, configOptions: record.configOptions};
       }
       if (!configId || !value) throw new Error("配置参数不能为空");
+      if (configId === "mode" && isUnifiedGatewayEngine(m)) {
+        return dispatchRequest("sessions/setMode", {agentId: m.id, sessionId: record.id, mode: value});
+      }
       let updatedOptions = record.configOptions || [];
       let appliedLive = false;
       if (m.protocol === "pi-rpc") {
@@ -8029,20 +7659,25 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setConfigOption === "function") {
           let cfgErr = null;
-          const res = await drv.setConfigOption(record.remoteSessionId, configId, value).catch((err) => { cfgErr = err; return null; });
+          const acpConfigId = record.acpConfigAliases?.[configId] || configId;
+          const wireValue = configId === "model" ? toWireModel(m.id, record.providerId, value) : value;
+          const res = await drv.setConfigOption(record.remoteSessionId, acpConfigId, wireValue).catch((err) => { cfgErr = err; return null; });
           if (cfgErr?.code === -32002) {
             drv._attachedSessionId = null;
           } else {
-            if (Array.isArray(res?.configOptions)) updatedOptions = res.configOptions;
-            else {
+            if (Array.isArray(res?.configOptions)) {
+              const normalized = normalizeConfigOptionsForAgent(m.id, record.providerId, res.configOptions);
+              updatedOptions = normalized.configOptions;
+              if (Object.keys(normalized.aliases).length) record.acpConfigAliases = normalized.aliases;
+            } else {
               updatedOptions = updateConfigOptionValues(updatedOptions, {[configId]: value});
             }
             // 仅当 setConfigOption 失败或返回配置未确认目标 thought_level/model 时才回退补发 setModel，避免 agy 重复切换同一模型两次
             const confirmedThought = Array.isArray(res?.configOptions)
-              ? res.configOptions.find(opt => opt?.id === "thought_level")?.currentValue
+              ? thoughtConfigOption(res.configOptions)?.currentValue
               : null;
             const confirmedModel = Array.isArray(res?.configOptions)
-              ? res.configOptions.find(opt => opt?.id === "model")?.currentValue
+              ? toAppModel(m.id, record.providerId, res.configOptions.find(opt => opt?.id === "model")?.currentValue)
               : null;
             const expectedBaseModel = record.model ? splitAgyModelEffort(record.model).baseId : null;
             const thoughtAlreadyApplied = Boolean(res)
@@ -8106,6 +7741,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     }
     case "agy/catalog":
       return await queryAgyCatalog(params.apiKey || null);
+    case "agents/catalog":
+      return await queryAgentCatalog(params.agentId || "", params.apiKey || null);
     case "agy/plugins":
       return await handleAgyPlugins(params);
     case "agy/mcp":
@@ -8132,9 +7769,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const drv = await getDriver(
         manifest,
         record.cwd || path.join(HOME, "workspace"),
-        record.providerId ? {id: record.providerId, model: record.model || null} : null,
+        params.provider || (record.providerId ? {id: record.providerId, model: record.model || null} : null),
         sessionId,
-        null,
+        params.apiKey || null,
         record.launchOpts || null,
       );
       if (record.remoteSessionId && drv.sessionFile !== record.remoteSessionId) {
@@ -8173,8 +7810,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const agentId = String(params.agentId || "").trim().toLowerCase();
       const sessionId = String(params.sessionId || "").trim();
       if (!agentId || !sessionId) throw new Error("缺少 agentId 或 sessionId");
-      const isAgyTel = isAgyEngine(agentId);
-      const localRecord = isAgyTel
+      const isHubStored = isAgyEngine(agentId) || isPiEngine(agentId) || isOpenCodeEngine(agentId) || isOmpEngine(agentId);
+      const localRecord = isHubStored
         ? await loadStoredSession(agentId, sessionId).catch(() => null)
         : {id: sessionId, model: params.model || "", providerId: params.providerId || null};
       const reconciled = await reconcileSessionTelemetryToLedger({
@@ -8182,7 +7819,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         sessionId: localRecord?.id || sessionId,
         remoteSessionId: localRecord?.remoteSessionId || sessionId,
         localRecord,
-        home: isAgyTel ? homeForAgent(agentId) : HOME,
+        home: isHubStored ? homeForAgent(agentId) : HOME,
         recordUsageEvent: params.reconcile !== false ? usageLedger.recordUsageEvent : null,
       }).catch(() => null);
       let telemetry = reconciled?.telemetry || null;
@@ -8532,766 +8169,15 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return {ok: true, effort: next.effort || null};
     }
 
-    case "pty/open":
-      return devTools.openPty(params, prepareNativeCli);
-    case "pty/write":
-      return devTools.writePty(params);
-    case "pty/close":
-      return devTools.closePty(params);
-    case "pty/resize":
-      return devTools.resizePty(params);
-    case "pty/attach":
-      return devTools.attachPty(params);
-    case "pty/list":
-      return devTools.listPtys();
-
-    case "git/sshKey":
-      return await devTools.ensureSshKey();
-    case "git/clone":
-      return await devTools.cloneRepo(params);
-
-    case "ports/list":
-      return await devTools.listListeningPorts(gatewayConfig.port > 0 ? [gatewayConfig.port] : []);
-    case "debug/metrics":
-      return await debugHub.getMetrics();
-    case "debug/processes":
-      return await debugHub.listProcesses(params || {});
-    case "debug/ports":
-      return await debugHub.listPorts();
-    case "debug/logs":
-      return await debugHub.readLogs(params || {});
-    case "debug/network":
-      return await debugHub.networkProbe(params || {});
-    case "debug/system":
-      return await debugHub.systemInfo();
-
-    case "profiles/clone":
-      return await profileMgr.cloneAgentProfile({...params, baseHome: HOME});
-    case "profiles/delete":
-      if (isAgyCloneId(params.profileId) && profileRouters.has(params.profileId)) {
-        await profileRouters.get(params.profileId).stop();
-        profileRouters.delete(params.profileId);
-      }
-      return await profileMgr.deleteAgentProfile(params || {});
-    case "profiles/readFile":
-      return await profileMgr.readProfileConfigFile(params.baseEngineId, params.profileId, params.relFile || params.relPath, {baseHome: HOME});
-    case "profiles/writeFile":
-      return await profileMgr.writeProfileConfigFile(params.baseEngineId, params.profileId, params.relFile || params.relPath, params.content, {baseHome: HOME});
-    case "profiles/copySession":
-      return await profileMgr.copySessionAcrossProfiles({...params, includeImages: params.includeImages !== false, baseHome: HOME});
-    case "profiles/syncExtensions": {
-      const paths = profileMgr.resolveProfilePaths(params.profileId, {baseHome: HOME});
-      return await extSync.syncProfileExtensions({
-        baseEngineId: params.baseEngineId,
-        profilePaths: paths,
-        registry: params.registry || params.extensions || {},
-        secrets: params.secrets || {},
-      });
-    }
-    case "linux/detectDistro":
-      return await distroOps.detectDistro(params?.rootDir || params?.rootPrefix || "/");
-    case "linux/applyMirrors": {
-      const targetRoot = params?.rootDir || params?.rootPrefix || "/";
-      const distro = await distroOps.detectDistro(targetRoot);
-      const files = distroOps.buildMirrorFiles(distro, params?.preset || "tuna", params?.customUrl || "");
-      for (const f of files) {
-        const absFile = targetRoot === "/" ? f.file : path.join(targetRoot, f.file.replace(/^\/+/, ""));
-        await fs.mkdir(path.dirname(absFile), {recursive: true});
-        await fs.writeFile(absFile, f.content, "utf8");
-      }
-      return {ok: true, distro, written: files.map(f => f.file)};
-    }
-    case "linux/buildMirrorFiles": {
-      const files = distroOps.buildMirrorFiles(
-        {
-          id: params?.distroId || "ubuntu",
-          versionId: params?.version || "",
-          codename: params?.codename || "",
-          isMusl: Boolean(params?.isMusl),
-        },
-        params?.preset || "tuna",
-        params?.customUrl || "",
-      );
-      return {ok: true, files};
-    }
-    case "linux/extractArchive":
-      return await ociPull.extractRootfsArchiveInStage({
-        archivePath: params?.archivePath,
-        destDir: params?.destDir,
-      });
-    case "linux/pkgExec": {
-      const distro = await distroOps.detectDistro("/");
-      const cmd = distroOps.buildPackageCommand(params?.pkgManager || params?.pm || distro.pkgManager, params?.action, params?.packages || []);
-      const {stdout, stderr} = await execFileAsync(cmd[0], cmd.slice(1), {
-        timeout: Math.min(300_000, Number(params?.timeoutMs || 180_000)),
-        maxBuffer: 8 * 1024 * 1024,
-        env: {...process.env, DEBIAN_FRONTEND: "noninteractive"},
-      });
-      return {ok: true, pkgManager: distro.pkgManager, stdout, stderr};
-    }
-    case "linux/services": {
-      if (!globalThis.__solbraidSvcSupervisor) globalThis.__solbraidSvcSupervisor = distroOps.createServiceSupervisor();
-      const sup = globalThis.__solbraidSvcSupervisor;
-      const act = String(params?.action || "list");
-      if (act === "start") return await sup.startService(params.service, process.env);
-      if (act === "stop") return await sup.stopService(params.id);
-      if (act === "log" || act === "logs") {
-        const text = await sup.readServiceLog(params.id);
-        return {ok: true, log: text, logs: text};
-      }
-      return {ok: true, services: sup.listServices()};
-    }
-    case "linux/resolveLxcUrl":
-      return {ok: true, url: await ociPull.resolveLxcRootfsUrl(params?.url || params?.indexUrl)};
-    case "linux/listDistroVersions":
-      return await ociPull.listLxcDistroVersions(params || {});
-    case "linux/pullOci":
-      return await ociPull.pullOciImageToRootfs({
-        imageRef: params.imageRef || params.ref,
-        destDir: params.destDir || params.targetDir,
-        arch: params.arch || "arm64",
-        tempDir: params.tempDir || path.join(HOME, ".galiais", "tmp", `oci-${Date.now()}`),
-      });
-    case "tcp/open":
-      return await devTools.openTcp(params);
-    case "tcp/write":
-      return devTools.writeTcp(params);
-    case "tcp/end":
-      return devTools.endTcp(params);
-    case "tcp/close":
-      return devTools.closeTcp(params);
-
-    case "extensions/sync":
-      return await extSync.syncExtensions(params);
-    case "extensions/getBuiltinMcpMode":
-      return {mode: await extSync.readBuiltinMcpMode()};
-    case "extensions/setBuiltinMcpMode":
-      return await extSync.setBuiltinMcpMode(params?.mode);
-    case "hostControl/call": {
-      if (!pluginControlServer?.dispatch) throw new Error("宿主控制总线未初始化");
-      const action = String(params?.action || "").trim();
-      if (!action) throw new Error("缺少控制动作名 action");
-      const callerEngine = String(params?.engine || "").trim().toLowerCase();
-      if (callerEngine === "codex" && LOCAL_ONLY_ACTIONS.has(action)) {
-        const snap = await remoteEndpointStore.list({includeSecrets: false}).catch(() => null);
-        const activeId = snap?.verified ? String(snap.activeByEngine?.codex || "").trim() : "";
-        const ep = activeId ? (snap.endpoints || []).find(e => e.id === activeId) : null;
-        if (ep && ep.localOnlyGuard !== false) {
-          throw new Error(`远端 Codex 会话已启用 localOnly 隔离，禁止调用仅限本机动作：${action}`);
-        }
-      }
-      const actionParams = params?.params && typeof params.params === "object" ? params.params : {};
-      let data = await pluginControlServer.dispatch(action, actionParams);
-      if (data && typeof data === "object" && typeof data._mcpImageBase64 === "string" && data._mcpImageBase64.length > 0) {
-        const saved = saveScreenshotArtifact(data._mcpImageBase64, {
-          mimeType: data._mcpMimeType || "image/jpeg",
-          prefix: action === "pcScreenshot" ? "pc" : "mobile",
-          home: HOME,
-        });
-        const {_mcpImageBase64, _mcpMimeType, ...rest} = data;
-        data = saved ? {...rest, imagePath: saved.imagePath, imageBytes: saved.bytes, imageMimeType: saved.mimeType} : rest;
-      }
-      return {ok: true, data};
-    }
-    case "extensions/probeMcp":
-      return await extSync.probeMcpServer(params);
-    case "extensions/listSkills":
-      return await extSync.listDiscoveredSkills(params);
-    case "extensions/saveSkill":
-      return await extSync.saveLocalSkill(params);
-    case "extensions/deleteSkill":
-      return await extSync.deleteLocalSkill(params);
-    case "extensions/importSkillGitHub":
-      return await extSync.importSkillFromGitHub({
-        ...params,
-        env: baseEnv(null, null),
-        githubMirrorPrefix: networkConfig.githubMirrorPrefix,
-      });
-    case "extensions/importPluginGitHub":
-      return await extSync.importPluginFromGitHub({
-        ...params,
-        env: baseEnv(null, null),
-        githubMirrorPrefix: networkConfig.githubMirrorPrefix,
-      });
-    case "extensions/testHook":
-      return await extSync.testHookCommand(params);
-    case "extensions/listSkillFiles":
-      return await extSync.listSkillCompanionFiles(params);
-    case "extensions/installBuiltinPlugin":
-      return await extSync.installBuiltinPluginFiles(params);
-    case "extensions/uninstallPlugin":
-      return await extSync.uninstallPluginFiles(params);
-
-    case "maintenance/resources":
-      return await resolveResources(params);
-    case "maintenance/usage": {
-      const {since, until = Date.now()} = params;
-      if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || until < since || until - since > 93 * 86400000)
-        throw new Error("统计时间范围无效");
-      return aggregateUsage(await usageLedger.readAllUsageRecords(since), {...params, until});
-    }
-    case "maintenance/inspect":
-      return await inspectProject(params);
-    case "maintenance/watch":
-      return await watchProjects(params.projects, id => notify("maintenance/changed", {id}));
-    case "worktree/probe":
-      return await worktreeMgr.probeWorkspaceGit(params);
-    case "worktree/prepare":
-      return await worktreeMgr.prepareWorktree(params);
-    case "workspace/diff":
-      return await worktreeMgr.diffWorkspace(params);
-    case "worktree/diff":
-      return await worktreeMgr.diffWorktree(params);
-    case "worktree/verify":
-      return await worktreeMgr.verifyWorktree(params);
-    case "worktree/inspect":
-      return await worktreeMgr.inspectDelivery(params);
-    case "worktree/merge":
-      return await worktreeMgr.mergeWorktree(params);
-    case "worktree/discard":
-      return await worktreeMgr.discardWorktree(params);
-    case "tickets/save":
-      return await worktreeMgr.saveTicketRecord(params.ticket || params, params.expectedRevision);
-    case "tickets/list": {
-      const report = params.migrate ? {invalid:0} : null;
-      return {tickets: await worktreeMgr.listTicketRecords(report), ...report};
-    }
-    case "tickets/delete":
-      return await worktreeMgr.deleteTicketRecord(params.ticketId, params.revision);
-
-    case "env/validateShell":
-      return await envSsh.validateShellSnippet(params);
-    case "env/sync": {
-      const res = await envSsh.syncEnvironment(params);
-      userGlobalEnv = await envSsh.loadEffectiveUserEnv();
-      userGlobalEnvError = null;
-      await extSync.refreshCodexEnvironment();
-      return res;
-    }
-    case "env/effective":
-      return {env: await envSsh.loadEffectiveUserEnv(params.cwd, process.env.PATH || "")};
-    case "env/snapshot":
-      return await envSsh.getRuntimeEnvSnapshot({cwd: params.cwd, extraEnv: baseEnv(null, null)});
-    case "env/readDotEnv":
-      return await envSsh.readProjectDotEnv(params);
-    case "env/writeDotEnv":
-      return await envSsh.writeProjectDotEnv(params);
-
-    case "ssh/sync":
-      return await envSsh.syncSshHosts(params);
-    case "ssh/listKeys":
-      return await envSsh.listSshKeys();
-    case "ssh/generateKey":
-      return await envSsh.generateSshKey(params);
-    case "ssh/importKey":
-      return await envSsh.importSshKey(params);
-    case "ssh/deleteKey":
-      return await envSsh.deleteSshKey(params);
-    case "ssh/test":
-      return await envSsh.testSshHost({...params, env: baseEnv(null, null)});
-    case "ssh/deployKey":
-      return await envSsh.deploySshKey({...params, env: baseEnv(null, null)});
-    case "ssh/exec":
-      return await envSsh.execSshCommand({...params, env: baseEnv(null, null)});
-    case "ssh/listTunnels":
-      return envSsh.listSshTunnels();
-    case "ssh/startTunnel":
-      return await envSsh.startSshTunnel({...params, env: baseEnv(null, null)});
-    case "ssh/stopTunnel":
-      return envSsh.stopSshTunnel(params);
-    case "ssh/verifyKeyPassphrase":
-      return await envSsh.verifySshKeyPassphrase(params);
-    case "ssh/knownHosts":
-      return await envSsh.listKnownHosts();
-    case "ssh/removeKnownHost":
-      return await envSsh.removeKnownHost(params);
-    case "ssh/sftpList":
-      return await envSsh.sftpList({...params, env: baseEnv(null, null)});
-    case "ssh/transfers":
-      return envSsh.listSftpTransfers();
-    case "ssh/startTransfer":
-      return envSsh.startSftpTransfer({...params, env: baseEnv(null, null)});
-    case "ssh/cancelTransfer":
-      return envSsh.cancelSftpTransfer(params);
-    case "ssh/sftpRename":
-      return await envSsh.sftpRename({...params, env: baseEnv(null, null)});
-    case "ssh/sftpChmod":
-      return await envSsh.sftpChmod({...params, env: baseEnv(null, null)});
-    case "ssh/sftpReadText":
-      return await envSsh.sftpReadText({...params, env: baseEnv(null, null)});
-    case "ssh/sftpWriteText":
-      return await envSsh.sftpWriteText({...params, env: baseEnv(null, null)});
-    case "ssh/sftpUpload":
-      return await envSsh.sftpUpload({...params, env: baseEnv(null, null)});
-    case "ssh/sftpDownload":
-      return await envSsh.sftpDownload({...params, env: baseEnv(null, null)});
-    case "ssh/sftpMkdir":
-      return await envSsh.sftpMkdir({...params, env: baseEnv(null, null)});
-    case "ssh/sftpDelete":
-      return await envSsh.sftpDelete({...params, env: baseEnv(null, null)});
-
-    case "plugins/list":
-      return pluginKernel.snapshot();
-    case "plugins/toggle":
-      return await pluginKernel.togglePlugin(params.pluginId, params.enabled);
-    case "plugins/updateSettings":
-      return await pluginKernel.updateSettings(params.pluginId, params.settings);
-    case "plugins/updateGrants":
-      return await pluginKernel.updateGrants(params.pluginId, params.grantedCapabilities);
-    case "plugins/setSafeMode":
-      return await pluginKernel.setSafeMode(params.enabled);
-    case "plugins/rollback":
-      return await pluginKernel.rollbackLastKnownGood();
-    case "plugins/reload":
-      return await pluginKernel.boot();
-    case "plugins/runCommand":
-      return await pluginKernel.runCommand(params);
-    case "plugins/renderPanel":
-      return await pluginKernel.renderPanel(params);
-    case "plugins/createLocal":
-      return await pluginKernel.createLocalPlugin(params);
-    case "plugins/removeLocal":
-      return await pluginKernel.removeLocalPlugin(params.pluginId);
-    case "plugins/installBundle":
-      return await pluginKernel.installPluginBundle(params);
-    case "plugins/exportBundle":
-      return await pluginKernel.exportPluginBundle(params.pluginId);
-    case "plugins/reloadPlugin":
-      return await pluginKernel.reloadPlugin(params.pluginId);
-    case "plugins/readSource":
-      return await pluginKernel.readPluginSource(params.pluginId);
-    case "plugins/validate":
-      return await pluginKernel.validatePluginCandidate(params || {});
-    case "plugins/applySource":
-      return await pluginKernel.applyPluginSourceUpdate(params || {});
-    case "plugins/snapshots":
-      return {snapshots: await pluginKernel.listSourceSnapshots(params.pluginId)};
-    case "plugins/rollbackSnapshot":
-      return await pluginKernel.rollbackSourceSnapshot(params.pluginId, params.snapshotId || null);
-    case "plugins/restoreBuiltin":
-      return await pluginKernel.restoreBuiltinPlugin(params.pluginId);
-    case "plugins/test":
-      return await pluginKernel.testPlugin(params || {});
-    case "plugins/renderSurface":
-      return await pluginKernel.renderSurface(params || {});
-    case "plugins/renderSlot":
-      return await pluginKernel.renderSlot(params || {});
-    case "plugins/testSdui":
-      return await pluginKernel.testPluginSdui(params || {});
-    case "plugins/installDeps":
-      return await pluginKernel.installPluginDependencies(params || {});
-    case "plugins/studioOverride":
-      return await pluginKernel.manageStudioOverride(params || {});
-    case "plugins/testDriver":
-      return await pluginKernel.testPluginDriverOrTranslator(params || {});
-    case "plugins/invokeDriver":
-      return await pluginKernel.invokePluginDriver({
-        ...(params || {}),
-        onEvent: ev => notify("plugins/driverEvent", {driverId: params?.driverId || "", sessionId: params?.sessionId || "", event: ev}),
-      });
-    case "plugins/driverModels":
-      return {models: await pluginKernel.listPluginDriverModels(params.driverId)};
-
-    case "selfBuild/getConfig":
-      return await pluginKernel.getSelfBuildConfig();
-    case "selfBuild/saveConfig":
-      return await pluginKernel.saveSelfBuildConfig(params || {});
-    case "selfBuild/status":
-      return await pluginKernel.manageSelfBuild({...(params || {}), action: "status", source: "ui",
-        onHostStatus: () => askClient("selfBuild/hostStatus", {}),
-      });
-    case "selfBuild/bootstrap":
-      return await pluginKernel.manageSelfBuild({...(params || {}), action: "bootstrap", source: "ui",
-        onHostStatus: () => askClient("selfBuild/hostStatus", {}),
-      });
-    case "selfBuild/build":
-      return await pluginKernel.manageSelfBuild({...(params || {}), action: "build", source: "ui"});
-    case "selfBuild/buildAndApply":
-      return await pluginKernel.manageSelfBuild({
-        ...(params || {}),
-        action: "build_and_apply",
-        source: "ui",
-        confirmInstall: true,
-        onHostInstallApk: (apkPath, opts = {}) => askClient("selfBuild/installApk", {
-          apkPath,
-          requireConfirmation: opts?.requireConfirmation === true,
-          details: String(opts?.details || ""),
-          deferUntilIdle: opts?.deferUntilIdle === true,
-        }),
-      });
-    case "selfBuild/apply":
-      return await pluginKernel.manageSelfBuild({
-        ...(params || {}),
-        action: "apply",
-        source: "ui",
-        onHostInstallApk: (apkPath, opts = {}) => askClient("selfBuild/installApk", {
-          apkPath,
-          requireConfirmation: opts?.requireConfirmation === true,
-          details: String(opts?.details || ""),
-          deferUntilIdle: opts?.deferUntilIdle === true,
-        }),
-      });
-    case "selfBuild/rollback":
-      return await pluginKernel.manageSelfBuild({...(params || {}), action: "rollback", source: "ui",
-        onHostRollbackApk: () => askClient("selfBuild/hostRollback", {}),
-      });
-    case "selfBuild/cleanup":
-      return await pluginKernel.manageSelfBuild({...(params || {}), action: "cleanup", source: "ui",
-        onHostCleanup: () => askClient("selfBuild/hostCleanup", {}),
-      });
-    case "mobileUse/execute":
-      return await askClient("mobileUse/execute", {
-        action: String(params?.action || "status"),
-        params: params?.params && typeof params.params === "object" ? params.params : {},
-      });
-
-    case "files/listCheckpoints": {
-      const baseCwd = await resolveSafeHomePath(String(params?.cwd || path.join(HOME, "workspace")), {
-        cwd: HOME, allowedRoot: HOME, allowMissing: true,
-      });
-      const rawPath = String(params?.filePath || "").trim();
-      const target = rawPath
-        ? await resolveSafeHomePath(rawPath, {cwd: baseCwd, allowedRoot: HOME, allowMissing: true})
-        : "";
-      const checkpoints = await listFileCheckpoints({
-        sessionId: String(params?.sessionId || "default"),
-        filePath: target,
-      });
-      return {checkpoints};
-    }
-
-    case "files/revertCheckpoint": {
-      const baseCwd = await resolveSafeHomePath(String(params?.cwd || path.join(HOME, "workspace")), {
-        cwd: HOME, allowedRoot: HOME, allowMissing: false,
-      });
-      const rawPath = String(params?.filePath || "").trim();
-      if (!rawPath) throw new Error("缺少要回滚的文件路径");
-      const target = await resolveSafeHomePath(rawPath, {cwd: baseCwd, allowedRoot: HOME, allowMissing: true});
-      const sid = String(params?.sessionId || "default");
-      try {
-        return await revertFileCheckpoint({
-          sessionId: sid,
-          checkpointId: String(params?.checkpointId || ""),
-          filePath: target,
-        });
-      } catch (cpErr) {
-        // 无独立文件检查点时（例如 Codex/Claude 通过 CLI 直接修改），尝试在 Git 工作区回退该单文件（先备份当前版保证可逆）
-        const rel = path.relative(baseCwd, target);
-        if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
-          throw new Error(`未找到「${path.basename(target)}」的修改前快照且文件不在当前项目工作目录内：${cpErr.message}`);
-        }
-        try {
-          await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {cwd: baseCwd, timeout: 4000});
-          const undoCp = await captureFileCheckpoint(target, {sessionId: sid}).catch(() => null);
-          await execFileAsync("git", ["checkout", "--", rel], {cwd: baseCwd, timeout: 8000});
-          return {
-            reverted: true,
-            action: "git_restored",
-            filePath: target,
-            undoCheckpointId: undoCp?.id || null,
-          };
-        } catch {
-          throw new Error(`未找到「${path.basename(target)}」的修改前快照且当前目录非 Git 跟踪文件：${cpErr.message}`);
-        }
-      }
-    }
-
-    case "computerUse/hosts":
-      return await computerUseHub.hosts(params || {}, {origin: "ui"});
-
-    case "computerUse/execute":
-      return await computerUseHub.execute(String(params?.action || ""), params?.params || {}, {origin: "ui"});
-
-    case "toolchains/list": {
-      const hostCanApt = await askClient("toolchains/aptStatus", {}).then(r => Boolean(r?.aptWritable)).catch(() => false);
-      return await toolchainHub.listToolchains(HOME, {hasHostAptBridge: hostCanApt});
-    }
-
-    case "toolchains/versions":
-      return await toolchainHub.fetchAvailableVersions({home: HOME, id: String(params?.id || ""), refresh: params?.refresh === true});
-
-    case "toolchains/install":
-      return await toolchainHub.installToolchain({
-        home: HOME, id: String(params?.id || ""), version: String(params?.version || ""),
-        setDefault: params?.setDefault !== false, extraTargets: params?.extraTargets || [],
-        aptComponents: params?.aptComponents || [],
-        onProgress: evt => notify("toolchains/progress", evt),
-        onAptExec: req => askClient("toolchains/aptExec", req),
-      });
-
-    case "toolchains/use": {
-      const hostCanApt = await askClient("toolchains/aptStatus", {}).then(r => Boolean(r?.aptWritable)).catch(() => false);
-      return await toolchainHub.useToolchainVersion({home: HOME, id: String(params?.id || ""), version: String(params?.version || ""), hasHostAptBridge: hostCanApt});
-    }
-
-    case "toolchains/uninstall": {
-      const hostCanApt = await askClient("toolchains/aptStatus", {}).then(r => Boolean(r?.aptWritable)).catch(() => false);
-      return await toolchainHub.uninstallToolchain({home: HOME, id: String(params?.id || ""), version: String(params?.version || ""), hasHostAptBridge: hostCanApt});
-    }
-
-    case "toolchains/cancel":
-      notify("toolchains/cancelApt", {});
-      return toolchainHub.cancelActiveOperations();
-
-    case "toolchains/mirrorPreset":
-      return await toolchainHub.applyMirrorPreset({home: HOME, preset: String(params?.preset || "cn")});
-
-    case "toolchains/caches":
-      return await toolchainHub.getCacheStats(HOME);
-
-    case "toolchains/cleanCaches":
-      return await toolchainHub.cleanCaches({home: HOME, ids: Array.isArray(params?.ids) ? params.ids : [], onAptExec: req => askClient("toolchains/aptExec", req)});
-
-    case "deps/scan":
-      return await projectDeps.scanProjectDeps({home: HOME, cwd: params?.cwd});
-
-    case "deps/run":
-      return await projectDeps.runProjectDepAction({
-        home: HOME, cwd: params?.cwd, ecosystem: params?.ecosystem,
-        action: params?.action || "install", packages: params?.packages || [], dev: params?.dev === true,
-        onProgress: evt => notify("toolchains/progress", evt),
-      });
-
-    case "deps/apt":
-      return await projectDeps.runAptAction({
-        home: HOME, action: params?.action || "list", query: params?.query || "", packages: params?.packages || [],
-        onProgress: evt => notify("toolchains/progress", evt),
-        onAptExec: req => askClient("toolchains/aptExec", req),
-      });
-
-    case "compile/run":
-      return await projectDeps.runCompile({
-        home: HOME, cwd: params?.cwd, ecosystem: params?.ecosystem, command: params?.command,
-        args: params?.args, targetOs: params?.targetOs, targetArch: params?.targetArch,
-        outputPath: params?.outputPath, file: params?.file,
-        onProgress: evt => notify("toolchains/progress", evt),
-      });
-
-    case "remote/list":
-      return await remoteEndpointStore.list({includeSecrets: false});
-
-    case "remote/discover":
-      return await discoverDesktopTargets({home: HOME});
-
-    case "remote/parseQr":
-      return parseRemoteQrPayload(String(params?.raw || ""));
-
-    case "remote/upsert":
-      return await remoteEndpointStore.upsert(params || {});
-
-    case "remote/remove":
-      return await remoteEndpointStore.remove(String(params?.id || ""));
-
-    case "remote/setActive":
-      return await remoteEndpointStore.setActive(String(params?.engine || ""), String(params?.endpointId || "").trim() || null);
-
-    case "remote/test": {
-      const ep = params?.endpoint && typeof params.endpoint === "object"
-        ? params.endpoint
-        : await remoteEndpointStore.get(String(params?.id || ""));
-      if (!ep) throw new Error("找不到要探测的远端端点");
-      return await testRemoteEndpoint(ep);
-    }
-
-    case "remote/probeAntigravitySsh": {
-      const ep = params?.endpoint && typeof params.endpoint === "object"
-        ? params.endpoint
-        : await remoteEndpointStore.get(String(params?.id || ""));
-      if (!ep) throw new Error("找不到 Antigravity SSH 远端端点");
-      return await probeAntigravityRemoteSsh(ep);
-    }
-
-    case "remote/controlStart": {
-      const eng = String(params?.engine || "antigravity");
-      const bin = eng === "antigravity" ? antigravityInstallation.binary : (params?.binary || "claude");
-      return await nativeRemoteControlDaemons.start({
-        engine: eng,
-        binary: bin,
-        cwd: params?.cwd || path.join(HOME, "workspace"),
-        env: baseEnv(manifests.get(eng) || null, null, networkConfig, userGlobalEnv),
-        extraArgs: Array.isArray(params?.extraArgs) ? params.extraArgs : [],
-      });
-    }
-
-    case "remote/controlStop":
-      return nativeRemoteControlDaemons.stop(String(params?.engine || "antigravity"));
-
-    case "remote/controlStatus":
-      return nativeRemoteControlDaemons.status(params?.engine ? String(params.engine) : null);
-
-    case "history/search": {
-      const result = await searchAllEnginesHistory({
-        query: String(params?.query || ""),
-        engines: Array.isArray(params?.engines) ? params.engines : ["antigravity", "claude", "codex"],
-        limit: Number(params?.limit) || 30,
-        home: HOME,
-      });
-      if (Array.isArray(result?.results) && result.results.some(r => r?.engine === "antigravity")) {
-        const agyStored = await listStoredSessions("antigravity").catch(() => []);
-        const byRemote = new Map();
-        const byLocal = new Map();
-        for (const s of agyStored) {
-          if (s?.id) byLocal.set(s.id, s);
-          if (s?.remoteSessionId) byRemote.set(s.remoteSessionId, s);
-        }
-        result.results = result.results.map(r => {
-          if (r?.engine !== "antigravity") return r;
-          const matched = byLocal.get(r.sessionId) || byRemote.get(r.sessionId);
-          if (!matched) return {...r, remoteSessionId: r.sessionId, localMatched: false};
-          return {
-            ...r,
-            sessionId: matched.id,
-            remoteSessionId: matched.remoteSessionId || r.sessionId,
-            title: matched.title && matched.title !== "新会话" ? matched.title : r.title,
-            cwd: matched.cwd || r.cwd,
-            localMatched: true,
-          };
-        });
-      }
-      return result;
-    }
-
-    case "agy/compactDb": {
-      const args = ["conversations", "compact"];
-      if (params?.dryRun === true) args.push("--dry-run");
-      else args.push("--yes");
-      if (params?.deleteBackups === true) args.push("--delete-backups");
-      if (params?.undo === true) args.push("--undo");
-      if (Array.isArray(params?.ids)) {
-        for (const cid of params.ids.slice(0, 32)) {
-          const s = String(cid || "").trim();
-          if (/^[a-zA-Z0-9._-]{1,128}$/.test(s)) args.push(s);
-        }
-      }
-      const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
-      const env = baseEnv(manifests.get(targetAgent) || manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv);
-      const {stdout, stderr} = await execFileAsync(antigravityInstallation.binary, args, {timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env});
-      return {ok: true, output: stripAnsi((stdout || "") + "\n" + (stderr || "")).trim()};
-    }
-
-    case "agy/conversationsClean": {
-      const args = ["conversations", "clean"];
-      if (params?.dryRun === true) args.push("--dry-run");
-      else args.push("--yes");
-      const olderThan = String(params?.olderThan || "").trim();
-      if (olderThan && /^\d+[dhwm]$/i.test(olderThan)) args.push("--older-than", olderThan);
-      const keepRecent = Number(params?.keepRecent);
-      if (Number.isInteger(keepRecent) && keepRecent > 0) args.push("--keep-recent", String(keepRecent));
-      const minSize = String(params?.minSize || "").trim();
-      if (minSize && /^\d+(?:KB|MB|GB|B)$/i.test(minSize)) args.push("--min-size", minSize);
-      if (Array.isArray(params?.ids)) {
-        for (const cid of params.ids.slice(0, 32)) {
-          const s = String(cid || "").trim();
-          if (/^[a-zA-Z0-9._-]{1,128}$/.test(s)) args.push(s);
-        }
-      }
-      const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
-      const env = baseEnv(manifests.get(targetAgent) || manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv);
-      const {stdout, stderr} = await execFileAsync(antigravityInstallation.binary, args, {timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env});
-      return {ok: true, output: stripAnsi((stdout || "") + "\n" + (stderr || "")).trim()};
-    }
-
-    case "agy/subagents": {
-      const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
-      const parentIds = [];
-      const pushPid = (v) => {
-        const s = String(v || "").trim();
-        if (s && !parentIds.includes(s)) parentIds.push(s);
-      };
-      pushPid(params?.remoteSessionId);
-      if (params?.sessionId) {
-        const rec = await loadStoredSession(targetAgent, String(params.sessionId)).catch(() => null);
-        pushPid(rec?.remoteSessionId);
-        if (Array.isArray(rec?.previousRemoteSessionIds)) {
-          for (const prev of rec.previousRemoteSessionIds) pushPid(prev);
-        }
-        pushPid(params.sessionId);
-      }
-      const subagents = await listAntigravitySubagents({
-        home: homeForAgent(targetAgent),
-        parentIds,
-        limit: Number(params?.limit) || 60,
-      });
-      return {subagents};
-    }
-
-    case "agy/subagentMessages": {
-      const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
-      const rawHintId = String(params?.subagentId || "").trim();
-      const roleHint = String(params?.role || "").trim();
-      const promptHint = String(params?.prompt || "").trim();
-      if (rawHintId && !/^[a-zA-Z0-9._-]{4,128}$/.test(rawHintId)) throw new Error("子代理会话标识无效");
-      if (!rawHintId && !roleHint && !promptHint) throw new Error("缺少子代理会话标识或匹配线索");
-      const home = homeForAgent(targetAgent);
-      const parentIds = [];
-      const pushPid = (v) => {
-        const s = String(v || "").trim();
-        if (s && !parentIds.includes(s)) parentIds.push(s);
-      };
-      pushPid(params?.remoteSessionId);
-      if (params?.sessionId) {
-        const rec = await loadStoredSession(targetAgent, String(params.sessionId)).catch(() => null);
-        pushPid(rec?.remoteSessionId);
-        if (Array.isArray(rec?.previousRemoteSessionIds)) {
-          for (const prev of rec.previousRemoteSessionIds) pushPid(prev);
-        }
-        pushPid(params.sessionId);
-      }
-      const resolved = await resolveAntigravitySubagentByHint({
-        home,
-        parentIds,
-        hintId: rawHintId,
-        role: roleHint,
-        prompt: promptHint,
-      });
-      const resolvedId = resolved?.id || rawHintId;
-      const res = resolvedId
-        ? await readAntigravityNativeTranscript(home, resolvedId, {
-            includeTools: true,
-            includeThoughts: params?.includeThoughts !== false,
-            limit: Number(params?.limit) || 200,
-          })
-        : null;
-      return {
-        subagentId: res?.sessionId || resolvedId || null,
-        title: resolved?.role || resolved?.title || res?.title || roleHint || null,
-        role: resolved?.role || roleHint || null,
-        messages: Array.isArray(res?.messages) ? res.messages : [],
-      };
-    }
-
-    case "agy/grantsList": {
-      const rawAgent = params?.agentId == null ? "" : String(params.agentId).trim();
-      if (rawAgent && !isAgyEngine(rawAgent)) {
-        throw new Error(`不支持非 Antigravity Agent 的权限查询：${rawAgent}`);
-      }
-      const targetAgent = rawAgent || "antigravity";
-      const cfgPath = path.join(geminiDirForAgent(targetAgent), "config", "config.json");
-      return await listAgyGrants(cfgPath);
-    }
-
-    case "agy/grantsRevoke": {
-      const rawAgent = params?.agentId == null ? "" : String(params.agentId).trim();
-      if (rawAgent && !isAgyEngine(rawAgent)) {
-        throw new Error(`不支持非 Antigravity Agent 的权限撤销：${rawAgent}`);
-      }
-      const targetAgent = rawAgent || "antigravity";
-      const cfgPath = path.join(geminiDirForAgent(targetAgent), "config", "config.json");
-      return await revokeAgyGrant(cfgPath, params || {});
-    }
-
-    case "guardian/reviewAction":
-      return await reviewToolAction(
-        String(params?.action || ""),
-        params?.params && typeof params.params === "object" ? params.params : {},
-        {allowLlm: params?.allowLlm === true},
-      );
-
     default: {
+      const opsHit = await getOpsRpcDispatcher()(method, params);
+      if (opsHit.handled) return opsHit.value;
       if (method.startsWith("plugin.")) {
         const hit = await pluginKernel.invokeRpc(method, params);
         if (hit.handled) return hit.result;
       }
+      const extHit = await handleExtendedHubRpc(method, params, {homeDir: HOME, trustedHost: true, isPersonTurnRunning: () => activeTurns.size > 0, getAdaptiveSnapshot: () => hubAdaptiveSampler?.policy?.snapshot?.() || null});
+      if (extHit.handled) return extHit.result;
       throw new Error(`Agent Hub 未知方法：${method}`);
     }
   }
@@ -9348,7 +8234,7 @@ function resolveDefaultAgyModelFromRaw(rawModels) {
 }
 
 export function reconcileSessionModelForActiveAccount(record, {identity, catalog = null, forceAdoptDefault = false} = {}) {
-  if (!record || record.providerId) return null;
+  if (!record || record.providerId || record.launchOpts?.remoteEndpointId) return null;
   const sameKey = Boolean(
     identity?.activeKey && record.accountKey &&
     String(identity.activeKey).toLowerCase() === String(record.accountKey).toLowerCase(),
@@ -9431,7 +8317,7 @@ async function syncOfficialSessionsAfterAccountChange(agentId, {activeKey = null
     return {agentId: clean, activeKey: resolvedKey, tier: resolvedTier, updatedSessions: []};
   }
 
-  cachedAgyRawModels = [];
+  setCachedAgyRawModels([]);
   let catalogChoice = null;
   if (!skipCatalogProbe && identity.exists && antigravityInstallation?.binary) {
     const cat = await queryAgyCatalog().catch(() => null);
@@ -9491,7 +8377,7 @@ function invalidateAgyQuotaCache({clearLsEndpoints = false} = {}) {
   agyQuotaCache.inFlightGen = 0;
   agyQuotaCache.inFlightKey = "";
   agyQuotaCache.inFlightCredHash = "";
-  cachedAgyRawModels = [];
+  setCachedAgyRawModels([]);
   if (clearLsEndpoints) {
     try { agyHiddenRouter.clearSavedLsEndpoints(); } catch {}
   }
@@ -9645,7 +8531,14 @@ syncUsageWatchers();
 const rl = createInterface({input: process.stdin, crlfDelay: Infinity});
 rl.on("line", line => {
   if (!line.trim()) return;
-  if (Buffer.byteLength(line) > MAXIMUM_FRAME) { shutdown(); return; }
+  if (Buffer.byteLength(line) > MAXIMUM_FRAME) {
+    const m = /"id"\s*:\s*(\d+|"[^"]{1,128}")/.exec(line.slice(0, 4096));
+    if (m) {
+      let reqId = null; try { reqId = JSON.parse(m[1]); } catch {}
+      if (reqId !== null) try { output({id: reqId, error: {code: -32009, message: "请求帧超过 8 MB 传输上限"}}); } catch {}
+    }
+    return;
+  }
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   // 接收来自 Android 对反向请求（如权限审批）的响应
@@ -9675,13 +8568,23 @@ rl.on("line", line => {
     .catch(err => output({id: msg.id, error: {code: -32000, message: cleanInstallOutput(err?.message || String(err))}}));
 });
 
+const hubAdaptiveSampler = createHubAdaptiveController({
+  onPressureUpdate: payload => {
+    if (!closing && clientAttached) notify("galiais/pressureUpdate", payload);
+  },
+});
+hubAdaptiveSampler.start();
+
 function shutdown() {
   if (closing) return;
   closing = true;
+  try { hubAdaptiveSampler.stop(); } catch {}
+  try { closeSharedHubExtensions(); } catch {}
   if (usageNotifyTimer) { clearTimeout(usageNotifyTimer); usageNotifyTimer = null; }
   stopUsageWatchers();
   if (driverIdleTimer) { clearInterval(driverIdleTimer); driverIdleTimer = null; }
   void pluginControlServer?.close?.().catch(() => {});
+  clearTimeout(marketTimer);
   void pluginKernel.dispose().catch(error => console.error("插件内核清理失败：", error.message));
   cliUpdater.close();
   void devTools.closeAll().catch(error => console.error("终端清理失败：", error.message));

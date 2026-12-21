@@ -48,7 +48,7 @@ import com.galiais.agent.ui.PrimaryPillButton
 import com.galiais.agent.ui.SecondaryPillButton
 import com.galiais.agent.ui.SelectableChip
 import com.galiais.agent.ui.TagPill
-import com.galiais.agent.ui.ds.SolLinearProgress
+import com.galiais.agent.ui.HeaderProgressSlot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -94,7 +94,7 @@ internal fun FolderCompareSheet(
                     SelectableChip("不同 · ${r.modifiedCount}", selected = filterStatus == DiffStatus.MODIFIED, onClick = { filterStatus = DiffStatus.MODIFIED })
                 }
             }
-            if (loading || syncing) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
+            HeaderProgressSlot(loading || syncing)
             error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
             val visible = remember(result, filterStatus) {
                 val all = result?.entries.orEmpty()
@@ -122,7 +122,7 @@ internal fun FolderCompareSheet(
                     })
                 }
             }
-            if (!loading && visible.isEmpty()) {
+            if (!loading && error == null && visible.isEmpty()) {
                 Text("当前筛选条件下无差异项。", style = SolTheme.typography.bodySmall, color = G.success, modifier = Modifier.padding(vertical = 12.dp))
             } else {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -169,7 +169,7 @@ internal fun ArchiveCompareSheet(app: GaliaisApplication, first: FileRef, second
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("ZIP / APK 差异对比", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
             Text("${first.name}  vs  ${second.name}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
+            HeaderProgressSlot(loading)
             error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
             result?.let { r ->
                 val delta = r.rightTotalBytes - r.leftTotalBytes
@@ -237,7 +237,7 @@ internal fun HexCompareSheet(app: GaliaisApplication, first: FileRef, second: Fi
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Hex 二进制对比", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
             Text("${first.name}  vs  ${second.name}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
+            HeaderProgressSlot(loading)
             error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
             summary?.let { s ->
                 Text(

@@ -175,7 +175,11 @@ private fun InteractionSample(id: String, report: (String) -> Unit) {
             modifier = Modifier.height(144.dp),
         )
         else -> Box {
-            SolButton("打开示例", { open = true })
+            SolButton("打开示例", { open = true }, modifier = when (id) {
+                "sol-menu" -> Modifier.solContextTrigger { open = true }
+                "sol-command-palette" -> Modifier.solShortcut(androidx.compose.ui.input.key.Key.K) { open = true }
+                else -> Modifier
+            })
             when (id) {
                 "sol-popover" -> SolPopover(open, dismiss) { SolSingleLineText("点击外部即可关闭", Modifier.padding(16.dp)) }
                 "sol-menu" -> SolMenu(open, dismiss, sampleTabs.map { item ->

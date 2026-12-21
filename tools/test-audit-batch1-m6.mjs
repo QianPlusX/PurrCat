@@ -8,15 +8,15 @@ import os from "node:os";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {test} from "node:test";
-import {createPcAgentApp} from "../pc-agent/solbraid-pc-agent.mjs";
+import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
 import {fileActionPolicy, normalizeFileAction} from "../pc-agent/backends/common.mjs";
 import {installGoToolchain} from "../runtime/computer-use-builder.mjs";
 import {officialWebService, parseRemoteQrPayload} from "../runtime/remote-desktop-discovery.mjs";
 
-const cli = fileURLToPath(new URL("../pc-agent/solbraid-pc-agent.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../pc-agent/galiais-pc-agent.mjs", import.meta.url));
 
 async function tempDir(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-m6-"));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-m6-"));
   t.after(() => fs.rm(dir, {recursive: true, force: true}));
   return dir;
 }
@@ -29,7 +29,7 @@ async function filesRpc(port, token, params) {
   const signature = createHmac("sha256", token).update([ts, nonce, hash].join(".")).digest("hex");
   const response = await fetch("http://127.0.0.1:" + port + "/rpc", {
     method: "POST", body, headers: {
-      "x-solbraid-timestamp": ts, "x-solbraid-nonce": nonce, "x-solbraid-signature": signature,
+      "x-galiais-timestamp": ts, "x-galiais-nonce": nonce, "x-galiais-signature": signature,
     },
   });
   await response.text();

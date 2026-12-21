@@ -282,7 +282,7 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
         val checkEmail = exec(listOf("git", "config", "user.email"), cwd, timeoutMs = 8_000)
         if (checkEmail.exitCode != 0 || checkEmail.stdout.isBlank()) {
             exec(listOf("git", "config", "user.name", "$APP_NAME Developer"), cwd, timeoutMs = 8_000)
-            exec(listOf("git", "config", "user.email", "agent@solbraid.local"), cwd, timeoutMs = 8_000)
+            exec(listOf("git", "config", "user.email", "agent@galiais.local"), cwd, timeoutMs = 8_000)
         }
         val addRes = exec(listOf("git", "add", "-A"), cwd, timeoutMs = 20_000)
         if (addRes.exitCode != 0) return addRes

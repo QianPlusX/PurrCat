@@ -4,7 +4,7 @@
 # 一键从电脑端同步当前签名凭证到手机双模式环境：
 #   node tools/sync-signing-credentials.mjs --device <adb-serial>
 
-storeFile=/home/agent/.galiais/solbraid-signing.keystore
+storeFile=/home/agent/.galiais/galiais-signing.keystore
 storePassword=android
 keyAlias=androiddebugkey
 keyPassword=android

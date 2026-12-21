@@ -18,5 +18,5 @@ self-build-signing.properties
 *.keystore
 *.jks
 pc-agent/*.exe
-pc-agent/solbraid-desktop
-pc-agent/solbraid-desktop-*
+pc-agent/galiais-desktop
+pc-agent/galiais-desktop-*

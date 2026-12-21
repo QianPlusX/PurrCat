@@ -19,7 +19,7 @@ async function osascript(script, timeout = 15_000) {
 }
 
 export async function screenshot(params = {}) {
-  const tmpRaw = path.join(os.tmpdir(), `solbraid-mac-cap-${randomUUID()}.jpg`);
+  const tmpRaw = path.join(os.tmpdir(), `galiais-mac-cap-${randomUUID()}.jpg`);
   try {
     const args = ["-x", "-t", "jpg"];
     if (Number.isInteger(params.monitor) && params.monitor >= 0) args.push("-D", String(params.monitor + 1));

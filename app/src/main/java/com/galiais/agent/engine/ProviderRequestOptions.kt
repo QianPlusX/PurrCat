@@ -79,7 +79,7 @@ data class ProviderRequestOptions(
             }
         }
         overrides.keys().forEach { key ->
-            require(ProviderProtocol.entries.any { it.id == key }) { "未知协议：$key" }
+            require(ProviderProtocol.entries.any { it.id == key } || key.startsWith(CUSTOM_PROTOCOL_PREFIX) || key.startsWith("plugin:")) { "未知协议：$key" }
             val body = overrides.getJSONObject(key)
             body.keys().forEach { require(it !in protected) { "协议参数不能覆盖 $it" } }
             validateKeys(body)

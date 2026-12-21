@@ -68,7 +68,12 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
+import com.galiais.agent.ui.ds.SolProgressArc
+import com.galiais.agent.ui.ds.normalizedSolProgress
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -98,7 +103,7 @@ internal fun ComposerBorderlessIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val reducedMotion = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -118,7 +123,7 @@ internal fun ComposerBorderlessIconButton(
     )
     Box(
         modifier = modifier
-            .size(34.dp)
+            .size(40.dp)
             .solPressScale(interaction, enabled = enabled, pressedScale = 0.92f)
             .clip(CircleShape)
             .background(bg)
@@ -167,11 +172,11 @@ internal fun ComposerModelTextTrigger(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val reducedMotion = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val shape = RoundedCornerShape(10.dp)
+    val shape = D.shape(10.dp)
     val bg by animateColorAsState(
         targetValue = when {
             expanded -> G.surfaceSubtle.copy(alpha = if (G.dark) 0.85f else 0.90f)
@@ -186,10 +191,10 @@ internal fun ComposerModelTextTrigger(
     Row(
         modifier = modifier
             .testTag("composer-model")
-            .height(34.dp)
+            .defaultMinSize(minHeight = 40.dp)
             .solPressScale(interaction, enabled = enabled, pressedScale = 0.97f)
             .semantics {
-                contentDescription = "模型：$modelLabel${effortLabel?.let { "，推理强度：$it" }.orEmpty()}"
+                contentDescription = listOfNotNull("模型 $modelLabel", effortLabel, "快速模式".takeIf { fastTierActive }).joinToString("，")
             }
             .clip(shape)
             .background(bg)
@@ -207,36 +212,21 @@ internal fun ComposerModelTextTrigger(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.5.dp),
     ) {
+        val detailStyle = SpanStyle(color = secondaryFg, fontSize = SolTheme.typography.labelMedium.fontSize, fontWeight = FontWeight.Medium)
+        val fastStyle = detailStyle.copy(color = G.warning)
         Text(
-            modelLabel,
+            buildAnnotatedString {
+                append(modelLabel)
+                if (!effortLabel.isNullOrBlank()) withStyle(detailStyle) { append(" · $effortLabel") }
+                if (fastTierActive) withStyle(fastStyle) { append(" · 快速") }
+            },
             style = SolTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
             color = primaryFg,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
         )
-        if (!effortLabel.isNullOrBlank()) {
-            Text(
-                effortLabel,
-                style = SolTheme.typography.labelMedium,
-                fontWeight = FontWeight.Medium,
-                color = secondaryFg,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-        if (fastTierActive) {
-            Text(
-                "快",
-                style = SolTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = G.warning,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
     }
 }
 
@@ -249,15 +239,11 @@ internal fun ComposerBorderlessContextRing(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val reducedMotion = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val sweep by animateFloatAsState(
-        targetValue = if (hasData && ratio != null) (ratio.coerceIn(0.05f, 1f) * 360f) else 0f,
-        animationSpec = tween(SolMotionTokens.resolveDuration(260, reducedMotion), easing = FastOutSlowInEasing),
-        label = "composerRingSweep",
-    )
+    val progress = normalizedSolProgress(ratio).takeIf { hasData }
     val bg by animateColorAsState(
         targetValue = when {
             expanded -> G.surfaceSubtle.copy(alpha = if (G.dark) 0.85f else 0.92f)
@@ -271,19 +257,19 @@ internal fun ComposerBorderlessContextRing(
     val track = G.borderStrong.copy(alpha = if (hasData) 0.56f else 0.42f)
     val arc = when {
         !hasData -> Color.Transparent
-        ratio != null && ratio >= 0.85f -> G.danger
-        ratio != null && ratio >= 0.65f -> G.warning
+        progress != null && progress >= 0.85f -> G.danger
+        progress != null && progress >= 0.65f -> G.warning
         else -> G.ink
     }
-    val dotColor = if (expanded) G.accent else G.inkMuted
+    val unknownTint = if (expanded) G.accent else G.inkMuted
     val desc = when {
         !hasData -> "尚无上下文用量数据"
-        ratio == null -> "已统计 Token，容量上限未知"
-        else -> "上下文用量 ${(ratio * 100).toInt()}%"
+        progress == null -> "已统计用量，上限未知"
+        else -> "上下文用量 ${(progress * 100).toInt()}%"
     }
     Box(
         modifier = modifier
-            .size(34.dp)
+            .size(40.dp)
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(CircleShape)
             .background(bg)
@@ -299,20 +285,12 @@ internal fun ComposerBorderlessContextRing(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(17.5.dp)) {
-            val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
-            drawArc(color = track, startAngle = 0f, sweepAngle = 360f, useCenter = false, style = stroke)
-            if (hasData && ratio == null) {
-                drawCircle(color = dotColor, radius = 2.4.dp.toPx())
-            } else if (hasData && sweep > 0f) {
-                drawArc(
-                    color = arc,
-                    startAngle = -90f,
-                    sweepAngle = sweep,
-                    useCenter = false,
-                    style = stroke,
-                )
-            }
+        SolProgressArc(
+            color = arc, progress = progress ?: 0f, size = 20.dp,
+            strokeWidth = 2.dp, trackColor = track, decorative = true,
+        )
+        if (hasData && progress == null) {
+            SolIcon(GaliaisIcons.ListCheck, contentDescription = null, tint = unknownTint, modifier = Modifier.size(10.dp))
         }
     }
 }
@@ -347,7 +325,7 @@ internal fun ComposerPrimaryActionSlot(
     onResume: (() -> Unit)? = null,
     onHoldStopProgress: ((Float) -> Unit)? = null,
 ) {
-    val sizeDp = 36.dp
+    val sizeDp = 40.dp
     AnimatedVisibility(
         visible = visible,
         modifier = modifier,
@@ -366,12 +344,12 @@ internal fun ComposerPrimaryActionSlot(
         }
         AnimatedContent(
             targetState = slotMode,
-            modifier = Modifier.padding(start = 6.dp).height(sizeDp),
+            modifier = Modifier.padding(start = 2.dp).height(sizeDp),
             contentAlignment = Alignment.Center,
             transitionSpec = { (fadeIn(tween(120)) togetherWith fadeOut(tween(90))).using(null) },
             label = "composerPrimaryAction",
         ) { mode ->
-            val haptics = rememberSolbraidHaptics()
+            val haptics = rememberGaliaisHaptics()
             val reducedMotion = LocalReducedMotion.current
             val interaction = remember { MutableInteractionSource() }
             val pressed by interaction.collectIsPressedAsState()
@@ -401,8 +379,8 @@ internal fun ComposerPrimaryActionSlot(
                     animationSpec = if (reducedMotion) tween(0) else ComposerTapSpring,
                     label = "composerHoldScale",
                 )
-                val baseBg = lerp(G.warningTint, G.danger, holdProgress.coerceIn(0f, 1f))
-                val iconTint = if (holdProgress >= 0.45f) G.onDanger else G.warning
+                val baseBg = lerp(G.accentContainer, G.danger, holdProgress.coerceIn(0f, 1f))
+                val iconTint = if (holdProgress >= 0.45f) G.onDanger else G.onAccentContainer
                 val ringColor = G.danger
                 Box(
                     modifier = Modifier
@@ -410,7 +388,7 @@ internal fun ComposerPrimaryActionSlot(
                         .graphicsLayer { scaleX = holdScale; scaleY = holdScale }
                         .clip(CircleShape)
                         .background(baseBg)
-                        .border(0.9.dp, if (holdProgress > 0.02f) ringColor.copy(alpha = 0.5f) else G.warning.copy(alpha = 0.5f), CircleShape)
+                        .border(0.8.dp, if (holdProgress > 0.02f) ringColor.copy(alpha = 0.5f) else G.accent.copy(alpha = 0.22f), CircleShape)
                         .semantics {
                             role = Role.Button
                             contentDescription = "轻按暂停，长按3秒停止"
@@ -628,6 +606,7 @@ internal fun ChatQueueAndSteerDock(
     onDeleteQueued: (String) -> Unit,
     onOpenQueueManager: () -> Unit,
     modifier: Modifier = Modifier,
+    onScrollToLatest: (() -> Unit)? = null,
 ) {
     val visible = shouldShowExternalQueueSteerDock(
         queuedCount = queuedSubmissions.size,
@@ -652,119 +631,137 @@ internal fun ChatQueueAndSteerDock(
         val dockAccent = remember(colors, dockBg) { queueDockAccent(colors, dockBg) }
         val dockBorder = BorderStroke(D.borderWidth, colors.border)
 
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 3.dp)
-                .testTag("chat-queue-steer-dock"),
-            shape = dockShape,
-            color = dockBg,
-            border = dockBorder,
-            shadowElevation = 0.dp,
+        val showDeliveryBar = canSteer || canQueue
+        Column(
+            modifier = Modifier.fillMaxWidth().testTag("chat-queue-steer-dock"),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Column(Modifier.fillMaxWidth()) {
-                val showQueued = queuedSubmissions.isNotEmpty()
-                val showDeliveryBar = canSteer || canQueue
-
-                if (showQueued) {
-                    val previewItems = queuedSubmissions.take(2)
-                    previewItems.forEachIndexed { idx, item ->
-                        if (idx > 0) Hairline(Modifier.padding(horizontal = 10.dp))
-                        QueuedFollowUpRow(
-                            item = item,
-                            accent = dockAccent,
-                            index = idx,
-                            showIndexNumber = queuedSubmissions.size > 1,
-                            isRunning = isRunning,
-                            canSteerMode = canSteerMode,
-                            onRecall = { onRecallQueued(item) },
-                            onSteerNow = { onSteerQueued(item.id) },
-                            onStartNow = { onStartQueued(item.id) },
-                            onDelete = { onDeleteQueued(item.id) },
-                        )
-                    }
-                    if (queuedSubmissions.size > 1) {
-                        Hairline(Modifier.padding(horizontal = 10.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(role = Role.Button, onClick = onOpenQueueManager)
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = if (queuedSubmissions.size > 2) {
-                                    "共 ${queuedSubmissions.size} 条排队 · 还有 ${queuedSubmissions.size - 2} 条"
-                                } else {
-                                    "共 2 条排队 · 点击文本可回填编辑"
-                                },
-                                style = SolTheme.typography.labelSmall,
-                                color = G.inkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = "管理队列",
-                                style = SolTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = dockAccent,
-                                maxLines = 1,
-                            )
-                        }
-                    }
+            // Give the control its own measured space above the actions, even at large font scales.
+            if (showDeliveryBar) {
+                AnimatedVisibility(
+                    visible = onScrollToLatest != null,
+                    enter = expandVertically(tween(enterDur), expandFrom = Alignment.Bottom) + fadeIn(tween(enterDur)),
+                    exit = shrinkVertically(tween(exitDur), shrinkTowards = Alignment.Bottom) + fadeOut(tween(exitDur)),
+                ) {
+                    ScrollToBottomFab(
+                        onClick = { onScrollToLatest?.invoke() },
+                        running = isRunning,
+                        modifier = Modifier.padding(bottom = 7.dp),
+                    )
                 }
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
+                shape = dockShape,
+                color = dockBg,
+                border = dockBorder,
+                shadowElevation = 0.dp,
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    val showQueued = queuedSubmissions.isNotEmpty()
 
-                if (showDeliveryBar) {
-                    if (showQueued) Hairline()
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs)),
-                    ) {
-                        Row(
-                            modifier = Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            SolIcon(
-                                imageVector = GaliaisIcons.Send,
-                                contentDescription = null,
-                                tint = dockAccent,
-                                modifier = Modifier.size(16.dp).testTag("chat-delivery-icon"),
-                            )
-                            Text(
-                                text = resolveRunningDeliveryHint(canQueue = canQueue, canSteer = canSteer),
-                                style = SolTheme.typography.labelSmall,
-                                color = G.inkMuted,
+                    if (showQueued) {
+                        val previewItems = queuedSubmissions.take(2)
+                        previewItems.forEachIndexed { idx, item ->
+                            if (idx > 0) Hairline(Modifier.padding(horizontal = 10.dp))
+                            QueuedFollowUpRow(
+                                item = item,
+                                accent = dockAccent,
+                                index = idx,
+                                showIndexNumber = queuedSubmissions.size > 1,
+                                isRunning = isRunning,
+                                canSteerMode = canSteerMode,
+                                onRecall = { onRecallQueued(item) },
+                                onSteerNow = { onSteerQueued(item.id) },
+                                onStartNow = { onStartQueued(item.id) },
+                                onDelete = { onDeleteQueued(item.id) },
                             )
                         }
-                        // Keep the actions together whenever they fit on a line of their own.
-                        FlowRow(
-                            modifier = Modifier.align(Alignment.CenterVertically),
-                            horizontalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs), Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs)),
-                        ) {
-                            if (canQueue) {
-                                SolButton(
-                                    text = "排队",
-                                    onClick = onQueue,
-                                    variant = if (canSteer) SolButtonVariant.Tonal else SolButtonVariant.Solid,
-                                    tone = if (canSteer) SolTone.Neutral else SolTone.Accent,
-                                    size = SolSize.Sm,
-                                    leadingIcon = GaliaisIcons.Clock,
+                        if (queuedSubmissions.size > 1) {
+                            Hairline(Modifier.padding(horizontal = 10.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.Button, onClick = onOpenQueueManager)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = if (queuedSubmissions.size > 2) {
+                                        "共 ${queuedSubmissions.size} 条排队 · 还有 ${queuedSubmissions.size - 2} 条"
+                                    } else {
+                                        "共 2 条排队 · 点击文本可回填编辑"
+                                    },
+                                    style = SolTheme.typography.labelSmall,
+                                    color = G.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "管理队列",
+                                    style = SolTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = dockAccent,
+                                    maxLines = 1,
                                 )
                             }
-                            if (canSteer) {
-                                SolButton(
-                                    text = "引导",
-                                    onClick = onSteer,
-                                    variant = SolButtonVariant.Solid,
-                                    tone = SolTone.Accent,
-                                    size = SolSize.Sm,
-                                    leadingIcon = GaliaisIcons.ArrowUp,
+                        }
+                    }
+
+                    if (showDeliveryBar) {
+                        if (showQueued) Hairline()
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs)),
+                        ) {
+                            Row(
+                                modifier = Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                SolIcon(
+                                    imageVector = GaliaisIcons.Send,
+                                    contentDescription = null,
+                                    tint = dockAccent,
+                                    modifier = Modifier.size(16.dp).testTag("chat-delivery-icon"),
                                 )
+                                Text(
+                                    text = resolveRunningDeliveryHint(canQueue = canQueue, canSteer = canSteer),
+                                    style = SolTheme.typography.labelSmall,
+                                    color = G.inkMuted,
+                                )
+                            }
+                            // Keep the actions together whenever they fit on a line of their own.
+                            FlowRow(
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                                horizontalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs), Alignment.End),
+                                verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs)),
+                            ) {
+                                if (canQueue) {
+                                    SolButton(
+                                        text = "排队",
+                                        onClick = onQueue,
+                                        variant = if (canSteer) SolButtonVariant.Tonal else SolButtonVariant.Solid,
+                                        tone = if (canSteer) SolTone.Neutral else SolTone.Accent,
+                                        size = SolSize.Sm,
+                                        leadingIcon = GaliaisIcons.Clock,
+                                    )
+                                }
+                                if (canSteer) {
+                                    SolButton(
+                                        text = "引导",
+                                        onClick = onSteer,
+                                        variant = SolButtonVariant.Solid,
+                                        tone = SolTone.Accent,
+                                        size = SolSize.Sm,
+                                        leadingIcon = GaliaisIcons.ArrowUp,
+                                    )
+                                }
                             }
                         }
                     }
@@ -787,9 +784,9 @@ private fun QueuedFollowUpRow(
     onStartNow: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val deleteInteraction = remember { MutableInteractionSource() }
-    val preview = remember(item.text) { item.text.replace('\n', ' ').trim() }
+    val preview = remember(item) { item.displayPreview }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -833,7 +830,7 @@ private fun QueuedFollowUpRow(
                 modifier = Modifier.weight(1f),
             )
         }
-        if (isRunning && canSteerMode) {
+        if (isRunning && canSteerMode && item.canSteerNow) {
             SolButton(
                 text = "引导",
                 onClick = onSteerNow,

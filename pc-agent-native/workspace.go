@@ -27,12 +27,12 @@ func launchWindowsSandbox() error {
 		return err
 	}
 	defer src.Close()
-	dir, err := os.MkdirTemp("", "solbraid-workspace-")
+	dir, err := os.MkdirTemp("", "galiais-workspace-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	dst, err := os.OpenFile(filepath.Join(dir, "solbraid-desktop.exe"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	dst, err := os.OpenFile(filepath.Join(dir, "galiais-desktop.exe"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -48,10 +48,10 @@ func launchWindowsSandbox() error {
 <ClipboardRedirection>Disable</ClipboardRedirection><AudioInput>Disable</AudioInput>
 <PrinterRedirection>Disable</PrinterRedirection><VideoInput>Disable</VideoInput>
 <MappedFolders><MappedFolder><HostFolder>` + xmlEscape(dir) + `</HostFolder>
-<SandboxFolder>C:\Solbraid</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder></MappedFolders>
-<LogonCommand><Command>cmd.exe /d /k C:\Solbraid\solbraid-desktop.exe --dedicated-desktop --host 0.0.0.0 --auto-tls --permission operate</Command></LogonCommand>
+<SandboxFolder>C:\Galiais</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder></MappedFolders>
+<LogonCommand><Command>cmd.exe /d /k C:\Galiais\galiais-desktop.exe --dedicated-desktop --host 0.0.0.0 --auto-tls --permission operate</Command></LogonCommand>
 </Configuration>`
-	wsb := filepath.Join(dir, "Solbraid.wsb")
+	wsb := filepath.Join(dir, "Galiais.wsb")
 	if err := os.WriteFile(wsb, []byte(config), 0600); err != nil {
 		return err
 	}

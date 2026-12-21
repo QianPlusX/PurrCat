@@ -1,26 +1,31 @@
-// Unattended checks read committed objects only. No checkout, project scripts,
-// external diff drivers, working files or model-generated commands.
+// Only an explicitly pinned regression check can execute a user-selected test.
+// Read committed objects, never working files, checkout filters or generated commands.
 import fs from 'node:fs/promises';
+import os from 'node:os';
+import {runTests} from './worktree-verification.mjs';
 import {watch} from 'node:fs';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
+import {auditLinks} from './super-maintenance-links.mjs';
 
 const exec = promisify(execFile);
 const hash = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const limit = 2 * 1024 * 1024;
 
-async function git(cwd, ...args) {
-  const {stdout} = await exec('git', ['--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
+async function gitInput(cwd, input, ...args) {
+  const running = exec('git', ['--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
     '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', ...args], {
     cwd, timeout: 12_000, maxBuffer: limit + 1024, encoding: 'buffer',
     env: {PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null',
       GIT_TERMINAL_PROMPT:'0', GIT_NO_LAZY_FETCH:'1', LC_ALL:'C'},
   });
-  return stdout;
+  running.child.stdin.on('error', () => {}).end(input);
+  return (await running).stdout;
 }
+const git = (cwd, ...args) => gitInput(cwd, '', ...args);
 const read = async (...args) => (await git(...args)).toString().trim();
 
 // Preserve containment for authorization checks without storing raw paths in the journal.
@@ -80,12 +85,67 @@ export async function checkGitFile(root, tree, file, baseline = '') {
   return result('pass', '文件检查通过');
 }
 
+export async function checkGitRegression(root, tree, file, spec, {bindOnly=false, baseline=''}={}) {
+  const safe = name => typeof name === 'string' && name.length <= 512 &&
+    !/[\0-\x1f\\]/.test(name) && name.split('/').every(s => s && s !== '..' && s !== '.' && s !== '.git');
+  if (!objectId.test(tree) || !safe(file) || !safe(spec?.file) || file === spec.file ||
+      !/\.[cm]js$/.test(spec.file)) throw new Error('请指定独立的 Node 测试文件');
+  if (!bindOnly && !objectId.test(spec.blob)) throw new Error('请先固定测试文件版本');
+  async function blob(name) {
+    const line = (await git(root,'ls-tree','-lz',tree,'--',name)).toString();
+    const item = /^100(?:644|755) blob ([0-9a-f]+) +(\d+)\t([^\0]+)\0$/.exec(line);
+    if (!item || item[3] !== name || !objectId.test(item[1])) return null;
+    if (Number(item[2]) > limit) throw new Error('文件超过 2 MB');
+    return item[1];
+  }
+  const test = await blob(spec.file);
+  if (spec.blob && test !== spec.blob) throw new Error('测试文件已变化，请重新授权');
+  if (!test) throw new Error('请选择已提交的普通测试文件');
+  const target = await blob(file);
+  const input = hash('regression-v1',file,target,spec.file,test,process.versions.node);
+  const regression = {file:spec.file,blob:test};
+  const base = {input,regression,ok:false,toolchain:'Node '+process.versions.node};
+  if (!target) return {...base,code:'inconclusive',message:'目标须为已提交的普通文件'};
+  if (bindOnly) return {...base,code:'bound',message:'已固定测试版本'};
+  if (baseline === input && !spec.tests) return {...base,ok:true,code:'pass',skipped:true,message:'文件和测试均未变化'};
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(),'purrcat-regression-'));
+  try {
+    for (const [name,id] of [[file,target],[spec.file,test]]) {
+      const dest = path.join(dir,name);
+      const data = await git(root,'cat-file','blob',id);
+      await fs.mkdir(path.dirname(dest),{recursive:true,mode:0o700});
+      await fs.writeFile(dest,data,{flag:'wx',mode:0o400});
+    }
+    const r = await runTests(dir,spec.file);
+    const valid = (r.ok || r.reproduced) && /^[a-f0-9]{64}$/.test(r.cases);
+    if (!valid) return {...base,code:'inconclusive',message:'未取得完整测试结果，请核对测试和依赖'};
+    if (spec.tests && (r.tests !== spec.tests || spec.cases !== r.cases)) throw new Error('测试用例已变化，请重新巡检');
+    const {tests,passed,failed,skipped,exitCode} = r;
+    return {...base,ok:r.ok,tests,passed,failed,skipped,exitCode,failedCases:r.failedCases,
+      regression:{...regression,tests,cases:r.cases},code:r.ok?'pass':'regression',
+      message:r.ok?'已通过 '+tests+' 项测试':tests+' 项测试中 '+failed+' 项失败'};
+  } finally {
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+}
+
 export async function inspectProject(params) {
   const p = await project(params);
-  const check = await checkGitFile(p.root, p.head, params.file, params.baseline);
+  const check = params.regression != null
+    ? await checkGitRegression(p.root,p.head,params.file,params.regression,params)
+    : await checkGitFile(p.root, p.head, params.file, params.baseline);
   const latest = await project({...params, identity:p.identity, branch:p.branch});
   if (p.head !== latest.head) throw new Error('检查期间目标提交已变化');
   return {...check, identity:p.identity, branch:p.branch, head:p.head};
+}
+
+export async function inspectLinks(params) {
+  const p = await project(params);
+  if (params.expectedHead && params.expectedHead !== p.head) throw new Error('目标提交已变化，请重新检查');
+  const result = await auditLinks(p.head, params.file, (input, ...args) => gitInput(p.root, input, ...args), params);
+  const latest = await project({...params, identity:p.identity, branch:p.branch});
+  if (latest.head !== p.head) throw new Error('巡检期间目标提交已变化');
+  return {...result, identity:p.identity, branch:p.branch, head:p.head};
 }
 
 // One subscription list belongs to the attached phone. Replace as a generation,

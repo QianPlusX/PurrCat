@@ -7,32 +7,48 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
@@ -40,6 +56,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigationevent.NavigationEvent
 import androidx.navigationevent.NavigationEventTransitionState
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
+import com.galiais.agent.ui.ds.SolMotionTokens
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +65,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val BackParallax = 0.12f
+// A conversation switch keeps the same chrome. Fade only the upper layer so the canvas
+// never shows through both pages at the midpoint.
+private const val ChatTravel = 0.07f
 
 /** A physical edge is independent of the reading direction. Keys and toolbar buttons use logical back. */
 internal fun backDirection(edge: Int?, layout: LayoutDirection): Int = when (edge) {
@@ -115,11 +135,16 @@ internal fun SolNavHost(
         startDestination = startDestination,
         modifier = modifier.clipToBounds(),
         enterTransition = {
-            if (reduced || betweenChats()) EnterTransition.None
+            if (reduced) EnterTransition.None
+            else if (betweenChats()) fadeIn(tween(SolMotionTokens.TAB_CONTENT_MS)) +
+                slideInHorizontally(tween(SolMotionTokens.TAB_CONTENT_MS, easing = GaliaisMotion.NavEasing)) {
+                    (forward * it * ChatTravel).roundToInt()
+                }
             else slideInHorizontally(tween(GaliaisMotion.NAV_ENTER_DURATION, easing = GaliaisMotion.NavEasing)) { forward * it }
         },
         exitTransition = {
-            if (reduced || betweenChats()) ExitTransition.None
+            if (reduced) ExitTransition.None
+            else if (betweenChats()) ExitTransition.KeepUntilTransitionsFinished
             else slideOutHorizontally(tween(GaliaisMotion.NAV_ENTER_DURATION, easing = GaliaisMotion.NavEasing)) {
                 (-forward * it * BackParallax).roundToInt()
             }
@@ -136,7 +161,11 @@ internal fun SolNavHost(
         popExitTransition = {
             val edge = swipeEdge(initialState)
             val sign = backDirection(edge, layout)
-            if (reduced || (edge == null && betweenChats())) ExitTransition.None
+            if (reduced) ExitTransition.None
+            else if (edge == null && betweenChats()) fadeOut(tween(SolMotionTokens.TAB_CONTENT_MS)) +
+                slideOutHorizontally(tween(SolMotionTokens.TAB_CONTENT_MS, easing = GaliaisMotion.NavEasing)) {
+                    (sign * it * ChatTravel).roundToInt()
+                }
             else slideOutHorizontally(tween(GaliaisMotion.NAV_EXIT_DURATION,
                 easing = if (edge == null) GaliaisMotion.NavEasing else LinearEasing)) { sign * it }
         },
@@ -209,7 +238,58 @@ private fun Modifier.consumePageTouches() = pointerInput(Unit) {
     }
 }
 
-/** During a tab change place only the departing and selected pages. Back gestures take precedence. */
+/** Clip the previous page in its own coordinates, leaving the shared canvas stationary. */
+internal class BackReveal(width: Int, direction: Int, progress: Float) : Shape {
+    val translationX = -direction * width * BackParallax * (1f - progress)
+    private val revealed = width * progress
+    private val start = (if (direction > 0) 0f else width - revealed) - translationX
+
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline.Rectangle {
+        return Outline.Rectangle(Rect(
+            left = start.coerceIn(0f, size.width),
+            top = 0f,
+            right = (start + revealed).coerceIn(0f, size.width),
+            bottom = size.height,
+        ))
+    }
+}
+
+@Composable
+private fun rememberCappedPageLifecycleOwner(active: Boolean): LifecycleOwner {
+    val parentOwner = LocalLifecycleOwner.current
+    val activeState = rememberUpdatedState(active)
+    val owner = remember(parentOwner) {
+        object : LifecycleOwner {
+            val registry = LifecycleRegistry(this)
+            override val lifecycle: Lifecycle get() = registry
+            fun sync() {
+                if (registry.currentState == Lifecycle.State.DESTROYED) return
+                val parentState = parentOwner.lifecycle.currentState
+                val cap = if (activeState.value) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
+                val target = if (parentState.isAtLeast(cap)) cap else parentState
+                if (target != Lifecycle.State.INITIALIZED && registry.currentState != target) {
+                    registry.currentState = target
+                }
+            }
+        }.also { it.sync() }
+    }
+    if (active) owner.sync()
+    SideEffect { owner.sync() }
+    DisposableEffect(parentOwner, owner) {
+        owner.sync()
+        val observer = LifecycleEventObserver { _, _ -> owner.sync() }
+        parentOwner.lifecycle.addObserver(observer)
+        onDispose {
+            parentOwner.lifecycle.removeObserver(observer)
+            if (owner.registry.currentState.isAtLeast(Lifecycle.State.CREATED)) {
+                owner.registry.currentState = Lifecycle.State.DESTROYED
+            }
+        }
+    }
+    return owner
+}
+
+/** Only place visible pages. Back gestures take precedence over interrupted tab motion. */
 @Composable
 internal fun <T : Any> PageLayers(
     pages: List<T>,
@@ -218,31 +298,43 @@ internal fun <T : Any> PageLayers(
     previous: T? = null,
     preview: BackPreview? = null,
     change: TabChange<T>? = null,
+    inputEnabled: Boolean = true,
     content: @Composable (T) -> Unit,
 ) {
-    val parentActive = LocalPageAnimationsActive.current
+    val parentActive = LocalPageAnimationsActive.current && inputEnabled
     val activeIndex = pages.indexOf(active)
     val previewIndex = if (preview != null && previous != null && previous != active) pages.indexOf(previous) else -1
     val gesture = preview.takeIf { previewIndex >= 0 }
     val switch = change.takeIf { gesture == null }
     val outgoingIndex = if (switch != null) pages.indexOf(switch.outgoing) else -1
+    val trailingIndex = switch?.trailing?.let { pages.indexOf(it.tab) } ?: -1
+    // Source-over fades the lower page twice. Sum the weighted pages on a transparent
+    // layer so their common pixels keep full coverage, without adding the backdrop.
+    val viewport = modifier.graphicsLayer {
+        clip = true
+        compositingStrategy = if (outgoingIndex >= 0) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+    }
     Layout(
-        modifier = if (gesture == null) modifier.clipToBounds() else modifier.clipToBounds().consumePageTouches(),
+        modifier = if (gesture == null) viewport else viewport.consumePageTouches(),
         content = {
             pages.forEach { page ->
                 key(page) {
                     val current = page == active
                     val layer = when {
-                        page == switch?.outgoing -> Modifier.clearAndSetSemantics {}.consumePageTouches()
-                        gesture == null -> Modifier
-                        current -> Modifier.background(G.canvas)
-                        page == previous -> Modifier.clearAndSetSemantics {}.background(G.canvas).drawWithContent {
-                            drawContent()
-                            drawRect(Color.Black, alpha = 0.08f * (1f - gesture.progress.value))
-                        }
+                        page == switch?.outgoing || page == switch?.trailing?.tab || !inputEnabled -> Modifier
+                            .clearAndSetSemantics {}.consumePageTouches().onPreviewKeyEvent { true }
+                        !current -> Modifier.clearAndSetSemantics {}.onPreviewKeyEvent { true }
                         else -> Modifier
                     }
-                    CompositionLocalProvider(LocalPageAnimationsActive provides (parentActive && current)) {
+                    val visibleInTransition = current ||
+                        (gesture != null && page == previous) ||
+                        page == switch?.outgoing ||
+                        page == switch?.trailing?.tab
+                    val pageLifecycleOwner = rememberCappedPageLifecycleOwner(parentActive && visibleInTransition)
+                    CompositionLocalProvider(
+                        LocalPageAnimationsActive provides (parentActive && current),
+                        LocalLifecycleOwner provides pageLifecycleOwner,
+                    ) {
                         Box(layer, propagateMinConstraints = true) { content(page) }
                     }
                 }
@@ -251,23 +343,33 @@ internal fun <T : Any> PageLayers(
     ) { children, constraints ->
         val front = children[activeIndex].measure(constraints)
         val behind = children.getOrNull(if (gesture != null) previewIndex else outgoingIndex)?.measure(constraints)
+        val trailing = children.getOrNull(trailingIndex)?.measure(constraints)
         val travel = (front.width * 0.07f).coerceAtMost(24.dp.toPx())
         layout(front.width, front.height) {
             if (gesture != null && behind != null) {
                 behind.placeWithLayer(0, 0, zIndex = -1f) {
-                    translationX = -gesture.direction * front.width * BackParallax * (1f - gesture.progress.value)
+                    val reveal = BackReveal(front.width, gesture.direction, gesture.progress.value)
+                    translationX = reveal.translationX
+                    shape = reveal
+                    clip = true
                 }
                 front.placeWithLayer(0, 0) {
                     translationX = gesture.direction * front.width * gesture.progress.value
                 }
             } else if (switch != null && behind != null) {
+                trailing?.placeWithLayer(0, 0, zIndex = -2f) {
+                    translationX = travel * switch.trailingOffset
+                    alpha = switch.trailingAlpha
+                }
                 behind.placeWithLayer(0, 0, zIndex = if (switch.outgoingOnTop) 1f else -1f) {
                     translationX = travel * switch.outgoingOffset
-                    alpha = switch.outgoingAlpha
+                    alpha = if (trailing != null) switch.outgoingAlpha else 1f - switch.incomingAlpha
+                    if (trailing != null || switch.outgoingOnTop) blendMode = BlendMode.Plus
                 }
                 front.placeWithLayer(0, 0) {
                     translationX = travel * switch.incomingOffset
                     alpha = switch.incomingAlpha
+                    if (!switch.outgoingOnTop) blendMode = BlendMode.Plus
                 }
             } else {
                 front.place(0, 0)
@@ -276,14 +378,27 @@ internal fun <T : Any> PageLayers(
     }
 }
 
+// Only the outer stack owns the backdrop. A standalone scaffold still paints its own.
+private val LocalStackHasCanvas = staticCompositionLocalOf { false }
+
+@Composable
+internal fun Modifier.subPageCanvas(): Modifier =
+    if (LocalStackHasCanvas.current) this else galiaisCanvasBackground()
+
 @Composable
 internal fun <T : Any> LocalPageStack(
     active: T,
     previous: T?,
     onBack: () -> Unit,
+    depth: Int = if (previous == null) 0 else 1,
     content: @Composable (T) -> Unit,
 ) {
     val preview = rememberBackPreview(active, previous != null && LocalPageAnimationsActive.current, onBack)
-    val pages = if (preview != null && previous != null) listOf(active, previous) else listOf(active)
-    PageLayers(pages, active, Modifier.fillMaxSize(), previous, preview, content = content)
+    val change = rememberTabChange(active, depth, previewing = preview != null, label = "localPage")
+    val behind = if (preview != null) previous else change?.outgoing
+    val pages = if (behind != null && behind != active) listOf(active, behind) else listOf(active)
+    val canvas = Modifier.fillMaxSize().subPageCanvas()
+    CompositionLocalProvider(LocalStackHasCanvas provides true) {
+        PageLayers(pages, active, canvas, previous, preview, change, content = content)
+    }
 }

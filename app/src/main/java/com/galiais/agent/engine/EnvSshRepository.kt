@@ -26,7 +26,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Solbraid 统一环境中心与完整 SSH 套件仓库：
+ * Galiais 统一环境中心与完整 SSH 套件仓库：
  * - 管理全局/项目环境变量（含 Keystore 加密 Secret）、PATH、Shell 别名/启动片段与 Git 全局身份
  * - 管理 SSH 主机簿（自动无损同步 ~/.ssh/config）、多密钥生成/导入、后台隧道与 SFTP 传输
  */
@@ -41,6 +41,7 @@ class EnvSshRepository(
     private val envSyncMutex = Mutex()
     private val sshSyncMutex = Mutex()
     private var syncedEnvironmentPayload: String? = null
+    private val syncedClaudeSecrets = ConcurrentHashMap<String, String>()
 
     private val envConfigFlow = MutableStateFlow(EnvironmentHubConfig.fromJson(settings.envHubConfigJson()))
     val envConfig: StateFlow<EnvironmentHubConfig> = envConfigFlow.asStateFlow()
@@ -98,19 +99,37 @@ class EnvSshRepository(
             runCatching { refreshSshKeys() }
         }
         scope.launch {
-            runtime.hubEvents.collect { packet ->
-                if (packet.optString("method") == "ssh/transferChanged") {
-                    val value = packet.getJSONObject("params").getJSONObject("transfer")
-                    acceptTransfer(SftpTransfer.fromJson(value))
+            runtime.snapshot.collect { snap ->
+                if (!snap.ready) {
+                    syncedClaudeSecrets.clear()
+                    return@collect
                 }
-                if (packet.optString("method") == "ssh/tunnelChanged") {
-                    val params = packet.optJSONObject("params") ?: return@collect
-                    containerTunnelsFlow.value = params.arr("tunnels").objects().mapNotNull {
-                        runCatching { SshActiveTunnel.fromJson(it) }.getOrNull()
+                val channels = connectedClaudeChannels()
+                if (channels.isNotEmpty()) {
+                    val secrets = settings.exportBucketSecretsJson(ENV_SECRET_BUCKET)
+                    val fp = secrets.toString()
+                    if (channels.any { syncedClaudeSecrets[it.id] != fp }) {
+                        syncClaudeSecretsIfNeeded(secrets)
                     }
-                    mergeActiveTunnels()
-                    params.str("error")?.takeIf { it.isNotBlank() }?.let { err ->
-                        onNotify("SSH 隧道已断开：${err.lineSequence().first().take(80)}")
+                }
+            }
+        }
+        scope.launch {
+            runtime.hubEvents.collect { packet ->
+                runCatching {
+                    if (packet.optString("method") == "ssh/transferChanged") {
+                        val value = packet.optJSONObject("params")?.optJSONObject("transfer") ?: return@runCatching
+                        acceptTransfer(SftpTransfer.fromJson(value))
+                    }
+                    if (packet.optString("method") == "ssh/tunnelChanged") {
+                        val params = packet.optJSONObject("params") ?: return@runCatching
+                        containerTunnelsFlow.value = params.arr("tunnels").objects().mapNotNull {
+                            runCatching { SshActiveTunnel.fromJson(it) }.getOrNull()
+                        }
+                        mergeActiveTunnels()
+                        params.str("error")?.takeIf { it.isNotBlank() }?.let { err ->
+                            onNotify("SSH 隧道已断开：${err.lineSequence().first().take(80)}")
+                        }
                     }
                 }
             }
@@ -156,6 +175,7 @@ class EnvSshRepository(
         containerTunnelsFlow.value = emptyList()
         mergeActiveTunnels()
         syncedEnvironmentPayload = null
+        syncedClaudeSecrets.clear()
         nativeTerminals.onLocalRuntimeDisconnected()
         transfersFlow.value = transfersFlow.value.map {
             if (it.active && !transferJobs.containsKey(it.id)) it.copy(phase = "failed", error = "运行环境已断开，请检查文件后重试") else it
@@ -163,6 +183,47 @@ class EnvSshRepository(
     }
 
     // ── 完整环境中心 ─────────────────────────────────────────────────────────
+
+    private fun connectedClaudeChannels(): List<EngineKind> {
+        val info = runtime.snapshot.value.engineInfo ?: return emptyList()
+        val out = mutableListOf<EngineKind>()
+        val keys = info.keys()
+        while (keys.hasNext()) {
+            val id = keys.next()
+            val entry = info.optJSONObject(id) ?: continue
+            if (entry.has("error")) continue
+            val engine = EngineKind.of(id)
+            if (engine.isClaudeFamily) out += engine
+        }
+        return out
+    }
+
+    fun clearSyncedClaudeSecrets(channelId: String) {
+        syncedClaudeSecrets.remove(channelId)
+    }
+
+    fun syncClaudeSecretsForChannel(channelId: String) {
+        syncedClaudeSecrets.remove(channelId)
+        scope.launch {
+            val secrets = settings.exportBucketSecretsJson(ENV_SECRET_BUCKET)
+            syncClaudeSecretsIfNeeded(secrets, force = false)
+        }
+    }
+
+    private suspend fun syncClaudeSecretsIfNeeded(secrets: JSONObject, force: Boolean = false) {
+        val channels = connectedClaudeChannels()
+        if (channels.isEmpty()) return
+        val fingerprint = secrets.toString()
+        for (channel in channels) {
+            if (!force && syncedClaudeSecrets[channel.id] == fingerprint) continue
+            runCatching {
+                runtime.requestObject(channel, "env/syncSecrets", jsonOf("secrets" to secrets))
+                syncedClaudeSecrets[channel.id] = fingerprint
+            }.onFailure { err ->
+                Log.w("GALIAIS", "同步 Claude (${channel.id}) 加密环境变量失败，将在下次启动时重试", err)
+            }
+        }
+    }
 
     private fun commitEnv(transform: (EnvironmentHubConfig) -> EnvironmentHubConfig) {
         val next = transform(envConfigFlow.value)
@@ -177,13 +238,18 @@ class EnvSshRepository(
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         syncingFlow.value = true
         try {
+            val secrets = settings.exportBucketSecretsJson(ENV_SECRET_BUCKET)
             val payload = jsonOf(
                 "config" to envConfigFlow.value.toJson(),
-                "secrets" to settings.exportBucketSecretsJson(ENV_SECRET_BUCKET),
+                "secrets" to secrets,
             )
             val fingerprint = payload.toString()
-            if (!force && fingerprint == syncedEnvironmentPayload) return@withLock jsonOf("ok" to true)
+            if (!force && fingerprint == syncedEnvironmentPayload) {
+                syncClaudeSecretsIfNeeded(secrets, force = false)
+                return@withLock jsonOf("ok" to true)
+            }
             val result = runtime.hubRequest("env/sync", payload, timeoutMs = 15_000)
+            syncClaudeSecretsIfNeeded(secrets, force = force)
             runCatching { onReloadCodexMcp() }.onFailure { Log.w("GALIAIS", "Codex MCP 配置重载失败，环境同步不受影响", it) }
             syncedEnvironmentPayload = fingerprint
             envSyncErrorFlow.value = null
@@ -212,15 +278,78 @@ class EnvSshRepository(
         return runtime.hubRequest("env/effective", jsonOf("cwd" to cwd), timeoutMs = 10_000).getJSONObject("env")
     }
 
-    fun upsertEnvVar(entry: EnvVarEntry, secretPlain: String? = null) {
+    fun upsertEnvVar(entry: EnvVarEntry, secretPlain: String? = null, mirrorKey: String? = null) {
         validateEnvEntry(entry)
         require(envConfigFlow.value.vars.none { it.id != entry.id && it.key == entry.key && it.scope == entry.scope }) { "此范围内已存在同名变量，请编辑原条目" }
+        val cleanMirror = mirrorKey?.trim()?.takeIf { it.isNotEmpty() && it != entry.key }
+        if (cleanMirror != null) {
+            validateEnvEntry(entry.copy(id = "", key = cleanMirror))
+        }
         if (!entry.secret || secretPlain != null) settings.setExtensionSecret(ENV_SECRET_BUCKET, entry.id, secretPlain?.takeIf { entry.secret })
+        val resolvedMirrorSecret = if (cleanMirror != null && entry.secret) {
+            secretPlain ?: settings.extensionSecret(ENV_SECRET_BUCKET, entry.id)
+        } else null
         commitEnv { cfg ->
             val cleaned = if (entry.secret) entry.copy(value = "") else entry
-            cfg.copy(vars = cfg.vars.filterNot { it.id == entry.id } + cleaned)
+            val list = cfg.vars.filterNot { it.id == entry.id }.toMutableList()
+            list += cleaned
+            if (cleanMirror != null) {
+                val existingIdx = list.indexOfFirst { it.key == cleanMirror && it.scope == entry.scope }
+                val mirrorId = if (existingIdx >= 0) list[existingIdx].id else newId().take(10)
+                if (!entry.secret || resolvedMirrorSecret != null) {
+                    settings.setExtensionSecret(ENV_SECRET_BUCKET, mirrorId, resolvedMirrorSecret?.takeIf { entry.secret })
+                }
+                val mirrorEntry = EnvVarEntry(
+                    id = mirrorId,
+                    key = cleanMirror,
+                    value = if (entry.secret) "" else entry.value,
+                    secret = entry.secret,
+                    enabled = entry.enabled,
+                    scope = entry.scope,
+                    note = if (existingIdx >= 0 && list[existingIdx].note.isNotBlank()) list[existingIdx].note else "与 ${entry.key} 联动同步",
+                )
+                if (existingIdx >= 0) list[existingIdx] = mirrorEntry else list += mirrorEntry
+            }
+            cfg.copy(vars = list)
         }
-        onNotify("已保存环境变量：${entry.key}")
+        onNotify(if (cleanMirror != null) "已保存并联动同步：${entry.key} · $cleanMirror" else "已保存环境变量：${entry.key}")
+    }
+
+    fun duplicateEnvVar(source: EnvVarEntry, targetScope: String) {
+        require(targetScope == "global" || targetScope.startsWith("project:/")) { "请选择有效的目标范围" }
+        require(envConfigFlow.value.vars.none { it.key == source.key && it.scope == targetScope }) { "目标范围已存在 ${source.key}" }
+        val newEntryId = newId().take(10)
+        val secretPlain = if (source.secret) settings.extensionSecret(ENV_SECRET_BUCKET, source.id) else null
+        val cloned = source.copy(id = newEntryId, scope = targetScope, value = if (source.secret) "" else source.value)
+        validateEnvEntry(cloned)
+        if (source.secret && secretPlain != null) {
+            settings.setExtensionSecret(ENV_SECRET_BUCKET, newEntryId, secretPlain)
+        }
+        commitEnv { cfg -> cfg.copy(vars = cfg.vars + cloned) }
+        val label = if (targetScope == "global") "全局" else targetScope.removePrefix("project:").substringAfterLast('/')
+        onNotify("已复制 ${source.key} 到「$label」")
+    }
+
+    fun batchSetEnabled(scopeFilter: String, enabled: Boolean): Int {
+        var changed = 0
+        commitEnv { cfg ->
+            cfg.copy(
+                vars = cfg.vars.map { item ->
+                    val matches = when (scopeFilter) {
+                        "all" -> true
+                        "secret" -> item.secret
+                        "disabled" -> !item.enabled
+                        else -> item.scope == scopeFilter
+                    }
+                    if (matches && item.enabled != enabled) {
+                        changed++
+                        item.copy(enabled = enabled)
+                    } else item
+                },
+            )
+        }
+        if (changed > 0) onNotify(if (enabled) "已启用 $changed 条环境变量" else "已停用 $changed 条环境变量")
+        return changed
     }
 
     fun toggleEnvVar(id: String, enabled: Boolean) {
@@ -239,22 +368,66 @@ class EnvSshRepository(
         val pairs = parseDotEnvLines(rawText)
         if (pairs.isEmpty()) return 0
         pairs.forEach { (key, value) -> validateEnvEntry(EnvVarEntry("", key, value, scope = scopeTag)) }
-        val sensitiveRe = Regex("(TOKEN|SECRET|KEY|PASSWORD|PASS|AUTH)", RegexOption.IGNORE_CASE)
-        require(pairs.none { (key, value) -> treatSensitiveAsSecret && sensitiveRe.containsMatchIn(key) && value.length > 8192 }) { "敏感值不能超过 8192 字符" }
+        require(pairs.none { (key, value) -> treatSensitiveAsSecret && isSensitiveEnvKey(key) && value.length > 8192 }) { "敏感值不能超过 8192 字符" }
         commitEnv { cfg ->
             val list = cfg.vars.toMutableList()
             for ((k, v) in pairs) {
                 val existingIdx = list.indexOfFirst { it.key == k && it.scope == scopeTag }
-                val isSecret = treatSensitiveAsSecret && sensitiveRe.containsMatchIn(k)
+                val isSecret = treatSensitiveAsSecret && isSensitiveEnvKey(k)
                 val id = if (existingIdx >= 0) list[existingIdx].id else newId().take(10)
+                val preservedNote = if (existingIdx >= 0) list[existingIdx].note else ""
                 settings.setExtensionSecret(ENV_SECRET_BUCKET, id, v.takeIf { isSecret })
-                val nextEntry = EnvVarEntry(id = id, key = k, value = if (isSecret) "" else v, secret = isSecret, enabled = true, scope = scopeTag)
+                val nextEntry = EnvVarEntry(id = id, key = k, value = if (isSecret) "" else v, secret = isSecret, enabled = true, scope = scopeTag, note = preservedNote)
                 if (existingIdx >= 0) list[existingIdx] = nextEntry else list += nextEntry
             }
             cfg.copy(vars = list)
         }
         onNotify("已导入 ${pairs.size} 条环境变量")
         return pairs.size
+    }
+
+    suspend fun discoverLocalEnvironment(): LocalEnvDiscoveryResult {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val res = runtime.hubRequest("env/discoverLocal", JSONObject(), timeoutMs = 10_000)
+        return LocalEnvDiscoveryResult.fromJson(res)
+    }
+
+    suspend fun importLocalEnvFiles(
+        paths: List<String>,
+        scopeTag: String = "global",
+        treatSensitiveAsSecret: Boolean = true,
+    ): Int {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val res = runtime.hubRequest("env/readLocalForImport", jsonOf("paths" to JSONArray(paths)), timeoutMs = 10_000)
+        val items = res.arr("vars").objects()
+        if (items.isEmpty()) return 0
+        val parsed = items.map { obj ->
+            Triple(
+                obj.getString("key"),
+                obj.optString("value", ""),
+                obj.optString("sourceName", "本机配置"),
+            )
+        }
+        parsed.forEach { (key, value, _) ->
+            validateEnvEntry(EnvVarEntry("", key, value, scope = scopeTag))
+            require(!(treatSensitiveAsSecret && isSensitiveEnvKey(key) && value.length > 8192)) { "敏感值不能超过 8192 字符：$key" }
+        }
+        commitEnv { cfg ->
+            val list = cfg.vars.toMutableList()
+            for ((k, v, src) in parsed) {
+                val existingIdx = list.indexOfFirst { it.key == k && it.scope == scopeTag }
+                val isSecret = treatSensitiveAsSecret && isSensitiveEnvKey(k)
+                val id = if (existingIdx >= 0) list[existingIdx].id else newId().take(10)
+                val note = if (existingIdx >= 0 && list[existingIdx].note.isNotBlank()) list[existingIdx].note else "导入自 $src"
+                settings.setExtensionSecret(ENV_SECRET_BUCKET, id, v.takeIf { isSecret })
+                val nextEntry = EnvVarEntry(id = id, key = k, value = if (isSecret) "" else v, secret = isSecret, enabled = true, scope = scopeTag, note = note)
+                if (existingIdx >= 0) list[existingIdx] = nextEntry else list += nextEntry
+            }
+            cfg.copy(vars = list)
+        }
+        syncEnvironmentNow(force = true)
+        onNotify("已加密导入 ${parsed.size} 条本机环境变量")
+        return parsed.size
     }
 
     fun exportNonSecretDotEnv(scopeFilter: String? = null): String = buildString {
@@ -272,6 +445,9 @@ class EnvSshRepository(
         require(aliases.map { it.name }.distinct().size == aliases.size) { "别名重复" }
         require(shellSnippet.toByteArray(Charsets.UTF_8).size <= 8192 && '\u0000' !in shellSnippet) { "Shell 启动片段无效或超过 8 KB" }
         require(git.autoCrlf in setOf("", "true", "false", "input")) { "core.autocrlf 只能为 true、false 或 input" }
+        require(git.gpgFormat in setOf("", "ssh", "openpgp")) { "gpg.format 只能为 ssh 或 openpgp" }
+        require(git.commitGpgSign in setOf("", "true", "false")) { "commit.gpgsign 只能为 true 或 false" }
+        require(git.signingKey.none { it in "\r\n\u0000" }) { "Git 签名密钥路径包含无效字符" }
         if (runtime.hubAvailable && shellSnippet.isNotBlank()) {
             runtime.hubRequest("env/validateShell", jsonOf("shellSnippet" to shellSnippet), timeoutMs = 10_000)
         }
@@ -292,13 +468,14 @@ class EnvSshRepository(
         }
     }
 
-    suspend fun fetchRuntimeEnvSnapshot(cwd: String? = null): List<RuntimeEnvEntry> {
+    suspend fun fetchRuntimeEnvSnapshotDetailed(cwd: String? = null): RuntimeEnvSnapshotResult {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         val res = runtime.hubRequest("env/snapshot", jsonOf("cwd" to cwd), timeoutMs = 10_000)
-        return res.arr("entries").objects().map {
-            RuntimeEnvEntry(it.getString("key"), it.optString("value", ""), it.optBoolean("masked", false))
-        }
+        return RuntimeEnvSnapshotResult.fromJson(res)
     }
+
+    suspend fun fetchRuntimeEnvSnapshot(cwd: String? = null): List<RuntimeEnvEntry> =
+        fetchRuntimeEnvSnapshotDetailed(cwd).entries
 
     suspend fun readProjectDotEnv(cwd: String): ProjectDotEnvSnapshot {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
@@ -399,7 +576,7 @@ class EnvSshRepository(
         return list
     }
 
-    suspend fun generateSshKey(name: String, type: String = "ed25519", comment: String = "solbraid-mobile", passphrase: String = ""): SshKeyInfo? {
+    suspend fun generateSshKey(name: String, type: String = "ed25519", comment: String = "galiais-mobile", passphrase: String = ""): SshKeyInfo? {
         val key = nativeSsh.generateKey(name, type, comment, passphrase)
         settings.setExtensionSecret(SSH_KEY_SECRET_BUCKET, name, passphrase)
         refreshSshKeys()
@@ -518,13 +695,29 @@ class EnvSshRepository(
 
     private fun resolveLocalTransferFile(path: String): File {
         val clean = path.trim()
+        require(clean.isNotEmpty() && !clean.contains('\u0000')) { "无效的本地传输路径" }
         val mode = settings.state.value.effectiveRuntimeMode.ifBlank { RUNTIME_MODE_ROOT }
         val root = LinuxRuntime(runtime.app, mode).root
+        val rootCanon = root.canonicalFile
         if (clean == root.path || clean.startsWith(root.path + "/")) {
             return com.galiais.agent.engine.fs.LocalFsHelper.resolveGuestPath(root, clean.removePrefix(root.path))
         }
-        if (clean.startsWith("/storage/") || clean.startsWith("/sdcard/") || clean.startsWith(runtime.app.filesDir.absolutePath + "/")) {
-            return File(clean)
+        if (clean.startsWith("/storage/") || clean.startsWith("/sdcard/")) {
+            val sdcardCanon = android.os.Environment.getExternalStorageDirectory().canonicalFile
+            val normalized = clean.replace(Regex("^/sdcard(?=/|$)"), sdcardCanon.path)
+            val cand = File(normalized).canonicalFile
+            require(cand.path == sdcardCanon.path || cand.path.startsWith(sdcardCanon.path + File.separator) || cand.path.startsWith("/storage/")) {
+                "拒绝访问存储目录之外的路径：$path"
+            }
+            return cand
+        }
+        val filesCanon = runtime.app.filesDir.canonicalFile
+        if (clean.startsWith(runtime.app.filesDir.absolutePath + "/") || clean.startsWith(filesCanon.path + "/")) {
+            val cand = File(clean).canonicalFile
+            require(cand.path == rootCanon.path || cand.path.startsWith(rootCanon.path + File.separator)) {
+                "拒绝访问应用私有目录，仅限容器与共享存储：$path"
+            }
+            return cand
         }
         return com.galiais.agent.engine.fs.LocalFsHelper.resolveGuestPath(root, clean)
     }
@@ -533,7 +726,9 @@ class EnvSshRepository(
         nativeSftp.list(host, sshHostsFlow.value, remotePath)
 
     private fun acceptTransfer(transfer: SftpTransfer) {
-        transfersFlow.value = (transfersFlow.value.filterNot { it.id == transfer.id } + transfer).takeLast(20)
+        transfersFlow.value = synchronized(transferJobs) {
+            (transfersFlow.value.filterNot { it.id == transfer.id } + transfer).takeLast(20)
+        }
     }
 
     suspend fun refreshTransfers() {
@@ -561,7 +756,7 @@ class EnvSshRepository(
         )
         acceptTransfer(initial)
         val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
-        val job = scope.launch(Dispatchers.IO) {
+        val job = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 if (direction == "upload") {
                     val srcFile = resolveLocalTransferFile(localPath)
@@ -622,6 +817,7 @@ class EnvSshRepository(
             }
         }
         transferJobs[transferId] = job to cancelFlag
+        job.start()
     }
 
     suspend fun cancelTransfer(id: String) {

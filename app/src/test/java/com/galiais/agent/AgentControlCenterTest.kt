@@ -19,8 +19,8 @@ class AgentControlCenterTest {
                 developerInstructions = "Always answer concisely.",
                 compactPrompt = "Preserve file paths.",
                 planModeInstructions = "Output checklist only.",
-                includeSolbraidArtifactsPrompt = false,
-                solbraidArtifactsPromptOverride = "Custom artifacts template",
+                includeGaliaisArtifactsPrompt = false,
+                galiaisArtifactsPromptOverride = "Custom artifacts template",
                 stripBillingHeader = true,
                 stripXmlBlocks = listOf("identity", "guidelines"),
                 promptPatches = listOf(
@@ -70,7 +70,7 @@ class AgentControlCenterTest {
                     autoCompactOverride = "0.8",
                     cmdOutputPercentage = "35",
                     printTimeoutSec = "600",
-                    overrideUserAgent = "SolbraidCustom",
+                    overrideUserAgent = "GaliaisCustom",
                     autoReview = false,
                     customMetaJson = """{"trace": false}""",
                 ),
@@ -90,7 +90,7 @@ class AgentControlCenterTest {
                 stopSequencesText = "END_MARKER",
                 parallelToolCalls = false,
                 toolChoice = "auto",
-                extraHeadersText = "x-trace-id: solbraid-1",
+                extraHeadersText = "x-trace-id: galiais-1",
                 removeHeadersText = "x-stainless-os",
                 bodyPatchJson = """{"store": false}""",
                 deleteBodyKeysText = "metadata.user_id",
@@ -108,7 +108,7 @@ class AgentControlCenterTest {
         assertTrue(restored.enabled)
         assertEquals("replace", restored.prompt.mode)
         assertEquals("You are a pure minimalist assistant.", restored.prompt.customSystemPrompt)
-        assertFalse(restored.prompt.includeSolbraidArtifactsPrompt)
+        assertFalse(restored.prompt.includeGaliaisArtifactsPrompt)
         assertTrue(restored.prompt.stripBillingHeader)
         assertEquals(listOf("identity", "guidelines"), restored.prompt.stripXmlBlocks)
         assertEquals(1, restored.prompt.promptPatches.size)

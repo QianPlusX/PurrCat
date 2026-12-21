@@ -170,7 +170,7 @@ internal object ArtifactWebViewPool {
         val appCtx = view.context.applicationContext
         onWebViewHidden(view)
         runCatching { (view.parent as? ViewGroup)?.removeView(view) }
-        runCatching { view.removeJavascriptInterface("SolbraidInlineBridge") }
+        runCatching { view.removeJavascriptInterface("GaliaisInlineBridge") }
         runCatching { view.stopLoading() }
         view.webViewClient = ArtifactWebViewClient()
         runCatching { view.loadUrl("about:blank") }

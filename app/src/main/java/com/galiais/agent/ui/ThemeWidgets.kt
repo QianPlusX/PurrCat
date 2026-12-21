@@ -387,7 +387,7 @@ fun ColorSwatch(color: Color?, selected: Boolean, label: String, onClick: () -> 
 
 @Composable
 internal fun CompactColorChoice(color: Color, label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     Box(
         Modifier.size(38.dp).clip(CircleShape)
             .semantics { contentDescription = label }
@@ -882,7 +882,7 @@ fun HexColorDialog(
                                         .padding(horizontal = 7.dp, vertical = 2.dp),
                                 ) {
                                     Text(
-                                        "solbraid self-build",
+                                        "galiais self-build",
                                         style = SolTextRole.CodeBody.style(),
                                         color = effectiveFg,
                                     )

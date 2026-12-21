@@ -32,13 +32,24 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
+      - name: Cache Gradle wrapper and dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'build.gradle.kts', 'app/build.gradle.kts', 'panel/build.gradle.kts', 'sol-core/build.gradle.kts', 'settings.gradle.kts') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
         with:
           packages: 'platforms;android-36 build-tools;36.0.0'
-      - name: Install workspace search and archive tools
+      - name: Install workspace, archive and Linux compiler tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ripgrep zip unzip
+          sudo apt-get install -y --no-install-recommends ripgrep zip unzip gcc gcc-aarch64-linux-gnu
+      - name: Check both plugin sandbox architectures
+        run: node tools/runtime-assets.cjs --check-plugin-guards
       - name: Check changes, rules, Node and Android tests
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -48,6 +59,9 @@ jobs:
           if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
             git cat-file -e "$BASE^{commit}" || git fetch --no-tags origin "$BASE"
             args=(--base "$BASE")
+            if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+              python3 tools/check_commits.py "$BASE" "$GITHUB_SHA"
+            fi
           elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
             args=(--base HEAD^)
           fi

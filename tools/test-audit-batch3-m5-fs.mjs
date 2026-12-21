@@ -18,7 +18,7 @@ test("GB18030 preserves two-byte and both four-byte ranges", () => {
 });
 
 test("invalid edits leave the destination and its directory intact", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "solbraid-codec-"));
+  const dir = await mkdtemp(path.join(tmpdir(), "galiais-codec-"));
   try {
     const file = path.join(dir, "doc");
     const original = Buffer.from([0x81, 0x30, 0x81, 0x30]);

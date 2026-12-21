@@ -37,6 +37,52 @@ const RELEASE_DIR = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?-[a-f0-9]{8}$/;
 const CLAUDE_DOWNLOADS = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
 const AGY_DOWNLOADS = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/";
 const BIN_NAMES = {codex: "codex", claude: "claude", antigravity: "agy"};
+const CODEX_RELEASES = "https://github.com/openai/codex/releases";
+const CODEX_TAG = /^rust-v(\d+\.\d+\.\d+)$/;
+
+// The public release page and its asset list remain available when the REST
+// quota is exhausted. Only read a digest from the same row as its download.
+async function codexReleasePage(textAt) {
+  const page = await textAt(CODEX_RELEASES + "/latest");
+  const fragments = [...page.matchAll(/<include-fragment\b[^>]*\ssrc="https:\/\/github\.com\/openai\/codex\/releases\/expanded_assets\/(rust-v\d+\.\d+\.\d+)"/g)];
+  if (fragments.length !== 1) throw new Error("无法确认 Codex 正式版");
+  const tag = fragments[0][1];
+  const html = await textAt(CODEX_RELEASES + "/expanded_assets/" + tag);
+  const prefix = "/openai/codex/releases/download/" + tag + "/";
+  const assets = [];
+  for (const row of html.split(/<li\b/).slice(1)) {
+    const end = row.indexOf("</li>");
+    if (end < 0) continue;
+    const item = row.slice(0, end);
+    const links = [...item.matchAll(/<a\b[^>]*\shref="([^"]+)"/g)];
+    if (links.length !== 1 || !links[0][1].startsWith(prefix)) continue;
+    const digests = [...item.matchAll(/>\s*(sha256:[a-f0-9]{64})\s*</g)];
+    const href = links[0][1];
+    assets.push({name: href.slice(prefix.length), browser_download_url: "https://github.com" + href,
+      digest: digests.length === 1 ? digests[0][1] : null});
+  }
+  return {tag_name: tag, assets};
+}
+
+function codexRelease(release, arch) {
+  const tag = release?.tag_name;
+  const version = typeof tag === "string" && CODEX_TAG.exec(tag)?.[1];
+  if (!version || release.draft || release.prerelease || !Array.isArray(release.assets)) {
+    throw new Error("Codex 正式版信息无效");
+  }
+  const files = ["codex", "codex-code-mode-host"].map(name => {
+    const assetName = name + "-" + arch + "-unknown-linux-musl.tar.gz";
+    const url = CODEX_RELEASES + "/download/" + tag + "/" + assetName;
+    const matches = release.assets.filter(item => item?.name === assetName);
+    const asset = matches[0];
+    if (matches.length !== 1 || asset.browser_download_url !== url ||
+        typeof asset.digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) {
+      throw new Error("无法校验 Codex " + version + " 的" + (name === "codex" ? "主程序" : "代码模式组件"));
+    }
+    return {name, url, digest: asset.digest.slice(7), algorithm: "sha256", archive: true, size: asset.size};
+  });
+  return {id: "codex", version, files, sourceUrl: CODEX_RELEASES + "/tag/" + tag};
+}
 
 function assertId(id) { if (!IDS.includes(id)) throw new Error("未知 CLI"); return id; }
 export function bundledCliInstallation(id) {
@@ -230,11 +276,14 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
   }
   function curlArgs() { return ["--fail", "--silent", "--show-error", "--location", "--connect-timeout", "15", ...(getNetwork().preferIpv4 ? ["--ipv4"] : [])]; }
   async function textAt(url, extraHeaders = []) {
+    if (closed) throw new Error("运行环境正在关闭");
     if (!url.startsWith("https://")) throw new Error("更新元数据必须使用 HTTPS");
     const curlBin = await resolveToolBinary(CURL_CANDIDATES);
     if (curlBin) {
       const hdrArgs = extraHeaders.flatMap(h => ["-H", h]);
-      return (await run(curlBin, [...curlArgs(), ...hdrArgs, "--proto", "=https", "--proto-redir", "=https", "--max-time", "25", "--max-filesize", "4194304", url], {env: environment()})).stdout.trim();
+      return (await run(curlBin, ["-q", ...curlArgs(), "--user-agent", "PurrCat-CLI-Updater/1.0", ...hdrArgs,
+        "--proto", "=https", "--proto-redir", "=https", "--max-time", "25", "--max-filesize", "4194304", url],
+      {env: environment()})).stdout.trim();
     }
     const headers = {"User-Agent": "PurrCat-CLI-Updater/1.0"};
     for (const h of extraHeaders) {
@@ -285,17 +334,19 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     const arm = process.arch === "arm64";
     if (!arm && process.arch !== "x64") throw new Error("当前架构不受支持");
     if (id === "codex") {
-      const release = await jsonAt("https://api.github.com/repos/openai/codex/releases/latest");
-      const version = String(release.tag_name || "").replace(/^rust-v/, "");
-      if (!VERSION.test(version)) throw new Error("Codex 发布版本无效");
-      const target = arm ? "aarch64" : "x86_64";
-      const files = ["codex", "codex-code-mode-host"].map(name => {
-        const assetName = name + "-" + target + "-unknown-linux-musl.tar.gz";
-        const asset = release.assets?.find(item => item.name === assetName);
-        if (!asset || !/^sha256:[a-f0-9]{64}$/.test(asset.digest || "") || !asset.browser_download_url?.startsWith("https://github.com/openai/codex/releases/download/")) throw new Error("Codex 发布缺少经过校验的 " + name);
-        return {name, url: asset.browser_download_url, digest: asset.digest.slice(7), algorithm: "sha256", archive: true, size: asset.size};
-      });
-      return {id, version, files, sourceUrl: release.html_url};
+      let release;
+      try {
+        release = await jsonAt("https://api.github.com/repos/openai/codex/releases/latest");
+      } catch (apiError) {
+        if (closed) throw apiError;
+        try {
+          release = await codexReleasePage(textAt);
+        } catch (error) {
+          if (closed) throw error;
+          throw new Error("无法从 GitHub 获取 Codex 版本，请稍后重试或检查代理设置", {cause: error});
+        }
+      }
+      return codexRelease(release, arm ? "aarch64" : "x86_64");
     }
     if (id === "claude") {
       const platform = arm ? "linux-arm64" : "linux-x64";
@@ -422,7 +473,8 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       const pinned = !statuses.get(id)?.installedVersion && recommendedCliRelease(id);
       if (pinned) candidates.set(id, {...pinned, pinned: true});
       else candidates.delete(id);
-      return publish(id, {phase: "failed", error: redactNetworkText(error.message), latestVersion: pinned?.version ?? null, updateAvailable: Boolean(pinned)});
+      return publish(id, {phase: "failed", error: redactNetworkText(error.message), latestVersion: pinned?.version ?? null,
+        updateAvailable: Boolean(pinned), checkedAt: null, sourceUrl: pinned?.sourceUrl ?? null, totalBytes: null, detail: null});
     }
   }
   async function check({agentId} = {}) {

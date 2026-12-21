@@ -5,7 +5,14 @@ import com.galiais.agent.engine.mergeCodexSearchMetadata
 import com.galiais.agent.engine.claudeToolResultText
 import com.galiais.agent.engine.buildCodexGuardianAssessmentEvent
 import com.galiais.agent.engine.extractClaudeCacheWrite1h
+import com.galiais.agent.engine.formatClaudePermissionDenials
+import com.galiais.agent.engine.formatClaudeResultNotice
 import com.galiais.agent.engine.formatClaudeStartupFailure
+import com.galiais.agent.engine.formatClaudeTaskTypePrefix
+import com.galiais.agent.engine.formatClaudeTerminalReason
+import com.galiais.agent.engine.formatCodexPlanType
+import com.galiais.agent.engine.formatCodexTurnError
+import com.galiais.agent.engine.inferModelContextWindow
 import com.galiais.agent.engine.isClaudeMissingConversation
 import com.galiais.agent.engine.claudeAuthRetryStatus
 import com.galiais.agent.engine.isClaudeExternalAuth
@@ -33,6 +40,7 @@ import com.galiais.agent.engine.hubSessionNeedsReloadOnReconnect
 import com.galiais.agent.engine.isToggleableCodexFeatureName
 import com.galiais.agent.engine.parseAntigravityUsageWindows
 import com.galiais.agent.engine.parseClaudeRateLimitWindows
+import com.galiais.agent.engine.parseCodexAccountSessionState
 import com.galiais.agent.engine.parseCodexAccountSessions
 import com.galiais.agent.engine.parseCodexBackgroundTerminals
 import com.galiais.agent.engine.parseCodexDiagnosticsMetrics
@@ -601,5 +609,172 @@ class AgentProtocolAdaptationTest {
         val (quotas, version) = com.galiais.agent.ui.readUsageQuotaCacheForTest()
         assertNull(quotas)
         assertEquals(-1L, version)
+    }
+
+    @Test
+    fun codex0179AccountSessionsErrorsPlansFeaturesAndReserveContext() {
+        val snap = parseCodexAccountSessionState(
+            JSONObject()
+                .put("activeSessionId", "s1")
+                .put("supportsChatgptAccountSwitching", true)
+                .put(
+                    "sessions",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("sessionId", "s1")
+                            .put("email", "ops@example.com")
+                            .put("selectedWorkspaceAccountId", "ws-active")
+                            .put(
+                                "workspaces",
+                                JSONArray()
+                                    .put(
+                                        JSONObject()
+                                            .put("accountId", "ws-active")
+                                            .put("name", "GovCloud")
+                                            .put("canAccessWithSession", true)
+                                            .put("isDeactivated", false)
+                                            .put("isFedrampCompliantWorkspace", true),
+                                    )
+                                    .put(
+                                        JSONObject()
+                                            .put("accountId", "ws-old")
+                                            .put("name", "Archive")
+                                            .put("canAccessWithSession", false)
+                                            .put("isDeactivated", true)
+                                            .put("isFedrampCompliantWorkspace", false),
+                                    ),
+                            ),
+                    ),
+                ),
+        )
+        assertTrue(snap.supportsChatgptAccountSwitching)
+        assertEquals(2, snap.sessions.size)
+        assertTrue(snap.sessions[0].active)
+        assertEquals(true, snap.sessions[0].canAccessWithSession)
+        assertTrue(snap.sessions[0].isFedrampCompliantWorkspace)
+        assertFalse(snap.sessions[0].isDeactivated)
+        assertTrue(snap.sessions[1].isDeactivated)
+        assertEquals(false, snap.sessions[1].canAccessWithSession)
+
+        assertEquals("FinServ", formatCodexPlanType("finserv"))
+        assertEquals("Healthcare Consumption", formatCodexPlanType("hc_consumption"))
+        assertEquals("Legal", formatCodexPlanType("law"))
+        assertEquals("Pro Max", formatCodexPlanType("promax"))
+
+        val gwErr = formatCodexTurnError(
+            JSONObject().put("codexErrorInfo", "gatewaySpendLimitExceeded").put("additionalDetails", "monthly cap"),
+            "Budget reached",
+        )
+        assertTrue(gwErr.contains("网关消费上限已触顶"))
+        assertTrue(gwErr.contains("gatewaySpendLimitExceeded"))
+        assertTrue(gwErr.contains("monthly cap"))
+
+        val httpObjErr = formatCodexTurnError(
+            JSONObject().put("codexErrorInfo", JSONObject().put("httpConnectionFailed", JSONObject().put("httpStatusCode", 502))),
+            "upstream down",
+        )
+        assertTrue(httpObjErr.contains("HTTP 连接失败"))
+        assertTrue(httpObjErr.contains("HTTP 502"))
+        val otherErr = formatCodexTurnError(JSONObject().put("codexErrorInfo", "other"), "plain failure")
+        assertFalse(otherErr.contains("[other]"))
+
+        // P1-1 & P2-1: supportsChatgptAccountSwitching defaults to false; multi-workspace with null selectedWorkspaceAccountId is not all active
+        val defaultSnap = parseCodexAccountSessionState(
+            JSONObject()
+                .put("activeSessionId", "s1")
+                .put(
+                    "sessions",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("sessionId", "s1")
+                            .put(
+                                "workspaces",
+                                JSONArray()
+                                    .put(JSONObject().put("accountId", "ws-1").put("name", "W1"))
+                                    .put(JSONObject().put("accountId", "ws-2").put("name", "W2")),
+                            ),
+                    ),
+                ),
+        )
+        assertFalse(defaultSnap.supportsChatgptAccountSwitching)
+        assertTrue(defaultSnap.sessions.none { it.active })
+
+        assertFalse(isToggleableCodexFeatureName("defer_environment_context"))
+        val feats = parseCodexExperimentalFeatures(
+            JSONArray()
+                .put(JSONObject().put("name", "external_agent_memory_import").put("stage", "stable").put("enabled", true))
+                .put(JSONObject().put("name", "prefer_search_mcp").put("stage", "underDevelopment").put("enabled", false))
+                .put(JSONObject().put("name", "defer_environment_context").put("stage", "stable").put("enabled", false)),
+        )
+        assertEquals(listOf("external_agent_memory_import", "prefer_search_mcp"), feats.map { it.name })
+        assertEquals(272_000L, inferModelContextWindow("gpt-reserve"))
+    }
+
+    @Test
+    fun claudeSdk03346TerminalReasonsPermissionDenialsTaskTypesAndHooks() {
+        assertNull(formatClaudeTerminalReason("completed"))
+        assertTrue(formatClaudeTerminalReason("five_hour_line_reached")!!.contains("5 小时"))
+        assertTrue(formatClaudeTerminalReason("rapid_refill_breaker")!!.contains("熔断"))
+        assertTrue(formatClaudeTerminalReason("budget_exhausted")!!.contains("预算"))
+        assertTrue(formatClaudeTerminalReason("tool_deferred_unavailable")!!.contains("延迟工具"))
+
+        val denials = JSONArray().put(
+            JSONObject().put("tool_name", "Bash").put("tool_use_id", "tu-1").put("auto_mode_unchecked", "no_verdict"),
+        )
+        val denialText = formatClaudePermissionDenials(denials)
+        assertNotNull(denialText)
+        assertTrue(denialText!!.contains("Bash"))
+        assertTrue(denialText.contains("自动审批未得出明确判定"))
+
+        assertEquals("后台命令", formatClaudeTaskTypePrefix("local_bash"))
+        assertEquals("记忆整理任务", formatClaudeTaskTypePrefix("dream"))
+        assertEquals("MCP 监听任务", formatClaudeTaskTypePrefix("monitor_mcp"))
+
+        val nonErrStop = formatClaudeResultNotice(
+            JSONObject().put("terminal_reason", "five_hour_line_reached").put("permission_denials", denials),
+            failed = false,
+            detail = "",
+            startupFailure = null,
+            retryCount = 0,
+            formatNetworkReason = { it },
+        )
+        assertNotNull(nonErrStop)
+        assertTrue(nonErrStop!!.second)
+        assertTrue(nonErrStop.first.contains("5 小时"))
+        assertTrue(nonErrStop.first.contains("Bash"))
+
+        // P2-4: normal completed turn with ordinary permission_denials must not spam a trailing notice
+        val normalDenial = JSONArray().put(JSONObject().put("tool_name", "Bash").put("tool_use_id", "tu-2"))
+        assertNull(
+            formatClaudeResultNotice(
+                JSONObject().put("terminal_reason", "completed").put("permission_denials", normalDenial),
+                failed = false,
+                detail = "",
+                startupFailure = null,
+                retryCount = 0,
+                formatNetworkReason = { it },
+            ),
+        )
+        // P1-4: failed result with blank detail + auto_mode_unchecked formats concise interception notice
+        val autoUncheckedFail = formatClaudeResultNotice(
+            JSONObject().put("subtype", "success").put("is_error", true).put("permission_denials", denials),
+            failed = true,
+            detail = "",
+            startupFailure = null,
+            retryCount = 0,
+            formatNetworkReason = { it },
+        )
+        assertNotNull(autoUncheckedFail)
+        assertTrue(autoUncheckedFail!!.second)
+        assertTrue(autoUncheckedFail.first.contains("自动审批拦截"))
+        assertTrue(autoUncheckedFail.first.contains("Bash"))
+
+        val hookEvents = com.galiais.agent.ui.HOOK_EVENT_SPECS.map { it.first }.toSet()
+        assertTrue("Interrupt" in hookEvents)
+        assertTrue("PreSkillShellCommand" in hookEvents)
+        assertEquals(setOf("claude"), com.galiais.agent.ui.HOOK_EVENT_TARGETS["PreSkillShellCommand"])
+        assertEquals(setOf("codex", "claude"), com.galiais.agent.ui.HOOK_EVENT_TARGETS["Interrupt"])
+        assertFalse(com.galiais.agent.ui.builtInSlashCommands(com.galiais.agent.engine.EngineKind.of("antigravity")).any { it.name == "browser" })
+        assertTrue(com.galiais.agent.ui.builtInSlashCommands(com.galiais.agent.engine.EngineKind.CODEX).any { it.name == "browser" })
     }
 }

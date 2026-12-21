@@ -11,7 +11,7 @@ const run = (...args) => JSON.parse(execFileSync(process.execPath, [script, ...a
 const header = 'intendedVsyncNs\ttotalNs\tdeadlineNs\tstartHz\tlostReports'
 
 function fixture(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'solbraid-frames-'))
+  const dir = mkdtempSync(join(tmpdir(), 'galiais-frames-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return (name, ...lines) => {
     const file = join(dir, name)

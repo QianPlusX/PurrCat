@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.rememberSolClipboard
+
 import com.galiais.agent.ui.ds.SolTextRole
 import com.galiais.agent.ui.ds.SolCopyAction
 import android.content.ClipData
@@ -91,6 +93,7 @@ import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.HostPluginUiSlot
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.PlanStep
+import com.galiais.agent.engine.PREVIOUS_NAMESPACE
 import com.galiais.agent.engine.PlanStepDisplayState
 import com.galiais.agent.engine.displayState
 import com.galiais.agent.engine.normalizePlanStepStatus
@@ -154,7 +157,7 @@ private fun TimelineNoticeCard(item: TimelineItem.Notice) {
     }
     if (item.error) {
         val clipboard = LocalClipboard.current
-        val haptics = rememberSolbraidHaptics()
+        val haptics = rememberGaliaisHaptics()
         val scope = rememberCoroutineScope()
         var copied by remember(item.id, displayText) { mutableStateOf(false) }
         LaunchedEffect(copied) { if (copied) { delay(1400); copied = false } }
@@ -248,17 +251,12 @@ internal fun UserMessageBubble(
     isEditing: Boolean = false,
 ) {
     val clipboard = LocalClipboard.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val scope = rememberCoroutineScope()
+    val cleanUserText = remember(item.text) { com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(item.text) }
     var showActions by remember(item.id) { mutableStateOf(false) }
     var copied by remember(item.id) { mutableStateOf(false) }
-    val copyMessage: () -> Unit = {
-        haptics.confirm()
-        scope.launch {
-            clipboard.setClipEntry(ClipData.newPlainText("user", item.text).toClipEntry())
-            copied = true
-        }
-    }
+    val copyMessage: () -> Unit = { haptics.confirm(); scope.launch { clipboard.setClipEntry(ClipData.newPlainText("user", cleanUserText).toClipEntry()); copied = true } }
     LaunchedEffect(copied) { if (copied) { delay(1400); copied = false } }
 
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
@@ -287,7 +285,7 @@ internal fun UserMessageBubble(
                             showActions = !showActions
                             true
                         })
-                        if (item.text.isNotBlank()) add(CustomAccessibilityAction("复制消息") {
+                        if (cleanUserText.isNotBlank()) add(CustomAccessibilityAction("复制消息") {
                             copyMessage()
                             true
                         })
@@ -336,10 +334,13 @@ internal fun UserMessageBubble(
                 if (item.images.isNotEmpty() || item.imageCount > 0) {
                     MessageImages(item.images, item.imageCount, onLongClick = { showActions = !showActions })
                 }
-                if (item.text.isNotEmpty()) {
-                    val sessionRefs = remember(item.text) { ConversationKey.extractSessionLinks(item.text) }
-                    val displayText = remember(item.text, sessionRefs) {
-                        if (sessionRefs.isEmpty()) item.text else ConversationKey.stripSessionLinksForDisplay(item.text)
+                if (item.documents.isNotEmpty()) {
+                    MessageDocumentChips(item.id, item.documents, onLongClick = { showActions = !showActions })
+                }
+                if (cleanUserText.isNotEmpty() && !shouldHideLegacyDocumentPlaceholder(cleanUserText, item.documents)) {
+                    val sessionRefs = remember(cleanUserText) { ConversationKey.extractSessionLinks(cleanUserText) }
+                    val displayText = remember(cleanUserText, sessionRefs) {
+                        if (sessionRefs.isEmpty()) cleanUserText else ConversationKey.stripSessionLinksForDisplay(cleanUserText)
                     }
                     if (displayText.isNotEmpty()) {
                         val prefs = RPrefs
@@ -447,7 +448,7 @@ internal fun UserMessageBubble(
                         Text("重试", style = SolTheme.typography.labelSmall, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                     }
                 }
-                if (item.text.isNotBlank()) {
+                if (cleanUserText.isNotBlank()) {
                     Row(
                         modifier = Modifier.clip(D.shape(7.dp)).clickable(role = Role.Button, onClick = copyMessage)
                             .padding(horizontal = 7.dp, vertical = 5.dp),
@@ -458,11 +459,11 @@ internal fun UserMessageBubble(
                         Text(if (copied) "已复制" else "复制", style = SolTheme.typography.labelSmall, color = if (copied) G.success else G.inkSubtle, maxLines = 1, softWrap = false)
                     }
                 }
-                if (onQuote != null && item.text.isNotBlank()) {
+                if (onQuote != null && cleanUserText.isNotBlank()) {
                     Row(
                         modifier = Modifier.clip(D.shape(7.dp)).clickable {
                             haptics.clockTick()
-                            val snippet = item.text.lineSequence().firstOrNull { it.isNotBlank() }?.take(120) ?: item.text.take(120)
+                            val snippet = cleanUserText.lineSequence().firstOrNull { it.isNotBlank() }?.take(120) ?: cleanUserText.take(120)
                             onQuote("> $snippet\n\n")
                             showActions = false
                         }.padding(horizontal = 7.dp, vertical = 5.dp),
@@ -623,19 +624,24 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
     } else emptyList()
     var showRaw by rememberSaveable(item.id) { mutableStateOf(false) }
     if (!images.isNullOrEmpty()) {
-        MessageImages(images, images.size, reserveSpace = true)
+        ViewedImagesGalleryStrip(images = images, live = item.status == ItemStatus.RUNNING)
         CompactActionButton(if (showRaw) "收起详情" else "查看参数与结果", onClick = { showRaw = !showRaw })
         if (!showRaw) return
     } else if (images == null) {
         if (kind == ToolCallKind.IMAGE) {
-            Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) {
-                Text("正在加载图片…", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            Box(Modifier.fillMaxWidth().height(80.dp), contentAlignment = Alignment.CenterStart) {
+                com.galiais.agent.ui.ds.SolSkeleton(
+                    modifier = Modifier.size(width = 112.dp, height = 80.dp),
+                    shape = D.shape(10.dp),
+                )
             }
         }
         return
     }
     val input = item.input.takeUnless { it.isBlank() || it.trim() in setOf("{}", "null") }
     val output = item.result?.takeIf { it.isNotBlank() }
+    val script = remember(item.name, item.input, item.kind) { orchestrationScript(item.name, item.input, item.kind) }
+    val childCalls = remember(item.result) { orchestrationChildCalls(item.result) }
     var viewingInput by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
     var inputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
     var outputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
@@ -654,6 +660,9 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
     val inputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, input) {
         input?.let { buildTruncationNotice(it, 12_000) }
     }
+    val scriptNotice by rememberRetainedBackgroundValue<String?>(null, item.id, script?.code) {
+        script?.code?.let { buildTruncationNotice(it, 12_000) }
+    }
     val outputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, output) {
         output?.let { buildTruncationNotice(it, 24_000) }
     }
@@ -664,7 +673,41 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
             if (hits.isNotEmpty()) GrepHitsVisualCard(hits)
             if (entries.isNotEmpty() && hits.isEmpty()) DirectoryTreeVisualCard(entries)
         }
-        if (input != null) {
+        if (script != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("编排脚本", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                TagPill(script.language, fg = G.accent, bg = G.accentContainer)
+            }
+            Box(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()).testTag("tool-input-${item.id}")) {
+                CodeBlock(
+                    script.code.take(12_000), script.language,
+                    copyText = script.code,
+                    truncationNotice = scriptNotice,
+                    onViewFull = { viewingInput = true },
+                )
+            }
+            if (childCalls.isNotEmpty()) {
+                Text("子工具调用（${childCalls.size}）", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                childCalls.forEach { child ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TagPill(
+                            child.status.ifBlank { "completed" },
+                            fg = when (child.status.lowercase()) {
+                                "failed", "error" -> G.danger
+                                "running", "pending", "in_progress" -> G.warning
+                                else -> G.success
+                            },
+                            bg = when (child.status.lowercase()) {
+                                "failed", "error" -> G.dangerTint
+                                "running", "pending", "in_progress" -> G.warningTint
+                                else -> G.successTint
+                            },
+                        )
+                        Text(child.name, style = SolTheme.typography.labelSmall, fontFamily = Mono, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        } else if (input != null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("参数", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                 if (inputIsJson) {
@@ -710,7 +753,7 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
         }
     }
     val fullText = when (viewingInput) {
-        true -> input
+        true -> script?.code ?: input
         false -> output
         null -> null
     }
@@ -731,10 +774,12 @@ internal fun ToolFullTextViewerDialog(title: String, text: String, onDismiss: ()
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
     val lineCount by rememberRetainedBackgroundValue<Int?>(null, title, text) { text.count { it == '\n' } + 1 }
     val content = remember(text) { AnnotatedString(text) }
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(G.canvas)
         Surface(modifier = Modifier.fillMaxSize(), color = G.canvas) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -772,6 +817,7 @@ internal fun ToolFullTextViewerDialog(title: String, text: String, onDismiss: ()
                 }
             }
         }
+        }
     }
 }
 
@@ -791,6 +837,7 @@ internal enum class ToolCallKind {
     IMAGE,
     MOBILE,
     MCP,
+    ORCHESTRATION,
     GENERIC,
 }
 
@@ -800,6 +847,7 @@ internal data class ToolCallMeta(
     val accent: String,
     val kind: ToolCallKind = ToolCallKind.GENERIC,
     val imagePath: String? = null,
+    val runningLabel: String? = null,
 ) {
     fun icon(): ImageVector = toolKindIcon(kind)
 
@@ -832,6 +880,7 @@ internal fun toolKindIcon(kind: ToolCallKind): ImageVector = when (kind) {
     ToolCallKind.IMAGE -> GaliaisIcons.Image
     ToolCallKind.MOBILE -> GaliaisIcons.Smartphone
     ToolCallKind.MCP -> GaliaisIcons.Plug
+    ToolCallKind.ORCHESTRATION -> GaliaisIcons.Code
     ToolCallKind.GENERIC -> GaliaisIcons.Wrench
 }
 
@@ -888,21 +937,40 @@ private fun formatMcpToolLabel(cleanName: String): String {
     return body
         .replace("__", " · ")
         .replace("/", " · ")
-        .replace("solbraid_plugin_ctl_solbraid_", "solbraid · ")
-        .replace("solbraid_plugin_ctl_", "solbraid · ")
+        .replace("galiais_plugin_ctl_galiais_", "galiais · ")
+        .replace("galiais_plugin_ctl_", "galiais · ")
         .ifBlank { cleanName }
 }
+
+// Presentation only. Tool dispatch uses exact names and keeps the original engine identity.
+internal fun controlToolLeaf(name: String): String {
+    val leaf = name.lowercase().substringAfterLast("__").substringAfterLast('/').substringAfterLast('.')
+    return if (leaf.startsWith("${PREVIOUS_NAMESPACE}_")) "galiais" + leaf.removePrefix(PREVIOUS_NAMESPACE) else leaf
+}
+
+private val controlWord = Regex("[A-Z]")
 
 internal fun describeToolCall(rawName: String, input: String, kindHint: String? = null): ToolCallMeta {
     val name = rawName.trim()
     val cleanName = name.replace(TOOL_RUN_PREFIX_RE, "").trim().ifBlank { name }
-    val lower = cleanName.lowercase()
+    val envelope = toolJson(input) as? JSONObject
+    val leaf = controlToolLeaf(cleanName)
+    val control = leaf == "galiais_ctl"
+    val action = if (control) envelope?.optString("action")?.trim().orEmpty() else ""
+    val lower = when {
+        control -> "galiais_" + controlWord.replace(action.take(80)) { "_" + it.value.lowercase() }
+        leaf.startsWith("galiais_") -> leaf
+        else -> cleanName.lowercase()
+    }
     val kindLower = kindHint?.trim()?.lowercase().orEmpty()
-    val obj = toolJson(input) as? JSONObject
+    val obj = if (control) envelope?.optJSONObject("params") else envelope
     fun str(vararg keys: String): String? = keys.firstNotNullOfOrNull { k ->
         obj?.optString(k)?.takeIf { it.isNotBlank() }
     }
     val plainFallback = input.take(256).trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && !it.startsWith("[") }?.lineSequence()?.firstOrNull()?.take(80)
+    orchestrationScript(cleanName, input, kindHint)?.let { script ->
+        return ToolCallMeta("工具编排", script.summary, "accent", ToolCallKind.ORCHESTRATION)
+    }
     val strippedSubject = cleanName.replace(TOOL_ACTION_PREFIX_RE, "").trim().ifBlank { cleanName }
     fun pathSummary(): String {
         val fromInput = str("file_path", "path", "Path", "TargetFile", "file", "target_file", "notebook_path")
@@ -911,57 +979,134 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         return plainFallback ?: cleanName
     }
     fun imagePath() = str("path", "file_path", "imagePath", "image_path", "filePath", "Path", "TargetFile")
-    // Solbraid 统一安全文件工具（即使通过 MCP 通道暴露，在时间线中也按原生文件工具呈现，绝不误标成生硬的「MCP」）
+    // Galiais 统一安全文件工具（即使通过 MCP 通道暴露，在时间线中也按原生文件工具呈现，绝不误标成生硬的「MCP」）
     when {
-        lower.endsWith("solbraid_file_read") ->
+        lower.endsWith("galiais_file_read") ->
             return ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE, imagePath())
-        lower.endsWith("solbraid_file_edit") ->
+        lower.endsWith("galiais_file_edit") ->
             return ToolCallMeta("编辑文件", pathSummary(), "codex", ToolCallKind.EDIT_FILE)
-        lower.endsWith("solbraid_file_create") ->
+        lower.endsWith("galiais_file_create") ->
             return ToolCallMeta("创建文件", pathSummary(), "codex", ToolCallKind.EDIT_FILE)
-        lower.endsWith("solbraid_file_search") ->
+        lower.endsWith("galiais_file_search") ->
             return ToolCallMeta("搜索文件", str("query", "pattern") ?: pathSummary(), "accent", ToolCallKind.SEARCH_CODE)
-        lower.endsWith("solbraid_file_revert") ->
+        lower.endsWith("galiais_file_revert") ->
             return ToolCallMeta("撤回文件", pathSummary(), "warning", ToolCallKind.EDIT_FILE)
-        // Solbraid 双模式 Mobile-Use 手机操控工具：按原生手机操控卡片呈现，不误标成「MCP」
-        lower.endsWith("solbraid_mobile_status") ->
-            return ToolCallMeta("手机状态", "查询 Mobile-Use 驱动状态", "accent", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_screenshot") ->
+        // Galiais 双模式 Mobile-Use 手机操控工具：按原生手机操控卡片呈现，不误标成「MCP」
+        lower.endsWith("galiais_mobile_status") ->
+            return ToolCallMeta("手机状态", "检查驱动与 Android 命令权限", "accent", ToolCallKind.MOBILE, runningLabel = "正在检查手机权限")
+        lower.endsWith("galiais_mobile_observe") ->
+            return ToolCallMeta("感知界面", "读取前台与界面结构", "accent", ToolCallKind.MOBILE)
+        lower.endsWith("galiais_mobile_batch") -> {
+            val count = obj?.optJSONArray("steps")?.length() ?: 0
+            return ToolCallMeta("批量操作", if (count > 0) "执行 $count 步" else "批量步骤", "codex", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_screenshot") ->
             return ToolCallMeta("手机截屏", "捕获当前手机画面", "claude", ToolCallKind.IMAGE)
-        lower.endsWith("solbraid_mobile_ui_tree") ->
+        lower.endsWith("galiais_mobile_ui_tree") ->
             return ToolCallMeta("读取界面", str("query") ?: "解析当前 UI 节点树", "accent", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_tap") -> {
+        lower.endsWith("galiais_mobile_tap") -> {
             val target = str("text", "contentDesc", "resourceId")
                 ?: if (obj?.has("x") == true && obj.has("y")) "x ${obj.optInt("x")} · y ${obj.optInt("y")}" else "屏幕坐标"
             return ToolCallMeta(if (obj?.optBoolean("longPress") == true) "长按屏幕" else "点击屏幕", target, "codex", ToolCallKind.MOBILE)
         }
-        lower.endsWith("solbraid_mobile_swipe") ->
+        lower.endsWith("galiais_mobile_swipe") ->
             return ToolCallMeta("滑动屏幕", str("direction") ?: "手势滑动", "codex", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_type") ->
+        lower.endsWith("galiais_mobile_type") ->
             return ToolCallMeta("输入文本", str("text")?.take(48) ?: "输入文字", "codex", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_key") ->
+        lower.endsWith("galiais_mobile_key") ->
             return ToolCallMeta("系统按键", str("key") ?: "按键事件", "codex", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_app") -> {
+        lower.endsWith("galiais_mobile_app") -> {
             val op = str("operation") ?: "list"
             val subj = str("name", "packageName", "query") ?: op
             return ToolCallMeta("手机应用", "$op · $subj", "accent", ToolCallKind.MOBILE)
         }
-        lower.endsWith("solbraid_mobile_clipboard") ->
+        lower.endsWith("galiais_mobile_clipboard") ->
             return ToolCallMeta("剪贴板", str("operation") ?: "read", "accent", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_device") ->
+        lower.endsWith("galiais_mobile_device") ->
             return ToolCallMeta("设备控制", str("operation") ?: "telemetry", "accent", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_intent") ->
+        lower.endsWith("galiais_mobile_intent") ->
             return ToolCallMeta("跨应用直达", str("url", "page", "operation") ?: "intent", "claude", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_notification") ->
-            return ToolCallMeta("手机通知", str("operation", "query") ?: "list", "accent", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_files") ->
+        lower.endsWith("galiais_mobile_notification") -> {
+            val op = str("operation") ?: "list"
+            val summary = if (op == "wait") "等待通知" else str("query") ?: op
+            return ToolCallMeta("手机通知", summary, "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_sms") -> {
+            val op = str("operation") ?: "list"
+            val summary = when (op) {
+                "send" -> "发送短信"
+                "otp" -> "提取短信验证码"
+                "wait_otp" -> "等待短信验证码"
+                "mark_read" -> "标记已读"
+                "draft" -> "撰写短信草稿"
+                "threads" -> "短信会话列表"
+                else -> "读取短信"
+            }
+            return ToolCallMeta("手机短信", summary, if (op == "send") "warning" else "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_contacts") ->
+            return ToolCallMeta("通讯录", str("operation") ?: "list", "accent", ToolCallKind.MOBILE)
+        lower.endsWith("galiais_mobile_phone") -> {
+            val op = str("operation") ?: "state"
+            val summary = when (op) {
+                "call" -> "直接拨号"
+                "dial" -> "打开拨号盘"
+                "call_log" -> "读取通话记录"
+                "sim_info" -> "查询双卡信息"
+                "answer" -> "接听来电"
+                "end_call" -> "挂断通话"
+                else -> "查询通话状态"
+            }
+            return ToolCallMeta("手机通话", summary, if (op in setOf("call", "answer", "end_call")) "warning" else "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_data") -> {
+            val op = str("operation") ?: "status"
+            val summary = when {
+                op.startsWith("calendar") -> "日历 · $op"
+                op.startsWith("media") || op == "downloads" -> "相册与媒体 · $op"
+                op.startsWith("content_") -> "系统数据 · $op"
+                else -> op
+            }
+            return ToolCallMeta("手机数据", summary, if (op in setOf("calendar_add", "content_insert", "content_update", "content_delete")) "warning" else "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_files") ->
             return ToolCallMeta("手机文件", str("hostPath", "guestPath", "operation") ?: "list", "codex", ToolCallKind.MOBILE)
-        lower.endsWith("solbraid_mobile_host") ->
-            return ToolCallMeta("宿主底层", str("command", "service", "operation") ?: "host", "warning", ToolCallKind.TERMINAL)
-    }
-    val action = str("action")
-    if (lower.endsWith("solbraid_ctl") && action in listOf("mobileScreenshot", "pcScreenshot")) {
-        return ToolCallMeta(if (action == "mobileScreenshot") "手机截屏" else "电脑截屏", "查看截图", "claude", ToolCallKind.IMAGE)
+        lower.endsWith("galiais_mobile_host") -> {
+            val operation = when (str("operation")) {
+                "logcat" -> if (obj?.optBoolean("clear") == true) "清空系统日志" else "读取系统日志"
+                "settings_get" -> "读取系统设置"
+                "settings_put" -> "修改系统设置"
+                "getprop" -> "读取系统属性"
+                "setprop" -> "修改系统属性"
+                "dumpsys" -> "查看系统服务"
+                "ps" -> "查看进程"
+                else -> "执行 Android 系统命令"
+            }
+            return ToolCallMeta("Android 系统命令", operation, "warning", ToolCallKind.TERMINAL, runningLabel = "正在$operation")
+        }
+        // The host-side search proxy runs locally; render it as native web search / web fetch cards.
+        lower.endsWith("mcp__websearch__web_search") ->
+            return ToolCallMeta("网页搜索", str("query") ?: plainFallback ?: "搜索网页", "claude", ToolCallKind.WEB_SEARCH)
+        lower.endsWith("mcp__websearch__web_fetch") ->
+            return ToolCallMeta("网页读取", str("url") ?: plainFallback ?: "读取网页", "claude", ToolCallKind.WEB_FETCH)
+        lower == "galiais_pc_screenshot" -> return ToolCallMeta("电脑截屏", "查看截图", "claude", ToolCallKind.IMAGE)
+        lower == "galiais_pc_shell" -> return ToolCallMeta("电脑命令", "在电脑上执行 Shell 命令", "warning", ToolCallKind.TERMINAL)
+        control -> {
+            val operation = when (action) {
+                "hostHealth" -> "检查控制服务"
+                "sessionList" -> "列出会话"
+                "sessionRead" -> "读取会话"
+                "selfBuild" -> "管理本机构建"
+                "pcHosts" -> "检查电脑连接"
+                "toolchains" -> "管理工具链"
+                "deps" -> "管理依赖"
+                "compile" -> "编译项目"
+                "list" -> "列出插件"
+                else -> null
+            }
+            return ToolCallMeta("宿主操作", operation ?: action.take(80).ifBlank { "检查动作参数" }, "accent",
+                runningLabel = operation?.let { "正在$it" } ?: "正在调用宿主服务")
+        }
     }
     if (kindLower == "image" || lower.endsWith("view_image") || lower.endsWith("screenshot")) {
         return ToolCallMeta("查看图片", str("path", "file_path", "imagePath", "url")?.substringAfterLast('/') ?: plainFallback ?: cleanName, "claude", ToolCallKind.IMAGE, imagePath())
@@ -988,11 +1133,11 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
     return when {
         lower == "read" || lower == "cat" || lower.startsWith("file ") || lower.startsWith("read ") || lower.startsWith("view ") || lower.contains("read_file") || lower.contains("read_many") || lower.contains("view_file") || lower.contains("open_file") || lower.contains("get_file") || name.startsWith("读取") ->
             ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE, imagePath())
-        lower == "ls" || lower == "tree" || lower.startsWith("list ") || lower.contains("list_dir") || lower.contains("list_files") || lower.contains("directory") || name.startsWith("列出") ->
+        lower == "ls" || lower == "list" || lower == "tree" || lower.startsWith("list ") || lower.contains("list_dir") || lower.contains("list_files") || lower.contains("directory") || name.startsWith("列出") ->
             ToolCallMeta("浏览目录", str("path", "dir", "directory", "dir_path", "DirectoryPath") ?: strippedSubject, "codex", ToolCallKind.LIST_DIR)
         lower.contains("delete_file") || lower.contains("remove_file") || lower.startsWith("delete ") ->
             ToolCallMeta("删除文件", pathSummary(), "warning", ToolCallKind.DELETE_FILE)
-        lower == "edit" || lower == "write" || lower == "multiedit" || lower.startsWith("edit ") || lower.startsWith("write ") || lower.contains("edit_file") || lower.contains("write_file") || lower.contains("create_file") || lower.contains("replace") || lower.contains("patch") || lower.contains("notebookedit") ->
+        lower == "edit" || lower == "write" || lower == "multiedit" || lower == "ast_edit" || lower == "notebook" || lower.startsWith("edit ") || lower.startsWith("write ") || lower.contains("edit_file") || lower.contains("write_file") || lower.contains("create_file") || lower.contains("replace") || lower.contains("patch") || lower.contains("notebookedit") ->
             ToolCallMeta("编辑文件", pathSummary(), "codex", ToolCallKind.EDIT_FILE)
         lower == "toolsearch" || lower == "tool_search" ->
             ToolCallMeta("加载工具", str("query", "name") ?: plainFallback ?: "按需发现工具", "accent", ToolCallKind.GENERIC)
@@ -1000,8 +1145,8 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("子代理交接", str("summary", "reason", "agentId") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
         lower == "artifact" ->
             ToolCallMeta("生成产物", str("title", "name", "id", "path") ?: plainFallback ?: cleanName, "claude", ToolCallKind.PLAN_TODO)
-        lower == "enterplanmode" || lower == "exitplanmode" ->
-            ToolCallMeta("计划模式", if (lower == "enterplanmode") "进入计划模式" else "提交方案审核", "accent", ToolCallKind.PLAN_TODO)
+        lower == "enterplanmode" || lower == "exitplanmode" || lower == "enter_plan_mode" || lower == "exit_plan_mode" ->
+            ToolCallMeta("计划模式", if (lower.startsWith("enter")) "进入计划模式" else "提交方案审核", "accent", ToolCallKind.PLAN_TODO)
         lower == "enterworktree" || lower == "exitworktree" ->
             ToolCallMeta("工作树", str("name", "branch", "path") ?: if (lower == "enterworktree") "创建隔离工作树" else "退出工作树", "codex", ToolCallKind.LIST_DIR)
         lower == "lsp" ->
@@ -1020,13 +1165,17 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("后台任务", str("Action", "action", "TaskId") ?: plainFallback ?: cleanName, "codex", ToolCallKind.TERMINAL)
         lower == "send_message" ->
             ToolCallMeta("代理通信", str("Recipient", "recipient", "Message", "message") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
-        lower == "ask_question" || lower == "askuserquestion" ->
-            ToolCallMeta("向用户提问", str("question", "header") ?: plainFallback ?: "等待用户确认", "accent", ToolCallKind.GENERIC)
+        lower == "ask_question" || lower == "askuserquestion" || lower == "question" || lower == "ask" ->
+            ToolCallMeta("向用户提问", str("question", "header", "prompt") ?: plainFallback ?: "等待用户确认", "accent", ToolCallKind.GENERIC)
+        lower == "batch" ->
+            ToolCallMeta("批量调用", str("description") ?: plainFallback ?: "并行执行多工具", "accent", ToolCallKind.GENERIC)
+        lower == "calc" ->
+            ToolCallMeta("表达式计算", str("expression", "expr") ?: plainFallback ?: cleanName, "accent", ToolCallKind.GENERIC)
         lower == "websearch" || lower.contains("web_search") || lower.contains("search_web") || lower.contains("google_search") || name == "网页搜索" ->
             ToolCallMeta("网页搜索", str("query", "q") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_SEARCH)
         lower == "webfetch" || lower.contains("web_fetch") || lower.contains("fetch") || lower.contains("read_url") || lower.contains("browser") ->
             ToolCallMeta("网页读取", str("url", "uri") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_FETCH)
-        lower == "grep" || lower == "rg" || (lower.contains("search") && !lower.contains("web")) ->
+        lower == "grep" || lower == "rg" || lower == "ast_grep" || (lower.contains("search") && !lower.contains("web")) ->
             ToolCallMeta("搜索代码", str("pattern", "query", "Query", "regex") ?: plainFallback ?: strippedSubject, "accent", ToolCallKind.SEARCH_CODE)
         lower == "glob" || lower.contains("find") ->
             ToolCallMeta("查找文件", str("pattern", "path", "glob") ?: plainFallback ?: strippedSubject, "accent", ToolCallKind.FIND_FILES)
@@ -1446,6 +1595,11 @@ fun PlanArtifactCard(
     }
 }
 
+// Older sessions persisted these fallback headings in the explanation field.
+private val generatedPlanHeadings = setOf("执行步骤", "Antigravity 执行步骤", "Claude 执行步骤", "Claude Code 执行步骤", "Codex 执行步骤", "Pi 执行步骤")
+internal fun visiblePlanExplanation(raw: String?): String? =
+    raw?.trim()?.takeUnless { it.isEmpty() || it in generatedPlanHeadings }
+
 /** 结构化实时任务执行步骤清单（统一承载 Codex turn/plan/updated、Claude TodoWrite/TaskCreate/TaskUpdate、Antigravity ACP plan/update_steps/task_boundary）。 */
 @Composable
 fun PlanChecklistCard(
@@ -1458,10 +1612,10 @@ fun PlanChecklistCard(
     compact: Boolean = false,
     archived: Boolean = false,
 ) {
+    if (steps.isEmpty()) return
     val stats = remember(steps) { steps.computeStats() }
-    val activeStep = remember(steps) {
-        steps.firstOrNull { normalizePlanStepStatus(it.status) == "in_progress" }
-    }
+    val activeIndex = remember(steps) { steps.indexOfFirst { normalizePlanStepStatus(it.status) == "in_progress" } }
+    val activeStep = steps.getOrNull(activeIndex)
     // Keep the entry compact by default; opening details is always an explicit choice.
     // Keyboard/approval mode has its own choice so it cannot consume the input area on entry.
     val paused = !stats.allSettled && !executing && !awaitingApproval
@@ -1469,8 +1623,8 @@ fun PlanChecklistCard(
     var compactExpanded by rememberSaveable(compact, stats.allSettled, paused) { mutableStateOf(false) }
     val expanded = if (compact) compactExpanded else expandedChoice
     val stepList = rememberLazyListState()
-    val activeIndex = steps.indexOf(activeStep)
-    val detailText = explanation?.takeIf { it.isNotBlank() }
+    val detailText = remember(explanation) { visiblePlanExplanation(explanation) }
+    val largeText = LocalDensity.current.fontScale >= 1.3f
     LaunchedEffect(activeIndex, expanded, steps.size, detailText) {
         val listIndex = activeIndex + if (detailText != null) 1 else 0
         if (expanded && activeIndex >= 0 && stepList.layoutInfo.visibleItemsInfo.none { it.index == listIndex }) {
@@ -1496,6 +1650,13 @@ fun PlanChecklistCard(
         steps.primaryRunningStepIndex(executing && !archived)
     }
     val showHeaderSpinner = shouldShowPlanHeaderSpinner(steps, executing, archived, expanded)
+    val progressColor = when {
+        stats.failed > 0 -> G.danger
+        awaitingApproval -> G.warning
+        stats.allSettled -> G.success
+        paused -> G.inkMuted
+        else -> G.accent
+    }
     val dockContainerColor = if (!isFloatingDock) Color.Transparent else G.surface
     val dockBorder = if (!isFloatingDock) null else BorderStroke(
         width = 0.75.dp,
@@ -1523,7 +1684,7 @@ fun PlanChecklistCard(
                         onClickLabel = if (expanded) "收起执行步骤" else "展开执行步骤") {
                         if (compact) compactExpanded = !expanded else expandedChoice = !expanded
                     }
-                    .heightIn(min = if (isFloatingDock) 40.dp else 28.dp)
+                    .heightIn(min = if (isFloatingDock) 44.dp else 32.dp)
                     .padding(
                         horizontal = if (isFloatingDock) 13.dp else 2.dp,
                         vertical = if (isFloatingDock) 8.dp else 2.dp,
@@ -1568,11 +1729,11 @@ fun PlanChecklistCard(
                             isFloatingDock -> G.ink
                             else -> G.inkMuted
                         },
-                        maxLines = 1,
+                        maxLines = if (largeText) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = if (!expanded && isFloatingDock && activeStep != null) Modifier else Modifier.weight(1f, fill = false),
+                        modifier = if (!expanded && isFloatingDock && activeStep != null && !largeText) Modifier else Modifier.weight(1f, fill = false),
                     )
-                    if (!expanded && isFloatingDock && activeStep != null && activeStep.step.isNotBlank()) {
+                    if (!expanded && !largeText && isFloatingDock && activeStep != null && activeStep.step.isNotBlank()) {
                         Text(
                             "· ${activeStep.step}",
                             style = SolTheme.typography.labelSmall,
@@ -1589,14 +1750,22 @@ fun PlanChecklistCard(
                 val trackBaseColor = G.border
                 val trackDoneColor = G.success.copy(alpha = 0.35f)
                 Column(Modifier.fillMaxWidth()) {
-                    if (isFloatingDock) Hairline()
+                    if (isFloatingDock) {
+                        GaliaisProgressBar(
+                            modifier = Modifier.padding(horizontal = 14.dp).testTag("plan-progress"),
+                            progress = stats.progress,
+                            color = progressColor,
+                            trackColor = G.border,
+                            shape = CircleShape,
+                        )
+                    }
                     LazyColumn(
                         Modifier
                             .let { if (isFloatingDock) it.fillMaxWidth() else it.widthIn(max = 360.dp).fillMaxWidth() }
                             .heightIn(max = if (compact) 120.dp else 220.dp),
                         state = stepList,
                         contentPadding = if (isFloatingDock) {
-                            PaddingValues(horizontal = 13.dp, vertical = 9.dp)
+                            PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                         } else {
                             PaddingValues(start = 6.dp, top = 2.dp, end = 4.dp, bottom = 6.dp)
                         },
@@ -1607,10 +1776,10 @@ fun PlanChecklistCard(
                                 detailText,
                                 style = SolTheme.typography.labelSmall,
                                 color = G.inkSubtle,
-                                modifier = Modifier.padding(bottom = 6.dp),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             )
                         }
-                        itemsIndexed(steps, key = { index, step -> "${step.id ?: step.step}:$index" }) { index, step ->
+                        itemsIndexed(steps, key = { index, step -> "${step.id ?: "step"}:$index" }) { index, step ->
                             val display = step.displayState(executing && !archived)
                             val isPrimaryRunning = display == PlanStepDisplayState.RUNNING && index == primaryRunningIndex
                             val isSecondaryRunning = display == PlanStepDisplayState.RUNNING && !isPrimaryRunning
@@ -1633,12 +1802,20 @@ fun PlanChecklistCard(
                                 PlanStepDisplayState.SKIPPED -> "已跳过"
                                 PlanStepDisplayState.PENDING -> "待执行"
                             }
+                            val emphasis = when {
+                                isFailed -> G.dangerTint
+                                isPaused && awaitingApproval -> G.warningTint
+                                isPrimaryRunning -> G.accentContainer.copy(alpha = 0.46f)
+                                else -> Color.Transparent
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .background(emphasis, D.shape(10.dp))
+                                    .padding(horizontal = if (isFloatingDock) 8.dp else 2.dp)
                                     .drawBehind {
-                                        val cx = 8.dp.toPx()
-                                        val nodeCenterY = 14.dp.toPx()
+                                        val cx = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - 8.dp.toPx() else 8.dp.toPx()
+                                        val nodeCenterY = 15.dp.toPx()
                                         val nodeHalfGap = 9.dp.toPx()
                                         val stroke = 1.25.dp.toPx()
                                         if (!isFirst && nodeCenterY - nodeHalfGap > 0f) {
@@ -1658,8 +1835,8 @@ fun PlanChecklistCard(
                                             )
                                         }
                                     }
-                                    .padding(vertical = 5.dp)
-                                    .semantics { stateDescription = statusLabel }
+                                    .padding(vertical = 6.dp)
+                                    .semantics(mergeDescendants = true) { stateDescription = statusLabel }
                                     .testTag("plan-step-$index"),
                                 verticalAlignment = Alignment.Top,
                                 horizontalArrangement = Arrangement.spacedBy(9.dp),
@@ -1688,7 +1865,8 @@ fun PlanChecklistCard(
                                     )
                                     val activeDetail = if (isPrimaryRunning) step.activeForm?.takeIf { it.isNotBlank() }
                                         ?: focusText?.takeIf { it.isNotBlank() } else null
-                                    if (activeDetail != null && activeDetail != step.step) {
+                                    if (activeDetail != null && activeDetail != step.step && activeDetail != detailText &&
+                                        visiblePlanExplanation(activeDetail) != null) {
                                         Text(
                                             activeDetail,
                                             style = SolTheme.typography.labelSmall,
@@ -1700,7 +1878,7 @@ fun PlanChecklistCard(
                                 }
                                 if (isPaused || isSkipped || isFailed) {
                                     Text(statusLabel, style = SolTheme.typography.labelSmall,
-                                        color = if (isFailed) G.danger else G.inkMuted)
+                                        color = if (isFailed) G.danger else if (awaitingApproval && isPaused) G.warning else G.inkMuted)
                                 } else {
                                     step.priority?.takeIf { it.isNotBlank() }?.let { prio ->
                                         val prioLabel = when (prio.lowercase()) {
@@ -1857,7 +2035,7 @@ internal fun ThinkingBlock(item: TimelineItem.Reasoning, initiallyOpen: Boolean,
     LaunchedEffect(item.id, initiallyOpen) {
         if (item.streaming && !userToggledExpanded) expanded = initiallyOpen
     }
-    val clipboard = LocalClipboard.current
+    val clipboard = rememberSolClipboard()
     val effectiveBody = preview.body
     val hasBody = effectiveBody.isNotBlank()
     val showBody = hasBody && expanded
@@ -1934,8 +2112,8 @@ internal fun ThinkingBlock(item: TimelineItem.Reasoning, initiallyOpen: Boolean,
                     )
                 }
                 if (!item.streaming && hasBody) {
-                    SolCopyAction("复制摘要", Modifier.align(Alignment.End)) {
-                        clipboard.setClipEntry(ClipData.newPlainText("reasoning", summary).toClipEntry())
+                    SolCopyAction("复制摘要", Modifier.align(Alignment.End), targetKey = summary) {
+                        clipboard.write("reasoning", summary)
                     }
                 }
             }
@@ -2199,24 +2377,6 @@ private fun DelegationCard(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun TerminalOutput(text: String, language: String? = null) {
-    val palette = D.code
-    val content = remember(text, language, palette) {
-        val clipped = text.takeLast(20_000)
-        if (language != null) SyntaxHighlight.highlight(clipped, language, palette) else null
-    }
-    SelectionContainer {
-        Box(
-            Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(D.shape(8.dp)).background(G.codeBg)
-                .verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(10.dp),
-        ) {
-            if (content != null) Text(content, fontFamily = Mono, fontSize = D.codeSize(12f), lineHeight = D.codeSize(17f))
-            else Text(text.takeLast(20_000), fontFamily = Mono, fontSize = D.codeSize(12f), lineHeight = D.codeSize(17f), color = G.codeInk)
         }
     }
 }

@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.security.SecureRandom
 
 /**
  * 桌面端扫码 / 链接解析结果（手机 -> 电脑桌面端）。
@@ -42,7 +43,24 @@ object RemoteQrParser {
     private val claudeCodePathRegex = Regex("""/code/((?:cse|session)_[A-Za-z0-9_-]+)/?""")
     private val claudeQuerySessionRegex = Regex("""(?:cse|session)_[A-Za-z0-9_-]+""")
     private val bareClaudeSessionRegex = Regex("""^((?:cse|session)_[A-Za-z0-9_-]{8,})$""")
-    private val fragmentTokenRegex = Regex("""token=([^&]+)""")
+    internal fun splitCodexAddress(text: String): Pair<String, String> {
+        val raw = text.trim()
+        val uri = runCatching { URI(raw) }.getOrNull()
+        require(uri != null && uri.scheme?.lowercase() in setOf("ws", "wss") && !uri.host.isNullOrBlank() &&
+            uri.rawUserInfo == null && (uri.port == -1 || uri.port in 1..65535)) { "请填写不含账号密码的 ws 或 wss 地址" }
+        val secrets = mutableSetOf<String>()
+        fun isCredential(part: String): Boolean {
+            val key = URLDecoder.decode(part.substringBefore('='), "UTF-8").lowercase()
+            if (key != "token" && key != "auth") return false
+            val token = URLDecoder.decode(part.substringAfter('=', ""), "UTF-8").trim()
+            if (token.isNotEmpty()) secrets.add(token)
+            return true
+        }
+        val kept = uri.rawQuery?.split('&')?.filterNot(::isCredential)?.joinToString("&").orEmpty()
+        require(uri.rawFragment.isNullOrEmpty() || uri.rawFragment.split('&').all(::isCredential)) { "WebSocket 地址不能包含其他片段" }
+        require(secrets.size <= 1) { "连接地址包含多个不同令牌" }
+        return (raw.substringBefore('#').substringBefore('?') + if (kept.isBlank()) "" else "?$kept") to secrets.firstOrNull().orEmpty()
+    }
 
     fun computeDesktopHostShortFingerprint(pubKey: String): String {
         val trimmed = pubKey.trim()
@@ -62,10 +80,48 @@ object RemoteQrParser {
         return when {
             host == "claude.ai" && (path == "/code" || path.startsWith("/code/")) -> "claude"
             host in setOf("chatgpt.com", "www.chatgpt.com") && (path == "/codex" || path.startsWith("/codex/")) -> "codex"
-            host == "antigravity.google.com" && path in setOf("", "/", "/pair", "/pair/") -> "antigravity"
+            host == "antigravity.google.com" && (
+                path in setOf("", "/", "/pair", "/pair/", "/remote", "/remote/") ||
+                    path.startsWith("/remote/") ||
+                    path.startsWith("/r/")
+                ) -> "antigravity"
             else -> null
         }
     }
+
+    private fun codexPairing(code: String): ParsedRemoteQr.OpenWeb {
+        require(code.matches(Regex("[A-Za-z0-9._~+/=-]{1,2048}"))) { "Codex 配对码无效" }
+        val encoded = java.net.URLEncoder.encode(code, "UTF-8").replace("%7E", "~")
+        return ParsedRemoteQr.OpenWeb(
+            engine = "codex", label = "配对 ChatGPT 设备",
+            webUrl = "https://chatgpt.com/codex/pair?pairing_code=$encoded",
+            detail = "此码仅限官方 ChatGPT 应用配对，网页登录无法回传。应用内对话请用 WebSocket 或 SSH 直连。",
+        )
+    }
+
+    data class CodexDirectAuth(val token: String, val sha256: String)
+
+    fun sha256Hex(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun generateCodexDirectAuth(): CodexDirectAuth {
+        val bytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
+        val token = bytes.joinToString("") { "%02x".format(it) }
+        return CodexDirectAuth(token = token, sha256 = sha256Hex(token))
+    }
+
+    fun extractWsPort(rawUrl: String, defaultPort: Int = 4500): Int {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return defaultPort
+        return uri.port.takeIf { it in 1..65535 } ?: defaultPort
+    }
+
+    fun codexLanCommand(port: Int, tokenSha256: String): String =
+        "codex app-server --listen ws://0.0.0.0:$port --ws-auth capability-token --ws-token-sha256 $tokenSha256"
+
+    fun codexUsbCommand(port: Int = 4500): String =
+        "adb reverse tcp:$port tcp:$port && codex app-server --listen ws://127.0.0.1:$port"
 
     fun parse(rawInput: String): ParsedRemoteQr {
         val raw = rawInput.trim()
@@ -75,8 +131,16 @@ object RemoteQrParser {
         if (raw.startsWith("{") && raw.endsWith("}")) {
             val obj = runCatching { JSONObject(raw) }.getOrNull()
             if (obj != null) {
+                if (obj.has("pairingCode")) {
+                    if (obj.has("expiresAt") && !obj.isNull("expiresAt")) {
+                        val expires = obj.optLong("expiresAt", 0)
+                        val now = System.currentTimeMillis()
+                        require(expires > if (expires < 1_000_000_000_000L) now / 1000 else now) { "Codex 配对码已过期，请在电脑上重新生成" }
+                    }
+                    return codexPairing(obj.opt("pairingCode") as? String ?: error("Codex 配对码无效"))
+                }
                 val transport = obj.optString("transport").trim()
-                if (transport in setOf("usb", "lan", "ssh", "relay") &&
+                if (transport in setOf("usb", "lan", "ssh", "relay", "public") &&
                     obj.optString("token").isNotBlank() &&
                     obj.optString("kind").isBlank()
                 ) {
@@ -94,10 +158,13 @@ object RemoteQrParser {
                     }.trim()
                     val fp = if (pubKey.isNotBlank()) computeDesktopHostShortFingerprint(pubKey) else ""
                     val token = obj.optString("bearerToken").ifBlank { obj.optString("token") }.trim()
+                    val address = obj.optString("url").trim()
+                    val ws = if (kind == RemoteEndpointKind.CODEX_WS) splitCodexAddress(address) else null
+                    require(ws?.second.isNullOrBlank() || token.isBlank() || ws.second == token) { "地址与输入的令牌不一致" }
                     val name = obj.optString("name").ifBlank {
                         obj.optString("title").ifBlank {
                             obj.optString("sshHost").ifBlank {
-                                obj.optString("url").ifBlank { kind.label }
+                                ws?.let { URI(it.first).host } ?: kind.label
                             }
                         }
                     }.trim().take(80)
@@ -107,19 +174,27 @@ object RemoteQrParser {
                             engine = kind.engine,
                             kind = kind,
                             name = name,
-                            url = obj.optString("url").trim(),
+                            url = ws?.first ?: address,
                             socketPath = obj.optString("socketPath").trim(),
                             sshHost = obj.optString("sshHost").ifBlank { obj.optString("host") }.trim(),
                             sshUser = obj.optString("sshUser").ifBlank { obj.optString("user") }.trim(),
-                            sshPort = obj.optInt("sshPort", obj.optInt("port", 22)).takeIf { it in 1..65535 } ?: 22,
+                            sshPort = if (kind.ssh) {
+                                val rawPort = when {
+                                    obj.has("sshPort") && !obj.isNull("sshPort") -> obj.optString("sshPort").trim()
+                                    obj.has("port") && !obj.isNull("port") -> obj.optString("port").trim()
+                                    else -> "22"
+                                }
+                                rawPort.toIntOrNull()?.takeIf { it in 1..65535 }
+                                    ?: throw IllegalArgumentException("SSH 端口无效")
+                            } else 22,
                             remoteCwd = obj.optString("remoteCwd").ifBlank { obj.optString("cwd") }.trim(),
                             remoteBinary = obj.optString("remoteBinary").trim(),
                             sessionId = obj.optString("sessionId").trim(),
-                            bearerToken = token,
+                            bearerToken = token.ifBlank { ws?.second.orEmpty() },
                             accountAuth = obj.optBoolean("accountAuth", token.isBlank() && kind == RemoteEndpointKind.CLAUDE_CCR),
                             desktopHostPubKey = pubKey,
                             desktopHostFingerprint = fp,
-                            localOnlyGuard = obj.optBoolean("localOnlyGuard", true),
+                            localOnlyGuard = true,
                         ),
                     )
                 }
@@ -168,17 +243,8 @@ object RemoteQrParser {
 
         // 4. Codex WebSocket URL (ws:// | wss://，支持 ?token= / #token=)
         if (raw.startsWith("ws://", ignoreCase = true) || raw.startsWith("wss://", ignoreCase = true)) {
-            val uri = URI(raw)
-            val queryParams = parseQueryParams(uri.rawQuery)
-            val qToken = queryParams["token"] ?: queryParams["auth"] ?: ""
-            val fragToken = uri.rawFragment?.let { fragmentTokenRegex.find(it)?.groupValues?.getOrNull(1) }
-                ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-                ?: ""
-            val bearerToken = qToken.ifBlank { fragToken }.trim()
-            val filteredQuery = queryParams.filterKeys { it != "token" && it != "auth" }
-                .entries.joinToString("&") { "${it.key}=${it.value}" }.ifBlank { null }
-            val cleanUri = URI(uri.scheme, uri.userInfo, uri.host, uri.port, uri.path, filteredQuery, if (fragToken.isNotBlank()) null else uri.fragment)
-            val cleanUrl = cleanUri.toString().trimEnd('/')
+            val (cleanUrl, bearerToken) = splitCodexAddress(raw)
+            val uri = URI(cleanUrl)
             val hostLabel = buildString {
                 append(uri.host ?: cleanUrl)
                 if (uri.port > 0) append(":${uri.port}")
@@ -198,11 +264,14 @@ object RemoteQrParser {
 
         // 5. SSH URI (ssh://user@host:port/path?engine=codex|claude|antigravity)
         if (raw.startsWith("ssh://", ignoreCase = true)) {
-            val uri = URI(raw)
+            val uri = runCatching { URI(raw) }.getOrNull() ?: error("SSH 地址无效")
+            require(uri.userInfo?.contains(':') != true) { "请勿在 SSH 地址中填写密码" }
             val host = uri.host?.trim().orEmpty()
             require(host.isNotEmpty()) { "SSH 链接缺少主机地址" }
             val queryParams = parseQueryParams(uri.rawQuery)
-            val eng = queryParams["engine"]?.lowercase()?.takeIf { it in setOf("codex", "claude", "antigravity") } ?: "codex"
+            val eng = queryParams["engine"]?.lowercase() ?: "codex"
+            require(eng in setOf("codex", "claude", "antigravity")) { "SSH 链接指定的引擎不受支持" }
+            require(uri.port == -1 || uri.port in 1..65535) { "SSH 端口无效" }
             val kind = when (eng) {
                 "claude" -> RemoteEndpointKind.CLAUDE_SSH
                 "antigravity" -> RemoteEndpointKind.ANTIGRAVITY_SSH
@@ -263,11 +332,16 @@ object RemoteQrParser {
 
         // 7. ChatGPT Codex 远控链接
         if (service == "codex") {
+            val uri = URI(raw)
+            if (uri.rawPath.trimEnd('/') == "/codex/pair") {
+                require(uri.rawFragment == null && !uri.rawQuery.orEmpty().contains('&')) { "Codex 配对链接无效" }
+                return codexPairing(parseQueryParams(uri.rawQuery)["pairing_code"].orEmpty())
+            }
             return ParsedRemoteQr.OpenWeb(
                 engine = "codex",
                 label = "ChatGPT Codex 远控",
                 webUrl = raw,
-                detail = "已识别 ChatGPT Codex 远控链接，可在浏览器中打开；若需在 $APP_NAME 对话中直连，请在电脑运行 codex app-server --listen ws://0.0.0.0:4500 或使用 SSH。",
+                detail = "请在 ChatGPT 中选择已配对的电脑。",
             )
         }
 

@@ -28,7 +28,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -50,8 +49,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.ui.files.DirectoryListContent
+import com.galiais.agent.ui.files.rememberDirectoryListing
 import com.galiais.agent.engine.DEFAULT_WORKSPACE
-import com.galiais.agent.engine.FileEntry
 import com.galiais.agent.engine.WorkspaceFiles
 import com.galiais.agent.engine.fs.MountedSafTree
 import com.galiais.agent.engine.fs.externalDisplayPath
@@ -226,8 +226,6 @@ fun AddProjectSheet(
     val pickExternal = rememberExternalTreePicker(app, onOpenExternal)
     var browseDir by remember { mutableStateOf("/home/agent") }
     var pathInput by remember { mutableStateOf(DEFAULT_WORKSPACE) }
-    var subdirs by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
     var creatingSubdir by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var reload by remember { mutableIntStateOf(0) }
@@ -239,19 +237,6 @@ fun AddProjectSheet(
     var cloneBranch by remember { mutableStateOf("") }
     var httpsToken by remember { mutableStateOf("") }
     var sshKey by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(browseDir, runtime.ready, reload, mode) {
-        if (!runtime.ready || mode != "local") return@LaunchedEffect
-        loading = true
-        error = null
-        try {
-            subdirs = files.list(browseDir).filter { it.directory && !it.name.startsWith(".") }
-        } catch (e: Exception) {
-            error = e.message
-            subdirs = emptyList()
-        }
-        loading = false
-    }
 
     val parentDir = browseDir.substringBeforeLast('/', "").ifEmpty { "/" }
 
@@ -425,36 +410,33 @@ fun AddProjectSheet(
                                         )
                                         CompactActionButton(text = "选择当前目录", tonal = true, onClick = { pathInput = browseDir })
                                     }
-                                    HeaderProgressSlot(loading)
-                                    LazyColumn(
-                                        modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
-                                    ) {
-                                        if (!loading && subdirs.isEmpty()) item(key = "empty", contentType = "empty") {
-                                            Text(
-                                                "暂无子文件夹。可新建文件夹或选择当前目录。",
-                                                style = SolTheme.typography.bodySmall,
-                                                color = G.inkSubtle,
-                                                modifier = Modifier.padding(12.dp),
-                                            )
-                                        }
-                                        itemsIndexed(subdirs, key = { _, entry -> entry.name }, contentType = { _, _ -> "subdir" }) { idx, entry ->
-                                            val full = browseDir.trimEnd('/') + "/" + entry.name
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clickable(role = Role.Button) {
-                                                        browseDir = full
-                                                        pathInput = full
-                                                    }
-                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                SolIcon(GaliaisIcons.Folder, contentDescription = null, tint = G.accent, modifier = Modifier.size(16.dp))
-                                                Text(entry.name, style = SolTheme.typography.bodyMedium, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                                SolIcon(GaliaisIcons.ChevronRight, contentDescription = null, tint = G.inkSubtle, modifier = Modifier.size(15.dp))
+                                    val listing = rememberDirectoryListing(browseDir, reload) { path ->
+                                        path to files.list(path).filter { it.directory && !it.name.startsWith(".") }
+                                    }
+                                    HeaderProgressSlot(listing.loading)
+                                    DirectoryListContent(listing, "暂无子文件夹，可新建或选择当前目录") { page, subdirs, _ ->
+                                        LazyColumn(
+                                            modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
+                                        ) {
+                                            itemsIndexed(subdirs, key = { _, entry -> entry.name }, contentType = { _, _ -> "subdir" }) { idx, entry ->
+                                                val full = page.trimEnd('/') + "/" + entry.name
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable(role = Role.Button) {
+                                                            browseDir = full
+                                                            pathInput = full
+                                                        }
+                                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    SolIcon(GaliaisIcons.Folder, contentDescription = null, tint = G.accent, modifier = Modifier.size(16.dp))
+                                                    Text(entry.name, style = SolTheme.typography.bodyMedium, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                                    SolIcon(GaliaisIcons.ChevronRight, contentDescription = null, tint = G.inkSubtle, modifier = Modifier.size(15.dp))
+                                                }
+                                                if (idx < subdirs.lastIndex) Hairline(Modifier.padding(start = 36.dp))
                                             }
-                                            if (idx < subdirs.lastIndex) Hairline(Modifier.padding(start = 36.dp))
                                         }
                                     }
                                 }

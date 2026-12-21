@@ -1,3 +1,4 @@
+import {upgradeMarkers} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {randomUUID, createHash} from "node:crypto";
@@ -5,6 +6,7 @@ import {constants} from "node:fs";
 import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {buildManagedToolchainEnv} from "./toolchain-hub.mjs";
+import {writeTextAtomicFsync} from "./fs-atomic.mjs";
 
 const execFileAsync = promisify(execFile);
 const HOME = process.env.HOME || "/home/agent";
@@ -20,18 +22,30 @@ const SSH_HOSTS_FILE = path.join(SSH_STATE_ROOT, "hosts.json");
 const SSH_PASSWORDS_FILE = path.join(SSH_STATE_ROOT, "passwords.json");
 const SSH_KEY_PASSPHRASES_FILE = path.join(SSH_STATE_ROOT, "key-passphrases.json");
 
-const ENV_BLOCK_START = "# >>> solbraid-env-start >>>";
-const ENV_BLOCK_END = "# <<< solbraid-env-end <<<";
-const SSH_BLOCK_START = "# >>> solbraid-managed-ssh-start >>>";
-const SSH_BLOCK_END = "# <<< solbraid-managed-ssh-end <<<";
+const ENV_BLOCK_START = "# >>> galiais-env-start >>>";
+const ENV_BLOCK_END = "# <<< galiais-env-end <<<";
+const SSH_BLOCK_START = "# >>> galiais-managed-ssh-start >>>";
+const SSH_BLOCK_END = "# <<< galiais-managed-ssh-end <<<";
 
 const VALID_ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const VALID_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VALID_KEY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
-const PROTECTED_ENV_KEYS = new Set(["HOME", "USER", "LOGNAME", "SHELL", "PWD", "SHLVL", "GALIAIS_DELEGATE_SOCKET", "GALIAIS_DELEGATE_TOKEN", "SOLBRAID_PLUGIN_CTL_SOCKET", "SOLBRAID_PLUGIN_CTL_TOKEN"]);
-const SENSITIVE_KEY_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL|AUTH)/i;
+const PROTECTED_ENV_KEYS = new Set([
+  "HOME", "USER", "LOGNAME", "SHELL", "PWD", "SHLVL",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+  "GALIAIS_DELEGATE_SOCKET", "GALIAIS_DELEGATE_TOKEN", "GALIAIS_DELEGATE_DISABLED",
+  "GALIAIS_PLUGIN_CTL_SOCKET", "GALIAIS_PLUGIN_CTL_TOKEN",
+]);
+const SENSITIVE_KEY_RE = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|SIGNING_KEY|SESSION_KEY|AUTH_KEY|CLIENT_KEY|ENCRYPTION_KEY|MASTER_KEY|CREDENTIAL|CREDENTIALS|AUTH|COOKIE|BEARER|PAT|DSN)(?:$|_)|(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|SIGNING_KEY|CREDENTIAL|DATABASE_URL|REDIS_URL|MONGO_URI|MONGODB_URI)/i;
+const PATH_LIKE_KEY_RE = /(?:^|_)(?:DIR|PATH|HOME|ROOT|FILE|BIN|SOCK|SOCKET|CERT|CONFIG)$/i;
 const MAX_DOTENV_BYTES = 1024 * 1024;
+const MAX_LOCAL_ENV_FILE_BYTES = 64 * 1024;
+const MAX_INTERPOLATION_DEPTH = 8;
 const mutations = new Map();
+
+export function isSensitiveEnvKey(key) {
+  return SENSITIVE_KEY_RE.test(String(key || ""));
+}
 
 function serializeMutation(key, action) {
   const current = (mutations.get(key) || Promise.resolve()).then(action);
@@ -59,16 +73,7 @@ function shellQuote(val) {
   return `'${String(val ?? "").replace(/'/g, "'\\''")}'`;
 }
 
-async function atomicWrite(filePath, content, mode = 0o600) {
-  await fs.mkdir(path.dirname(filePath), {recursive: true, mode: 0o700});
-  const tmp = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(tmp, content, {mode, flag: "wx"});
-    await fs.rename(tmp, filePath);
-  } finally {
-    await fs.rm(tmp, {force: true}).catch(() => {});
-  }
-}
+const atomicWrite = (filePath, content, mode = 0o600) => writeTextAtomicFsync(filePath, content, mode, {dirMode: 0o700});
 
 async function readJsonSafe(filePath, fallback) {
   try { return JSON.parse(await fs.readFile(filePath, "utf8")); }
@@ -83,12 +88,264 @@ async function upsertManagedBlock(filePath, startMark, endMark, blockBody, mode 
   let existing = "";
   try { existing = await fs.readFile(filePath, "utf8"); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
+  existing = upgradeMarkers(existing, startMark, endMark);
   if (existing.includes(startMark) !== existing.includes(endMark)) throw new Error(`配置托管段不完整：${path.basename(filePath)}`);
   const re = new RegExp(`${startMark.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?${endMark.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n?`, "g");
   const stripped = existing.replace(re, "").trimEnd();
   const block = blockBody ? `${startMark}\n${blockBody.trimEnd()}\n${endMark}\n` : "";
   const merged = stripped ? (block ? `${stripped}\n\n${block}` : `${stripped}\n`) : block;
   await atomicWrite(filePath, merged, mode);
+}
+
+export function syncEnvironmentSecretsOnly(secrets = {}) {
+  if (!secrets || typeof secrets !== "object" || Array.isArray(secrets)) {
+    inMemoryEnvSecrets = {};
+    return {ok: true, secretCount: 0};
+  }
+  const clean = {};
+  for (const [k, v] of Object.entries(secrets)) {
+    if (!k || typeof v !== "string" || v.includes("\0")) continue;
+    clean[k] = v;
+  }
+  inMemoryEnvSecrets = clean;
+  return {ok: true, secretCount: Object.keys(clean).length};
+}
+
+export function parseStaticEnvContent(raw) {
+  if (typeof raw !== "string" || raw.includes("\0") || Buffer.byteLength(raw, "utf8") > MAX_DOTENV_BYTES) {
+    throw new Error("环境文件内容无效或超出体积上限");
+  }
+  const text = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const byKey = new Map();
+  const skipped = [];
+  let offset = 0;
+  let line = 1;
+  const skipSpaces = () => { while (offset < text.length && (text[offset] === " " || text[offset] === "\t")) offset++; };
+  const skipLine = () => { while (offset < text.length && text[offset] !== "\n") offset++; };
+  while (offset < text.length) {
+    skipSpaces();
+    if (offset >= text.length) break;
+    if (text[offset] === "#") skipLine();
+    if (offset >= text.length) break;
+    if (text[offset] === "\n") { offset++; line++; continue; }
+    const startLine = line;
+    if (text.startsWith("export", offset) && (text[offset + 6] === " " || text[offset + 6] === "\t")) {
+      offset += 6;
+      skipSpaces();
+    }
+    const keyStart = offset;
+    while (offset < text.length && !" =\t\n".includes(text[offset])) offset++;
+    const key = text.slice(keyStart, offset);
+    skipSpaces();
+    if (!VALID_ENV_KEY.test(key) || text[offset] !== "=") {
+      skipped.push({line: startLine, reason: "invalid_syntax"});
+      skipLine();
+      continue;
+    }
+    offset++;
+    skipSpaces();
+    const quote = text[offset];
+    let val = "";
+    let valid = true;
+    if (quote === "'" || quote === "\"") {
+      offset++;
+      let closed = false;
+      while (offset < text.length) {
+        const ch = text[offset++];
+        if (ch === quote) { closed = true; break; }
+        if (ch === "\\" && quote === "\"" && offset < text.length) {
+          const esc = text[offset++];
+          if (esc === "n") val += "\n";
+          else if (esc === "r") val += "\r";
+          else if (esc === "t") val += "\t";
+          else if (esc === "\\" || esc === "\"" || esc === "$") val += esc;
+          else val += "\\" + esc;
+          if (esc === "\n") line++;
+        } else {
+          val += ch;
+          if (ch === "\n") line++;
+        }
+      }
+      if (!closed) {
+        skipped.push({line: startLine, reason: "unclosed_quote"});
+        valid = false;
+      } else {
+        skipSpaces();
+        if (offset < text.length && text[offset] !== "#" && text[offset] !== "\n") {
+          skipped.push({line: startLine, reason: "trailing_tokens"});
+          skipLine();
+          valid = false;
+        } else if (text[offset] === "#") {
+          skipLine();
+        }
+      }
+    } else {
+      while (offset < text.length && text[offset] !== "\n") {
+        if (text[offset] === "#" && offset > 0 && (text[offset - 1] === " " || text[offset - 1] === "\t")) break;
+        val += text[offset++];
+      }
+      if (text[offset] === "#") skipLine();
+      val = val.trimEnd();
+    }
+    if (!valid) continue;
+    if (PROTECTED_ENV_KEYS.has(key)) {
+      skipped.push({line: startLine, key, reason: "protected_key"});
+      continue;
+    }
+    if (quote !== "'" && (/\$\(/.test(val) || val.includes("`"))) {
+      skipped.push({line: startLine, key, reason: "command_substitution_rejected"});
+      continue;
+    }
+    byKey.set(key, val);
+  }
+  return {entries: [...byKey.entries()].map(([key, value]) => ({key, value})), skipped};
+}
+
+async function listLocalPrivateEnvCandidates() {
+  const candidates = [];
+  const ghFile = path.join(HOME, ".galiais", "github.env");
+  if (await exists(ghFile)) candidates.push({name: "github.env", path: ghFile});
+  try {
+    const names = (await fs.readdir(ENV_ROOT)).filter(n => n.endsWith(".env") && !n.startsWith(".")).sort();
+    for (const name of names) {
+      candidates.push({name: `env/${name}`, path: path.join(ENV_ROOT, name)});
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return candidates;
+}
+
+export async function loadLocalPrivateEnvFiles() {
+  const candidates = await listLocalPrivateEnvCandidates();
+  const results = [];
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  for (const item of candidates) {
+    let st;
+    try { st = await fs.lstat(item.path); }
+    catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    if (st.isSymbolicLink()) { results.push({...item, trusted: false, reason: "symlink_refused", entries: [], skipped: []}); continue; }
+    if (!st.isFile()) { results.push({...item, trusted: false, reason: "not_regular_file", entries: [], skipped: []}); continue; }
+    if (st.size > MAX_LOCAL_ENV_FILE_BYTES) { results.push({...item, trusted: false, reason: "file_too_large", entries: [], skipped: []}); continue; }
+    if (process.platform !== "win32") {
+      if (uid !== null && st.uid !== uid) { results.push({...item, trusted: false, reason: "owner_mismatch", entries: [], skipped: []}); continue; }
+      if ((st.mode & 0o077) !== 0) { results.push({...item, trusted: false, reason: "permissions_too_open", entries: [], skipped: []}); continue; }
+    }
+    try {
+      const raw = await fs.readFile(item.path, "utf8");
+      const parsed = parseStaticEnvContent(raw);
+      results.push({...item, trusted: true, reason: "", entries: parsed.entries, skipped: parsed.skipped});
+    } catch {
+      results.push({...item, trusted: false, reason: "read_failed", entries: [], skipped: []});
+    }
+  }
+  return results;
+}
+
+export function expandEnvMap(targetMap, baseLookup = {}, secretKeys = new Set()) {
+  const resolved = {};
+  const cache = new Map();
+  const resolveKey = (key, visiting, depth) => {
+    if (cache.has(key)) return cache.get(key);
+    if (!Object.prototype.hasOwnProperty.call(targetMap, key)) {
+      return Object.prototype.hasOwnProperty.call(baseLookup, key) ? String(baseLookup[key] ?? "") : undefined;
+    }
+    const raw = String(targetMap[key] ?? "");
+    if (visiting.has(key) || depth >= MAX_INTERPOLATION_DEPTH) return raw;
+    visiting.add(key);
+    const isSecret = secretKeys.has(key) || isSensitiveEnvKey(key);
+    let expanded = raw;
+    if (!isSecret && PATH_LIKE_KEY_RE.test(key)) {
+      if (expanded === "~") expanded = HOME;
+      else if (expanded.startsWith("~/")) expanded = HOME + expanded.slice(1);
+    }
+    // 敏感变量仅展开显式花括号 ${VAR}（且仅当目标键已存在），避免密码中的裸 $ 字符被误替换。
+    const pattern = isSecret
+      ? /(\\)?\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g
+      : /(\\)?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+    expanded = expanded.replace(pattern, (match, escaped, braced, bare) => {
+      if (escaped) return match.slice(1);
+      const ref = braced || bare;
+      if (!ref || visiting.has(ref)) return match;
+      const val = resolveKey(ref, visiting, depth + 1);
+      return val === undefined ? match : val;
+    });
+    visiting.delete(key);
+    cache.set(key, expanded);
+    return expanded;
+  };
+  for (const key of Object.keys(targetMap)) {
+    resolved[key] = resolveKey(key, new Set(), 0);
+  }
+  return resolved;
+}
+
+async function readGlobalGitIdentity() {
+  const pairs = [
+    ["user.name", "userName"],
+    ["user.email", "userEmail"],
+    ["init.defaultBranch", "defaultBranch"],
+    ["core.autocrlf", "autoCrlf"],
+    ["user.signingkey", "signingKey"],
+    ["gpg.format", "gpgFormat"],
+    ["commit.gpgsign", "commitGpgSign"],
+  ];
+  const out = {};
+  for (const [gitKey, field] of pairs) {
+    try {
+      const {stdout} = await execFileAsync("/usr/bin/git", ["config", "--global", "--get", gitKey], {timeout: 3000});
+      out[field] = stdout.trim();
+    } catch {
+      out[field] = "";
+    }
+  }
+  return out;
+}
+
+export async function discoverLocalEnv() {
+  const [files, cfg, git] = await Promise.all([
+    loadLocalPrivateEnvFiles(),
+    readJsonSafe(ENV_CONFIG_FILE, {vars: []}),
+    readGlobalGitIdentity(),
+  ]);
+  const managedGlobalKeys = new Set(
+    (cfg?.vars || []).filter(v => v && (!v.scope || v.scope === "global")).map(v => v.key),
+  );
+  return {
+    files: files.map(f => ({
+      name: f.name,
+      path: f.path,
+      trusted: f.trusted,
+      reason: f.reason,
+      skippedCount: f.skipped.length,
+      vars: f.entries.map(e => {
+        const secret = isSensitiveEnvKey(e.key);
+        return {
+          key: e.key,
+          secret,
+          preview: secret ? (e.value ? "••••••••" : "") : e.value.slice(0, 80),
+          alreadyManaged: managedGlobalKeys.has(e.key),
+        };
+      }),
+    })),
+    git,
+  };
+}
+
+export async function readLocalEnvForImport({paths = []} = {}) {
+  const requested = Array.isArray(paths) ? new Set(paths.map(p => String(p || ""))) : new Set();
+  const files = await loadLocalPrivateEnvFiles();
+  const vars = [];
+  const seen = new Map();
+  for (const f of files) {
+    if (!f.trusted) continue;
+    if (requested.size > 0 && !requested.has(f.path) && !requested.has(f.name)) continue;
+    for (const e of f.entries) {
+      seen.set(e.key, {key: e.key, value: e.value, secret: isSensitiveEnvKey(e.key), sourceName: f.name});
+    }
+  }
+  for (const item of seen.values()) vars.push(item);
+  return {vars};
 }
 
 // ── Part 1: 完整开发环境中心（环境变量 / Secret / PATH / 别名 / Git 身份 / .env） ──
@@ -122,7 +379,12 @@ async function syncEnvironmentNow({config = {}, secrets = {}}) {
   if (aliases.length !== (config.aliases || []).length || new Set(aliases.map(a => a.name)).size !== aliases.length) throw new Error("Shell 别名无效或重复");
   await validateShellSnippet({shellSnippet});
   const gitCfg = config.git && typeof config.git === "object" ? config.git : {};
-  if (Object.values(gitCfg).some(v => typeof v !== "string" || /[\r\n\0]/.test(v)) || !["", "true", "false", "input"].includes(gitCfg.autoCrlf || "")) throw new Error("Git 配置无效");
+  if (Object.values(gitCfg).some(v => typeof v !== "string" || /[\r\n\0]/.test(v))
+      || !["", "true", "false", "input"].includes(gitCfg.autoCrlf || "")
+      || !["", "ssh", "openpgp"].includes(gitCfg.gpgFormat || "")
+      || !["", "true", "false"].includes(gitCfg.commitGpgSign || "")) {
+    throw new Error("Git 配置无效");
+  }
   const previous = await readJsonSafe(ENV_CONFIG_FILE, {});
 
   // 密钥类环境变量仅驻留进程内存并由启动器定向注入子进程，严禁明文落盘至 config.json / secrets.json / profile.sh
@@ -133,8 +395,8 @@ async function syncEnvironmentNow({config = {}, secrets = {}}) {
   // 生成 POSIX 兼容 profile.sh 供终端、Codex 及所有登录 Shell 自动加载（仅写入非密钥变量，同一 Shell PID 内幂等防重入）
   const lines = [
     "# Managed by PurrCat Environment Hub",
-    `if [ "\${_SOLBRAID_PROFILE_PID:-}" = "$$" ]; then return 0 2>/dev/null || true; fi`,
-    `_SOLBRAID_PROFILE_PID="$$"`,
+    `if [ "\${_GALIAIS_PROFILE_PID:-}" = "$$" ]; then return 0 2>/dev/null || true; fi`,
+    `_GALIAIS_PROFILE_PID="$$"`,
     `[ -f "${path.join(HOME, ".galiais", "env", "toolchain-profile.sh")}" ] && . "${path.join(HOME, ".galiais", "env", "toolchain-profile.sh")}"`,
   ];
   for (const v of persistedVars) {
@@ -162,16 +424,19 @@ async function syncEnvironmentNow({config = {}, secrets = {}}) {
   }
   await atomicWrite(ENV_PROFILE_FILE, lines.join("\n") + "\n", 0o600);
 
-  const sourceLine = `[ "\${_SOLBRAID_PROFILE_PID:-}" != "$$" ] && [ -f "${ENV_PROFILE_FILE}" ] && . "${ENV_PROFILE_FILE}"`;
+  const sourceLine = `[ "\${_GALIAIS_PROFILE_PID:-}" != "$$" ] && [ -f "${ENV_PROFILE_FILE}" ] && . "${ENV_PROFILE_FILE}"`;
   await upsertManagedBlock(path.join(HOME, ".bashrc"), ENV_BLOCK_START, ENV_BLOCK_END, sourceLine, 0o644);
   await upsertManagedBlock(path.join(HOME, ".profile"), ENV_BLOCK_START, ENV_BLOCK_END, sourceLine, 0o644);
 
-  // 同步 Git 全局身份配置
+  // 同步 Git 全局身份与提交签名配置
   const gitPairs = [
     ["user.name", "userName"],
     ["user.email", "userEmail"],
     ["init.defaultBranch", "defaultBranch"],
     ["core.autocrlf", "autoCrlf"],
+    ["user.signingkey", "signingKey"],
+    ["gpg.format", "gpgFormat"],
+    ["commit.gpgsign", "commitGpgSign"],
   ];
   for (const [k, field] of gitPairs) {
     const v = String(gitCfg[field] || "").trim();
@@ -205,60 +470,124 @@ export async function validateShellSnippet({shellSnippet = ""}) {
   } finally { await fs.rm(stage, {recursive: true, force: true}); }
 }
 
-/** 供 agent-hub.mjs 与 claude-host.mjs 在会话启动时加载全局 + 当前项目环境变量与自定义 PATH。 */
-export async function loadEffectiveUserEnv(cwd = null, basePath = "") {
+/** 供 agent-hub.mjs 与 claude-host.mjs 加载分层合并的环境变量并附带来源与覆盖元数据。 */
+export async function loadEffectiveUserEnvDetailed(cwd = null, basePath = "") {
   await mutations.get("environment");
-  const cfg = await readJsonSafe(ENV_CONFIG_FILE, null);
-  const mirrorCfg = await readJsonSafe(path.join(HOME, ".galiais", "toolchains", "mirrors.json"), {});
+  const [cfg, mirrorCfg, localFiles] = await Promise.all([
+    readJsonSafe(ENV_CONFIG_FILE, null),
+    readJsonSafe(path.join(HOME, ".galiais", "toolchains", "mirrors.json"), {}),
+    loadLocalPrivateEnvFiles().catch(() => []),
+  ]);
   const {env: tcEnv, extraBins: tcBins} = buildManagedToolchainEnv(HOME, {PATH: basePath || process.env.PATH || ""}, mirrorCfg);
-  const out = {};
+  const rawOut = {};
+  const meta = {};
+  const secretKeys = new Set();
+  const record = (key, value, source, sourceDetail, isSecret = false) => {
+    const prev = meta[key];
+    rawOut[key] = value;
+    if (isSecret || isSensitiveEnvKey(key)) secretKeys.add(key);
+    meta[key] = {
+      source,
+      sourceDetail: sourceDetail || "",
+      masked: isSecret || isSensitiveEnvKey(key),
+      overridden: Boolean(prev && prev.source !== source),
+      overriddenFrom: prev && prev.source !== source ? prev.source : "",
+    };
+  };
   for (const [k, v] of Object.entries(tcEnv)) {
-    if (k !== "PATH" && v) out[k] = v;
+    if (k !== "PATH" && v) record(k, v, "toolchain", "toolchain-profile.sh", false);
   }
-  if (!cfg) {
-    if (tcBins.length > 0 && tcEnv.PATH) out.PATH = tcEnv.PATH;
-    return out;
+  for (const lf of localFiles) {
+    if (!lf.trusted) continue;
+    for (const entry of lf.entries) {
+      record(entry.key, entry.value, "local_file", lf.name, isSensitiveEnvKey(entry.key));
+    }
   }
   const secrets = inMemoryEnvSecrets;
   const normCwd = cwd ? path.resolve(cwd) : null;
-  const applyVar = (v) => {
+  const applyVar = (v, source, detail) => {
     if (!v || v.enabled === false || !VALID_ENV_KEY.test(String(v.key || "")) || PROTECTED_ENV_KEYS.has(v.key)) return;
     const val = v.secret ? (secrets[v.id] ?? secrets[v.key] ?? "") : String(v.value ?? "");
     if (v.secret && !val) return;
-    out[v.key] = val;
+    record(v.key, val, source, detail, Boolean(v.secret));
   };
-  for (const v of (cfg.vars || [])) {
-    if (!v.scope || v.scope === "global") applyVar(v);
-  }
-  if (normCwd) {
-    for (const v of (cfg.vars || []).slice().sort((a, b) => String(a.scope).length - String(b.scope).length)) {
-      if (typeof v.scope === "string" && v.scope.startsWith("project:")) {
-        const target = path.resolve(v.scope.slice("project:".length));
-        if (normCwd === target || normCwd.startsWith(target.replace(/\/+$/, "") + "/")) applyVar(v);
+  if (cfg) {
+    for (const v of (cfg.vars || [])) {
+      if (!v.scope || v.scope === "global") applyVar(v, "global", "全局托管");
+    }
+    if (normCwd) {
+      for (const v of (cfg.vars || []).slice().sort((a, b) => String(a.scope).length - String(b.scope).length)) {
+        if (typeof v.scope === "string" && v.scope.startsWith("project:")) {
+          const target = path.resolve(v.scope.slice("project:".length));
+          if (normCwd === target || normCwd.startsWith(target.replace(/\/+$/, "") + "/")) {
+            applyVar(v, "project", target);
+          }
+        }
       }
     }
   }
-  const userPaths = Array.isArray(cfg.extraPaths)
+  const expanded = expandEnvMap(rawOut, {...process.env, HOME}, secretKeys);
+  const userPaths = Array.isArray(cfg?.extraPaths)
     ? cfg.extraPaths.map(p => String(p).replace(/^~(?=\/|$)/, HOME).replaceAll("$HOME", HOME)).filter(Boolean)
     : [];
   if (userPaths.length > 0 || tcBins.length > 0) {
-    const merged = [...userPaths, ...tcBins, ...(out.PATH || basePath || process.env.PATH || "").split(":")].filter(Boolean);
-    out.PATH = [...new Set(merged)].join(":");
+    const merged = [...userPaths, ...tcBins, ...(expanded.PATH || basePath || process.env.PATH || "").split(":")].filter(Boolean);
+    expanded.PATH = [...new Set(merged)].join(":");
+    meta.PATH = {
+      source: userPaths.length > 0 ? "global" : "toolchain",
+      sourceDetail: userPaths.length > 0 ? `+${userPaths.length} 自定义目录` : "工具链",
+      masked: false,
+      overridden: false,
+      overriddenFrom: "",
+    };
   }
-  return out;
+  return {env: expanded, meta, secretKeys, userPaths, tcBins};
+}
+
+/** 供 agent-hub.mjs 与 claude-host.mjs 在会话启动时加载全局 + 当前项目环境变量与自定义 PATH。 */
+export async function loadEffectiveUserEnv(cwd = null, basePath = "") {
+  const {env} = await loadEffectiveUserEnvDetailed(cwd, basePath);
+  return env;
 }
 
 export async function getRuntimeEnvSnapshot({cwd, extraEnv = {}} = {}) {
-  const userEnv = await loadEffectiveUserEnv(cwd);
-  const cfg = await readJsonSafe(ENV_CONFIG_FILE, {vars: []});
-  const secretKeys = new Set((cfg.vars || []).filter(v => v.secret).map(v => v.key));
+  const {env: userEnv, meta, secretKeys, userPaths, tcBins} = await loadEffectiveUserEnvDetailed(cwd);
   const merged = {...process.env, ...extraEnv, ...userEnv};
+  const summary = {total: 0, global: 0, project: 0, localFile: 0, toolchain: 0, system: 0, secretCount: 0, overriddenCount: 0};
   const entries = Object.keys(merged).sort().map(key => {
     const raw = String(merged[key] ?? "");
-    const masked = secretKeys.has(key) || SENSITIVE_KEY_RE.test(key);
-    return {key, value: masked ? (raw ? "••••••••" : "") : raw.slice(0, 300), masked};
+    const m = meta[key];
+    const source = m?.source || "system";
+    const masked = Boolean(m?.masked || secretKeys.has(key) || isSensitiveEnvKey(key));
+    const overridden = Boolean(m?.overridden);
+    summary.total++;
+    if (source === "global") summary.global++;
+    else if (source === "project") summary.project++;
+    else if (source === "local_file") summary.localFile++;
+    else if (source === "toolchain") summary.toolchain++;
+    else summary.system++;
+    if (masked) summary.secretCount++;
+    if (overridden) summary.overriddenCount++;
+    return {
+      key,
+      value: masked ? (raw ? "••••••••" : "") : raw.slice(0, 300),
+      masked,
+      source,
+      sourceDetail: m?.sourceDetail || "",
+      overridden,
+      overriddenFrom: m?.overriddenFrom || "",
+    };
   });
-  return {entries};
+  const userPathSet = new Set(userPaths);
+  const tcBinSet = new Set(tcBins);
+  const pathDirs = [...new Set(String(merged.PATH || "").split(":").filter(Boolean))];
+  const pathEntries = await Promise.all(pathDirs.map(async dir => {
+    let dirExists = false;
+    try { dirExists = (await fs.stat(dir)).isDirectory(); } catch {}
+    const source = userPathSet.has(dir) ? "user" : tcBinSet.has(dir) ? "toolchain" : "system";
+    return {dir, exists: dirExists, source};
+  }));
+  return {entries, pathEntries, summary};
 }
 
 async function assertHomeDir(dir, allowMissing = false) {
@@ -413,7 +742,7 @@ export function generateSshKey(params = {}) {
   return serializeMutation("keys", () => generateSshKeyNow(params));
 }
 
-async function generateSshKeyNow({name = "id_ed25519", type = "ed25519", comment = "solbraid-mobile", passphrase = ""}) {
+async function generateSshKeyNow({name = "id_ed25519", type = "ed25519", comment = "galiais-mobile", passphrase = ""}) {
   const safeName = validateKeyName(name);
   if (!["rsa", "ed25519"].includes(type)) throw new Error("不支持的 SSH 密钥类型");
   if (typeof passphrase !== "string" || /[\r\n\0]/.test(passphrase) || Buffer.byteLength(passphrase) > 4096) throw new Error("密钥口令无效");
@@ -433,7 +762,7 @@ async function generateSshKeyNow({name = "id_ed25519", type = "ed25519", comment
       try {
         const pyScript = [
           "import os, pty, select, subprocess, sys",
-          "pw = os.environ.get('SOLBRAID_KEY_PASS', '').encode('utf-8') + b'\\n'",
+          "pw = os.environ.get('GALIAIS_KEY_PASS', '').encode('utf-8') + b'\\n'",
           "m, s = pty.openpty()",
           "p = subprocess.Popen(['/usr/bin/ssh-keygen', '-p', '-f', sys.argv[1]], stdin=s, stdout=s, stderr=s, close_fds=True)",
           "os.close(s)",
@@ -453,12 +782,12 @@ async function generateSshKeyNow({name = "id_ed25519", type = "ed25519", comment
         ].join("\n");
         await execFileAsync("/usr/bin/python3", ["-c", pyScript, stagedKey], {
           timeout: 25_000,
-          env: {...process.env, SOLBRAID_KEY_PASS: passphrase, LC_ALL: "C"},
+          env: {...process.env, GALIAIS_KEY_PASS: passphrase, LC_ALL: "C"},
         });
         encryptedViaPty = true;
       } catch {}
       if (!encryptedViaPty) {
-        await execFileAsync("/usr/bin/ssh-keygen", ["-q", "-p", "-P", "", "-N", passphrase, "-f", stagedKey], {timeout: 25_000});
+        throw new Error("安全加密 SSH 私钥需要 python3 PTY 环境，已拒绝通过命令行参数传递明文口令");
       }
     }
     return await installKeyPair(stagedKey, safeName);
@@ -497,7 +826,7 @@ async function withKeyPassphrase(passphrase, action) {
   const askpass = path.join(stage, "askpass");
   try {
     await fs.writeFile(askpass, "#!/bin/sh\nprintf '%s\\n' " + shellQuote(passphrase) + "\n", {mode: 0o700});
-    return await action({...process.env, SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "solbraid:0"});
+    return await action({...process.env, SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "galiais:0"});
   } finally { await fs.rm(stage, {recursive: true, force: true}); }
 }
 
@@ -740,7 +1069,7 @@ async function prepareSshAuth(host, password, baseEnvObj, interactive = false) {
     }
     lines.push("*) exit 1;;", "esac");
     await fs.writeFile(askpassPath, lines.join("\n") + "\n", {mode: 0o700});
-    return {env: {...baseEnvObj, LC_ALL: "C", SSH_ASKPASS: askpassPath, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "solbraid:0"},
+    return {env: {...baseEnvObj, LC_ALL: "C", SSH_ASKPASS: askpassPath, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "galiais:0"},
       cleanup: () => fs.rm(stage, {recursive: true, force: true})};
   } catch (error) { await fs.rm(stage, {recursive: true, force: true}); throw error; }
 }
@@ -805,12 +1134,12 @@ export async function deploySshKey({hostId, alias, keyName = "id_ed25519", env: 
     `KEY=${shellQuote(pubKey)}`,
     'touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys',
     'grep -qxF "$KEY" ~/.ssh/authorized_keys || printf "%s\\n" "$KEY" >> ~/.ssh/authorized_keys',
-    'echo "SOLBRAID_KEY_DEPLOYED"',
+    'echo "GALIAIS_KEY_DEPLOYED"',
   ].join(" && ");
   return await withSshAuthEnv(host, password, baseEnvObj, async ({env}) => {
     const args = [...commonSshArgs(host, {batch: true}), host.alias, remoteScript];
     const {stdout} = await execFileAsync("/usr/bin/ssh", args, {timeout: 22_000, env});
-    if (!stdout.includes("SOLBRAID_KEY_DEPLOYED")) throw new Error("远端未确认公钥写入");
+    if (!stdout.includes("GALIAIS_KEY_DEPLOYED")) throw new Error("远端未确认公钥写入");
     return {ok: true, keyName: safeKey};
   });
 }
@@ -921,7 +1250,7 @@ async function startSshTunnelNow({id, hostId, alias, nativeKeys, mode = "local",
       : ["-D", "127.0.0.1:" + lp];
   return withSshAuthEnv(host, resolvedPassword, baseEnvObj, async ({env}) => {
     // 控制套接字只会在认证完成后建立，转发请求成功后才能报告运行中。
-    const controlDir = await fs.mkdtemp("/tmp/solbraid-ssh-");
+    const controlDir = await fs.mkdtemp("/tmp/galiais-ssh-");
     const controlPath = path.join(controlDir, "ctl");
     const keepAlive = Math.max(10, Math.min(300, Number(host.keepAliveSec) || 30));
     const args = ["-N", "-M", "-S", controlPath, ...commonSshArgs(host, {batch: true}),

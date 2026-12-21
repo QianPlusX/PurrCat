@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	solbraidAndroidPackage  = "com.galiais.agent"
-	solbraidUsbAttachAction = "com.galiais.agent.ACTION_PC_USB_ATTACHED"
-	solbraidUsbReceiverComp = "com.galiais.agent/.engine.UsbPcBridgeReceiver"
+	galiaisAndroidPackage  = "com.galiais.agent"
+	galiaisUsbAttachAction = "com.galiais.agent.ACTION_PC_USB_ATTACHED"
+	galiaisUsbReceiverComp = "com.galiais.agent/.engine.UsbPcBridgeReceiver"
 	defaultAdbServerAddr    = "127.0.0.1:5037"
 )
 
@@ -28,8 +28,8 @@ type UsbPhoneInfo struct {
 	Serial            string `json:"serial"`
 	State             string `json:"state"`
 	Model             string `json:"model,omitempty"`
-	SolbraidInstalled bool   `json:"solbraidInstalled"`
-	SolbraidRunning   bool   `json:"solbraidRunning"`
+	GaliaisInstalled bool   `json:"galiaisInstalled"`
+	GaliaisRunning   bool   `json:"galiaisRunning"`
 	Reversed          bool   `json:"reversed"`
 	ConnectedAt       int64  `json:"connectedAt"`
 	LastSyncedAt      int64  `json:"lastSyncedAt"`
@@ -37,7 +37,7 @@ type UsbPhoneInfo struct {
 
 // UsbPhoneWatcher monitors plugged-in Android devices via ADB host:track-devices
 // (event-driven, zero polling), automatically sets up `adb reverse` to the local
-// Solbraid PC Agent port, detects phones running Solbraid, and wakes them immediately.
+// Galiais PC Agent port, detects phones running Galiais, and wakes them immediately.
 type UsbPhoneWatcher struct {
 	port       int
 	adbAddr    string
@@ -75,8 +75,8 @@ func (w *UsbPhoneWatcher) Snapshot() []UsbPhoneInfo {
 	return out
 }
 
-// ReadySolbraidCount returns the number of connected USB phones with Solbraid installed and reverse tunnel active.
-func (w *UsbPhoneWatcher) ReadySolbraidCount() int {
+// ReadyGaliaisCount returns the number of connected USB phones with Galiais installed and reverse tunnel active.
+func (w *UsbPhoneWatcher) ReadyGaliaisCount() int {
 	if w == nil {
 		return 0
 	}
@@ -84,7 +84,7 @@ func (w *UsbPhoneWatcher) ReadySolbraidCount() int {
 	defer w.mu.RUnlock()
 	n := 0
 	for _, d := range w.devices {
-		if d.Reversed && (d.SolbraidInstalled || d.SolbraidRunning) {
+		if d.Reversed && (d.GaliaisInstalled || d.GaliaisRunning) {
 			n++
 		}
 	}
@@ -267,13 +267,13 @@ func (w *UsbPhoneWatcher) provisionDevice(ctx context.Context, serial string) {
 	subCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	// 1. Inspect device model & whether Solbraid is installed / actively running.
+	// 1. Inspect device model & whether Galiais is installed / actively running.
 	model := strings.TrimSpace(w.adbShell(subCtx, serial, "getprop ro.product.model"))
-	pmOut := strings.TrimSpace(w.adbShell(subCtx, serial, "pm path "+solbraidAndroidPackage))
+	pmOut := strings.TrimSpace(w.adbShell(subCtx, serial, "pm path "+galiaisAndroidPackage))
 	installed := strings.Contains(pmOut, "package:")
 	running := false
 	if installed {
-		pidOut := strings.TrimSpace(w.adbShell(subCtx, serial, "pidof "+solbraidAndroidPackage+" 2>/dev/null || ps -A 2>/dev/null | grep -F "+solbraidAndroidPackage))
+		pidOut := strings.TrimSpace(w.adbShell(subCtx, serial, "pidof "+galiaisAndroidPackage+" 2>/dev/null || ps -A 2>/dev/null | grep -F "+galiaisAndroidPackage))
 		running = pidOut != ""
 	}
 
@@ -285,19 +285,19 @@ func (w *UsbPhoneWatcher) provisionDevice(ctx context.Context, serial string) {
 		}
 	}
 
-	// 3. If Solbraid is running on the phone, send a zero-secret wake trigger so it auto-recognizes this PC immediately!
+	// 3. If Galiais is running on the phone, send a zero-secret wake trigger so it auto-recognizes this PC immediately!
 	if reversed && running {
-		_ = w.adbShell(subCtx, serial, "am broadcast -a "+solbraidUsbAttachAction+" -n "+solbraidUsbReceiverComp+" >/dev/null 2>&1")
+		_ = w.adbShell(subCtx, serial, "am broadcast -a "+galiaisUsbAttachAction+" -n "+galiaisUsbReceiverComp+" >/dev/null 2>&1")
 	}
 
 	now := time.Now().UnixMilli()
 	var newlyDetected *UsbPhoneInfo
 	w.mu.Lock()
 	if dev, ok := w.devices[serial]; ok && dev.State == "device" {
-		wasReady := dev.Reversed && (dev.SolbraidInstalled || dev.SolbraidRunning)
+		wasReady := dev.Reversed && (dev.GaliaisInstalled || dev.GaliaisRunning)
 		dev.Model = model
-		dev.SolbraidInstalled = installed
-		dev.SolbraidRunning = running
+		dev.GaliaisInstalled = installed
+		dev.GaliaisRunning = running
 		dev.Reversed = reversed
 		dev.LastSyncedAt = now
 		if reversed && (installed || running) && !wasReady {

@@ -13,7 +13,7 @@ import {fileURLToPath} from "node:url";
 export function testCiComponents() {
   const script = fileURLToPath(new URL("../.github/scripts/fetch-components.cjs", import.meta.url));
   const source = fs.readFileSync(script, "utf8"), require = createRequire(script);
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-ci-components-")), previous = process.cwd();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-ci-components-")), previous = process.cwd();
   const digest = value => createHash("sha256").update(value).digest("hex");
   try {
     process.chdir(root);
@@ -27,7 +27,7 @@ export function testCiComponents() {
       {file: "offline/arm64-v8a/libpayload_tools.so", sha256: installer.sha256},
       {file: "runtime/plan.tgz", sha256: manifest.plan.sha256},
     ];
-    const archiveName = `solbraid-components-arm64-${digest(JSON.stringify(bundled))}.zip`;
+    const archiveName = `galiais-components-arm64-${digest(JSON.stringify(bundled))}.zip`;
     for (const scenario of ["exact", "rebuild", "corrupt-input", "corrupt-rebuild", "missing"]) {
       fs.rmSync("downloads", {recursive: true, force: true});
       fs.mkdirSync("seed/offline/arm64-v8a", {recursive: true}); fs.mkdirSync("seed/runtime", {recursive: true});
@@ -55,7 +55,7 @@ export function testCiComponents() {
                 const contents = execFileSync("unzip", ["-p", argv[3], "offline/arm64-v8a/libpayload_tools.so"], {encoding: "utf8"});
                 assert.equal(contents, "new installer"); uploaded++; return "";
               }
-              if (argv.includes("--slurp")) return JSON.stringify([scenario === "missing" ? [] : [{id: 22, name: scenario === "exact" ? archiveName : `solbraid-components-arm64-${"a".repeat(64)}.zip`, state: "uploaded", updated_at: "2026-11-29"}]]);
+              if (argv.includes("--slurp")) return JSON.stringify([scenario === "missing" ? [] : [{id: 22, name: scenario === "exact" ? archiveName : `galiais-components-arm64-${"a".repeat(64)}.zip`, state: "uploaded", updated_at: "2026-11-29"}]]);
               if (argv.includes("--jq")) return "11";
               fs.writeFileSync(options.stdio[1], fs.readFileSync("seed.zip")); return "";
             }

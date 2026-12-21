@@ -68,7 +68,7 @@ fun SuperAgentSettingsScreen(
     }
     val activeCount = remember(tickets) { tickets.count { it.active } }
 
-    SubPageScaffold(title = "Super-Agent 编排", onBack = onBack, snackbar = snackbar) {
+    SubPageScaffold(title = "Super Agent 编排", onBack = onBack, snackbar = snackbar) {
         CrispCard(padding = PaddingValues(14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -152,7 +152,7 @@ internal fun RoleRouteConfig.withRoleModel(rawId: String?, catalog: List<ModelOp
 }
 
 @Composable
-private fun RoleRouteConfigCard(
+internal fun RoleRouteConfigCard(
     app: GaliaisApplication,
     roleId: String,
     title: String,
@@ -160,30 +160,40 @@ private fun RoleRouteConfigCard(
     settings: SettingsState,
     runtimeReady: Boolean,
     availableAgents: List<Pair<String, String>>,
+    draft: RoleRouteConfig? = null,
+    onDraft: ((RoleRouteConfig) -> Unit)? = null,
 ) {
-    val route = settings.roleRoutes[roleId] ?: RoleRouteConfig(engineId = "codex")
+    val route = draft ?: settings.roleRoutes[roleId] ?: RoleRouteConfig(engineId = "codex")
+    fun save(next: RoleRouteConfig) {
+        if (draft == null) app.settings.setRoleRoute(roleId, next) else checkNotNull(onDraft)(next)
+    }
     val engine = remember(route.engineId) { EngineKind.of(route.engineId) }
     val resolvedProviderId = route.providerId ?: settings.defaultProviderIdFor(engine)
     var modelDraft by remember(roleId, route.engineId, route.providerId, route.model) {
         mutableStateOf(route.model.orEmpty())
     }
+    val provider = remember(resolvedProviderId, settings.providers, settings.routingGroups) {
+        settings.provider(resolvedProviderId)?.takeIf { it.enabled }
+    }
+    val configured = remember(provider, settings.customReasoningEfforts, settings.customServiceTiers) {
+        provider?.configuredModels(
+            extraCustomEfforts = settings.customReasoningEfforts,
+            extraCustomTiers = settings.customServiceTiers,
+        ).orEmpty()
+    }
+    // Keep the current catalog visible during a refresh. Never carry it across routes.
+    var models by remember(engine, resolvedProviderId, provider, configured, runtimeReady) { mutableStateOf(configured) }
+    var loadingModels by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableIntStateOf(0) }
-    var models by remember(route.engineId, resolvedProviderId, runtimeReady, refreshTick) { mutableStateOf<List<ModelOption>>(emptyList()) }
-    var loadingModels by remember(route.engineId, resolvedProviderId, runtimeReady, refreshTick) { mutableStateOf(false) }
-
-    LaunchedEffect(route.engineId, resolvedProviderId, runtimeReady, settings.providers, refreshTick) {
-        if (!runtimeReady) {
-            models = emptyList()
-            loadingModels = false
-            return@LaunchedEffect
-        }
+    LaunchedEffect(engine, resolvedProviderId, provider, configured, runtimeReady, refreshTick) {
+        if (!runtimeReady) return@LaunchedEffect
         loadingModels = true
         try {
-            models = app.conversations.modelsForEngine(engine, route.providerId)
+            models = app.conversations.modelsForEngine(engine, resolvedProviderId.orEmpty())
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
-            models = emptyList()
+            models = configured
         } finally {
             loadingModels = false
         }
@@ -203,12 +213,13 @@ private fun RoleRouteConfigCard(
     }
 
     fun applyModel(id: String?) {
-        val current = app.settings.state.value.roleRoutes[roleId] ?: route
+        val current = draft ?: app.settings.state.value.roleRoutes[roleId] ?: route
         if (current.engineId != route.engineId || current.providerId != route.providerId) return
         val next = current.withRoleModel(id, models)
         modelDraft = next.model.orEmpty()
         if (current == next) return
-        app.settings.setRoleRoute(roleId, next)
+        save(next)
+        if (draft != null) return
         if (current.effort != null && next.effort == null) {
             app.conversations.notify("所选模型不支持原推理强度，已切换为自动")
         } else {
@@ -228,7 +239,7 @@ private fun RoleRouteConfigCard(
 
             SolChoiceGrid(availableAgents, isSelected = { it == route.engineId }) { id ->
                 if (route.engineId != id) {
-                    app.settings.setRoleRoute(roleId, route.copy(engineId = id, model = null, effort = null))
+                    save(route.copy(engineId = id, model = null, effort = null))
                 }
             }
 
@@ -237,7 +248,7 @@ private fun RoleRouteConfigCard(
                     "服务商", listOf(null to "跟随默认", "" to "官方服务商") + selectableProviders.map { it.id to it.name },
                     route.providerId, enabled = true, icon = GaliaisIcons.Server,
                 ) { id ->
-                    if (id != route.providerId) app.settings.setRoleRoute(roleId, route.copy(providerId = id, model = null, effort = null))
+                    if (id != route.providerId) save(route.copy(providerId = id, model = null, effort = null))
                 }
             }
 
@@ -263,7 +274,7 @@ private fun RoleRouteConfigCard(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GaliaisTextField(
                         value = modelDraft,
-                        onValueChange = { modelDraft = it },
+                        onValueChange = { if (draft == null) modelDraft = it else applyModel(it) },
                         label = { Text("自定义模型 ID") },
                         placeholder = { Text("留空跟随引擎默认") },
                         singleLine = true,
@@ -272,14 +283,14 @@ private fun RoleRouteConfigCard(
                         textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
                         modifier = Modifier.weight(1f),
                     )
-                    SecondaryPillButton("应用", onClick = { applyModel(modelDraft) })
+                    if (draft == null) SecondaryPillButton("应用", onClick = { applyModel(modelDraft) })
                 }
             }
 
             AgentOptionChips(
                 "推理强度", listOf(null to "自动") + efforts.map { it to effortLabel(it) }, route.effort,
                 enabled = true, icon = GaliaisIcons.Lightbulb,
-            ) { app.settings.setRoleRoute(roleId, route.copy(effort = it)) }
+            ) { save(route.copy(effort = it)) }
         }
     }
 }

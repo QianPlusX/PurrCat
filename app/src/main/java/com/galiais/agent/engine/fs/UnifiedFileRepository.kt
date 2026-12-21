@@ -1,5 +1,6 @@
 package com.galiais.agent.engine.fs
 
+import com.galiais.agent.engine.galiaisPreferences
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -58,7 +59,7 @@ internal object TargetWrites {
 }
 
 /**
- * Solbraid 统一多域虚拟文件系统仓库：
+ * Galiais 统一多域虚拟文件系统仓库：
  * - 管理四域存储（Linux 工作区 / Linux Root / 手机宿主 Root / 手机外部存储与 SAF 目录）；
  * - 容器内遇到权限受限目录时（Root 模式下）自动透明提权至常驻 `RootFsDaemon`，杜绝无权限报错；
  * - 提供多标签页、跨存储域剪贴板、后台流式传输队列、书签、回收站、编码读写、归档、全文搜索与磁盘分析。
@@ -93,7 +94,7 @@ class UnifiedFileRepository(
     }
 
     fun stopFolderIndex() = folderSizes.stopWatching()
-    private val prefs = app.getSharedPreferences("solbraid-files-v2", Context.MODE_PRIVATE)
+    private val prefs = app.galiaisPreferences("galiais-files-v2")
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
 
     private val tabsFlow = MutableStateFlow(
@@ -603,22 +604,35 @@ class UnifiedFileRepository(
 
     // ── 核心目录枚举与元数据（自动透明提权，永不误报无权限） ────────────────
 
+    private val appStorageRoots by lazy {
+        (app.getExternalFilesDirs(null) + app.externalCacheDirs).filterNotNull().map { it.absolutePath }
+    }
+
+    internal fun isAppStorageDirectory(path: String): Boolean {
+        val directory = normalizeVfsPath(path)
+        return appStorageRoots.any { directory == it || directory.startsWith("$it/") }
+    }
+
     suspend fun list(scope: FileScope, path: String, includeHidden: Boolean = false): List<FileNode> = withContext(Dispatchers.IO) {
         val norm = normalizeVfsPath(path)
         if (scope == FileScope.ANDROID_STORAGE && norm.startsWith("saf://")) {
             return@withContext listSafPath(norm, includeHidden)
         }
         val phys = physicalPathFor(scope, path)
+        // Scoped storage can hide public entries. A successful empty read inside our own
+        // files or cache directory is conclusive and needs neither root nor a wider grant.
+        val restrictedStorage = scope == FileScope.ANDROID_STORAGE &&
+            !LocalFsHelper.hasAllFilesAccess(app) && !isAppStorageDirectory(phys)
         val rawNodes = when {
             usesRootBackend(scope) -> rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
-            scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) && hasRoot ->
+            restrictedStorage && hasRoot ->
                 rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
             else -> {
                 val local = LocalFsHelper.listLocalDirectoryOrNull(File(phys), scope, norm) { File(physicalPathFor(scope, it)) }
                 when {
-                    local != null && !(scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) && local.isEmpty()) -> local
+                    local != null && (!restrictedStorage || local.isNotEmpty()) -> local
                     hasRoot -> rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
-                    scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) ->
+                    restrictedStorage ->
                         throw IllegalStateException("尚未授予「所有文件访问权限」，请点击上方按钮授权或挂载外部 SAF 目录")
                     else -> throw IllegalStateException("无权访问目录或目录不存在：$norm")
                 }
@@ -975,7 +989,7 @@ class UnifiedFileRepository(
             LocalFsHelper.withGuestParent(root, phys, createParents = true) { pinned ->
                 val (targetFile, origMode) = LocalFsHelper.resolveWritableTargetPreservingSymlink(pinned, root)
                 targetFile.parentFile?.mkdirs()
-                val tmp = File(targetFile.parentFile, ".solbraid-edit-${UUID.randomUUID()}.tmp")
+                val tmp = File(targetFile.parentFile, ".galiais-edit-${UUID.randomUUID()}.tmp")
                 val modeToApply = origMode ?: createModeOctal?.trim()?.toIntOrNull(8)
                 val fd = android.system.Os.open(tmp.path, android.system.OsConstants.O_CREAT or
                     android.system.OsConstants.O_EXCL or android.system.OsConstants.O_WRONLY, 0x1A4)

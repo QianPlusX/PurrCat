@@ -334,8 +334,8 @@ async function privateEndpoint(profile) {
 export async function handleBrowserCdp(params = {}, defaultPort = 9222, isolated = false) {
   const act = String(params.action || "tabs").trim().toLowerCase();
   let port = Math.max(1024, Math.min(65535, Number(params.cdpPort) || defaultPort || 9222));
-  const privateProfile = path.join(os.homedir(), ".solbraid-pc-agent", "headless-browser");
-  const profileDir = isolated ? privateProfile : path.join(os.homedir(), ".solbraid-pc-agent", `cdp-profile-${port}`);
+  const privateProfile = path.join(os.homedir(), ".galiais-pc-agent", "headless-browser");
+  const profileDir = isolated ? privateProfile : path.join(os.homedir(), ".galiais-pc-agent", `cdp-profile-${port}`);
   let pipeSess = act !== "launch" ? pipeSessions.get(profileDir) : null;
   if (pipeSess?.closed) {
     pipeSessions.delete(profileDir);
@@ -389,7 +389,7 @@ export async function handleBrowserCdp(params = {}, defaultPort = 9222, isolated
     try {
       tabs = await fetchCdpTargets(port, act === "tabs" || act === "open" || act === "close");
     } catch (err) {
-      throw new Error(`无法连接本机 CDP 浏览器 127.0.0.1:${port} · ${err.message}。请运行 solbraid pc browser --json '{"action":"launch"}' 启动 Chrome 或 Edge 并开启调试端口。`);
+      throw new Error(`无法连接本机 CDP 浏览器 127.0.0.1:${port} · ${err.message}。请运行 galiais pc browser --json '{"action":"launch"}' 启动 Chrome 或 Edge 并开启调试端口。`);
     }
   }
 
@@ -533,7 +533,7 @@ export async function handleBrowserCdp(params = {}, defaultPort = 9222, isolated
           y: Math.round(r.top + r.height / 2),
         });
       }
-      window.__solbraidRefs = refs;
+      window.__galiaisRefs = refs;
       return {ok: true, title: document.title, url: location.href, viewport: {w: window.innerWidth, h: window.innerHeight}, count: elements.length, elements};
     })()`;
     const res = await execCdp("Runtime.evaluate", {expression: expr, returnByValue: true});
@@ -566,7 +566,7 @@ export async function handleBrowserCdp(params = {}, defaultPort = 9222, isolated
     if (!hasCoords) {
       if (!ref && !sel) throw new Error("click 需要 ref、selector 或坐标 x 和 y");
       const locateExpr = `(() => {
-        const el = ${ref ? `(window.__solbraidRefs && window.__solbraidRefs[${JSON.stringify(ref)}])` : `document.querySelector(${JSON.stringify(sel)})`};
+        const el = ${ref ? `(window.__galiaisRefs && window.__galiaisRefs[${JSON.stringify(ref)}])` : `document.querySelector(${JSON.stringify(sel)})`};
         if (!el || !el.isConnected) return {ok:false, error:"未找到元素，请重新运行 snapshot 刷新元素编号"};
         el.scrollIntoView({block:"center", inline:"center"});
         const r = el.getBoundingClientRect();
@@ -578,7 +578,7 @@ export async function handleBrowserCdp(params = {}, defaultPort = 9222, isolated
       meta = {tag: v.tag, text: v.text};
       if (v.zeroBox) {
         await execCdp("Runtime.evaluate", {
-          expression: `(() => { const el = ${ref ? `(window.__solbraidRefs && window.__solbraidRefs[${JSON.stringify(ref)}])` : `document.querySelector(${JSON.stringify(sel)})`}; el?.click(); })()`,
+          expression: `(() => { const el = ${ref ? `(window.__galiaisRefs && window.__galiaisRefs[${JSON.stringify(ref)}])` : `document.querySelector(${JSON.stringify(sel)})`}; el?.click(); })()`,
           returnByValue: true,
         });
         return {ok: true, targetId: target.id, method: "dom_click", ...meta};
@@ -601,7 +601,7 @@ export async function handleBrowserCdp(params = {}, defaultPort = 9222, isolated
     if (!ref && !sel) throw new Error("type 需提供 ref 或 CSS selector");
     const clear = params.clear !== false;
     const focusExpr = `(() => {
-      const el = ${ref ? `(window.__solbraidRefs && window.__solbraidRefs[${JSON.stringify(ref)}])` : `document.querySelector(${JSON.stringify(sel)})`};
+      const el = ${ref ? `(window.__galiaisRefs && window.__galiaisRefs[${JSON.stringify(ref)}])` : `document.querySelector(${JSON.stringify(sel)})`};
       if (!el || !el.isConnected) return {ok:false, error:"未匹配到输入框"};
       el.scrollIntoView({block:"center"});
       el.focus();

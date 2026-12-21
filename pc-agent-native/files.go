@@ -9,9 +9,25 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const maxTransferBytes = 32 * 1024 * 1024
+
+var atomicUploadsMu sync.Mutex
+var atomicUploads = map[string]string{}
+
+func isSafeTransferID(id string) bool {
+	if len(id) == 0 || len(id) > 80 {
+		return false
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
 
 func expandPath(raw string) string {
 	p := strings.TrimSpace(raw)
@@ -68,8 +84,8 @@ func isProtectedAgentConfigPath(p string, writeOp bool) bool {
 		return false
 	}
 	canonTarget := resolveCanonicalPath(p)
-	agentDir := resolveCanonicalPath(filepath.Join(home, ".solbraid-pc-agent"))
-	if !isWithinDir(canonTarget, agentDir) {
+	agentDir := resolveCanonicalPath(filepath.Join(home, desktopDir))
+	if !isWithinDir(canonTarget, agentDir) && !isWithinDir(canonTarget, resolveCanonicalPath(filepath.Join(home, previousDesktop))) {
 		return false
 	}
 	if writeOp {
@@ -98,9 +114,9 @@ func handleFilesAction(params map[string]any) (map[string]any, error) {
 	if target == "" {
 		return nil, fmt.Errorf("缺少 path 参数")
 	}
-	isWriteAct := act == "write" || act == "write_base64" || act == "write_chunk" || act == "mkdir" || act == "move" || act == "delete"
+	isWriteAct := act == "write" || act == "write_base64" || act == "write_chunk" || act == "write_chunk_atomic" || act == "mkdir" || act == "move" || act == "delete"
 	if isProtectedAgentConfigPath(target, isWriteAct) {
-		return nil, fmt.Errorf("文件接口禁止访问电脑代理的配置目录 ~/.solbraid-pc-agent")
+		return nil, fmt.Errorf("文件接口禁止访问电脑代理的配置目录 ~/.galiais-pc-agent")
 	}
 
 	switch act {
@@ -264,7 +280,22 @@ func handleFilesAction(params map[string]any) (map[string]any, error) {
 			"base64":    base64.StdEncoding.EncodeToString(buf[:n]),
 		}, nil
 
-	case "write_chunk":
+	case "write_chunk", "write_chunk_atomic":
+		atomic := act == "write_chunk_atomic"
+		transferID := strings.TrimSpace(paramStr(params, "transferId", ""))
+		if atomic && !isSafeTransferID(transferID) {
+			return nil, fmt.Errorf("无效 transferId")
+		}
+		if atomic && paramBool(params, "cancel", false) {
+			atomicUploadsMu.Lock()
+			staged := atomicUploads[transferID]
+			delete(atomicUploads, transferID)
+			atomicUploadsMu.Unlock()
+			if staged != "" {
+				_ = os.Remove(staged)
+			}
+			return map[string]any{"ok": true, "cancelled": true}, nil
+		}
 		raw, err := base64.StdEncoding.DecodeString(paramStr(params, "base64", ""))
 		if err != nil {
 			return nil, fmt.Errorf("base64 解码失败: %w", err)
@@ -282,26 +313,53 @@ func handleFilesAction(params map[string]any) (map[string]any, error) {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return nil, err
 		}
+		writePath := target
+		if atomic {
+			writePath = filepath.Join(filepath.Dir(target), ".galiais-upload-"+transferID+".tmp")
+			atomicUploadsMu.Lock()
+			if prev, exists := atomicUploads[transferID]; exists && prev != writePath {
+				atomicUploadsMu.Unlock()
+				return nil, fmt.Errorf("transferId 目标路径不一致")
+			}
+			atomicUploads[transferID] = writePath
+			atomicUploadsMu.Unlock()
+		}
 		flags := os.O_CREATE | os.O_WRONLY
 		if paramBool(params, "truncate", false) {
 			flags |= os.O_TRUNC
 		}
-		f, err := os.OpenFile(target, flags, 0o644)
+		f, err := os.OpenFile(writePath, flags, 0o644)
 		if err != nil {
 			return nil, err
 		}
-		defer f.Close()
 		if len(raw) > 0 {
 			if _, err := f.WriteAt(raw, offset); err != nil {
+				_ = f.Close()
 				return nil, err
 			}
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		eof := paramBool(params, "eof", false)
+		if atomic && eof {
+			if err := os.Rename(writePath, target); err != nil {
+				_ = os.Remove(writePath)
+				atomicUploadsMu.Lock()
+				delete(atomicUploads, transferID)
+				atomicUploadsMu.Unlock()
+				return nil, err
+			}
+			atomicUploadsMu.Lock()
+			delete(atomicUploads, transferID)
+			atomicUploadsMu.Unlock()
 		}
 		return map[string]any{
 			"ok":     true,
 			"path":   target,
 			"offset": offset,
 			"bytes":  len(raw),
-			"eof":    paramBool(params, "eof", false),
+			"eof":    eof,
 		}, nil
 
 	case "mkdir":
@@ -316,7 +374,7 @@ func handleFilesAction(params map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("move 需提供 dest")
 		}
 		if isProtectedAgentConfigPath(dst, true) {
-			return nil, fmt.Errorf("禁止将文件移入电脑代理的配置目录 ~/.solbraid-pc-agent")
+			return nil, fmt.Errorf("禁止将文件移入电脑代理的配置目录 ~/.galiais-pc-agent")
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return nil, err

@@ -29,7 +29,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.CoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,8 +46,8 @@ import com.galiais.agent.RuntimeKeepAliveManager
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.RUNTIME_MODE_ROOT
 import com.galiais.agent.engine.SettingsState
-import com.galiais.agent.engine.mobile.SolbraidAccessibilityService
-import com.galiais.agent.engine.mobile.SolbraidNotificationListenerService
+import com.galiais.agent.engine.mobile.GaliaisAccessibilityService
+import com.galiais.agent.engine.mobile.GaliaisNotificationListenerService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -61,21 +63,22 @@ internal fun RuntimeKeepAliveSection(
     activeMode: String,
     rootAvailable: Boolean?,
     runtimeReady: Boolean,
+    scope: CoroutineScope,
+    actionStatus: MutableState<String?>,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val diag by app.runtime.keepAlive.collectAsState()
-    val notifBound by SolbraidNotificationListenerService.connected.collectAsState()
-    val a11yBound by SolbraidAccessibilityService.connected.collectAsState()
+    val notifBound by GaliaisNotificationListenerService.connected.collectAsState()
+    val a11yBound by GaliaisAccessibilityService.connected.collectAsState()
     val isProot = activeMode == RUNTIME_MODE_PROOT
-    var busyLabel by remember { mutableStateOf<String?>(null) }
-    var showDetails by remember { mutableStateOf(false) }
+    var busyLabel by actionStatus
+    var showDetails by rememberSaveable { mutableStateOf(false) }
     var confirmPrivAppInstall by remember { mutableStateOf(false) }
     val pickModuleApkLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             busyLabel = "正在校验并暂存新版 APK 到系统模块…"
-            val stagedFile = java.io.File(context.cacheDir, "solbraid-sysmod-update.apk")
+            val stagedFile = java.io.File(context.cacheDir, "galiais-sysmod-update.apk")
             try {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { input ->
@@ -133,7 +136,7 @@ internal fun RuntimeKeepAliveSection(
         }
     }
 
-    SectionLabel("后台保活")
+    SectionLabel("后台保活", Modifier.settingsAnchor(SettingsTarget.BACKGROUND))
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(11.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -145,9 +148,9 @@ internal fun RuntimeKeepAliveSection(
                 )
                 Text(
                     if (isProot) {
-                        "配合 Shizuku 或 ADB 调整本应用的电池与后台权限。系统强行停止后需要手动打开应用。"
+                        "通过 Shizuku 或 ADB 配置电池与后台权限；强行停止后需手动重启"
                     } else {
-                        "隔离 Cgroup、调整进程 OOM 优先级并按需持有唤醒锁；空闲时释放本功能持有的唤醒锁与网络锁。"
+                        "通过 Cgroup、OOM 优先级与按需唤醒锁维持后台运行，空闲自动释放"
                     },
                     style = SolTheme.typography.bodySmall,
                     color = G.inkMuted,
@@ -223,7 +226,7 @@ internal fun RuntimeKeepAliveSection(
 
                 SettingsToggleRow(
                     title = "进程优先级与 Cgroup 守护",
-                    subtitle = "运行时调整应用和子进程的 OOM 优先级与控制组，不修改系统分区。关闭后需手动恢复控制组设置。",
+                    subtitle = "调整应用与子进程 OOM 优先级和控制组，不改系统分区；关闭后需手动恢复",
                     checked = settings.chrootSystemHardening,
                     enabled = busyLabel == null,
                     onCheckedChange = { enabled ->
@@ -253,7 +256,7 @@ internal fun RuntimeKeepAliveSection(
                 Hairline()
                 SettingsToggleRow(
                     title = "按需唤醒锁守卫",
-                    subtitle = "空闲时休眠；后台任务运行期间持有内核 WakeLock，结束后立即释放",
+                    subtitle = "任务运行期间持有内核 WakeLock，空闲立即释放",
                     checked = settings.chrootPowerGuard,
                     enabled = busyLabel == null,
                     onCheckedChange = { enabled ->
@@ -306,7 +309,7 @@ internal fun RuntimeKeepAliveSection(
                 SettingsToggleRow(
                     title = if (diag.bootDirAvailable) "开机自启脚本 · service.d" else "开机自动恢复",
                     subtitle = if (diag.bootDirAvailable) {
-                        if (diag.bootScriptInstalled) "已安装 /data/adb/service.d/99-solbraid-chroot.sh"
+                        if (diag.bootScriptInstalled) "已安装 /data/adb/service.d/99-galiais-chroot.sh"
                         else "安装 service.d 开机脚本，重启后自动初始化运行环境"
                     } else {
                         "重启手机后自动恢复保活策略并尝试拉起环境"
@@ -354,7 +357,7 @@ internal fun RuntimeKeepAliveSection(
                                     diag.systemModulePendingRemove ->
                                         "已标记卸载模块，重启后生效。"
                                     else ->
-                                        "通过 Systemless 模块挂载系统白名单或特权应用，不修改只读分区。安装或卸载后需重启。若启动异常，请在安全模式或 Root 管理器中停用或移除模块。"
+                                        "以 Systemless 模块挂载系统白名单或特权应用，不改只读分区；变更后需重启，异常可在 Root 管理器停用"
                                 },
                                 style = SolTheme.typography.bodySmall,
                                 color = G.inkMuted,
@@ -525,7 +528,7 @@ internal fun RuntimeKeepAliveSection(
                         color = G.ink,
                     )
                     Text(
-                        "后台行为取决于系统设置；设为无限制电池策略可降低被终止的概率。通知使用权和无障碍服务用于相应操控功能。",
+                        "电池策略设为无限制可降低被终止概率；通知使用权与无障碍仅用于对应操控。",
                         style = SolTheme.typography.bodySmall,
                         color = G.inkMuted,
                     )
@@ -635,9 +638,9 @@ internal fun RuntimeKeepAliveSection(
                             }
                         } else {
                             Text(
-                                "• 空闲时释放本功能持有的唤醒锁与网络锁。\n" +
-                                    "• 建议在「最近任务」锁定 $APP_NAME，并将电池策略设为「无限制」。\n" +
-                                    "• 连接 USB 调试后可执行下方命令配置本应用的电池与后台权限：",
+                                "• 空闲自动释放唤醒锁与网络锁\n" +
+                                    "• 建议在「最近任务」锁定 $APP_NAME 并设电池为「无限制」\n" +
+                                    "• 连接 USB 调试后可执行下方命令配置权限：",
                                 style = SolTheme.typography.labelSmall,
                                 color = G.inkMuted,
                             )
@@ -675,12 +678,12 @@ internal fun RuntimeKeepAliveSection(
             },
         ) {
             Text(
-                "将在 /data/adb/modules/solbraid_systemize 创建模块。已挂载的模块会写入 modules_update。重启后加载 Doze 白名单和权限配置，并将当前 APK 和原生组件挂载到 /system/priv-app/Solbraid。",
+                "将在 /data/adb/modules/galiais_systemize 写入模块（已挂载则写入 modules_update），重启后加载 Doze 白名单并将 APK 与原生组件挂载至 /system/priv-app/Galiais。",
                 style = SolTheme.typography.bodySmall,
                 color = G.ink,
             )
             Text(
-                "启用后无法直接覆盖安装。请使用「从 APK 更新模块」并重启，或先标记卸载模块，重启后再安装。若启动异常，请在安全模式或 Root 管理器中停用或移除模块。",
+                "启用后不可直接覆盖安装，请使用「从 APK 更新模块」或先卸载重启。启动异常请在 Root 管理器停用模块。",
                 style = SolTheme.typography.labelSmall,
                 color = G.inkMuted,
             )

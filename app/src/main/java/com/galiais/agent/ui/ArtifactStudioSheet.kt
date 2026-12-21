@@ -101,7 +101,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLEncoder
 
-private const val ARTIFACT_HOST = "artifact.solbraid.local"
+private const val ARTIFACT_HOST = "artifact.galiais.local"
 
 /** 聊天时间线中的内联产物卡片（用于 `<antArtifact>`、Widget 与可预览代码块）。 */
 @Composable
@@ -302,7 +302,13 @@ fun ArtifactStudioSheet(
     // Older single-panel callers supply the owner of their sole host-created artifact.
     val source = if (artifactSources.isEmpty()) artifacts.singleOrNull()?.let { StudioArtifactEntry(it, pluginId) }
         else artifactSources.singleOrNull { it.artifact === current }
-    val currentPluginId = source?.pluginFor(current)?.takeIf { editableContent == current.content }
+    val openedGeneration = remember { hostPlugins.generationId }
+    val openedCwd = remember { cwd }
+    val bridgeOwner = source?.pluginFor(current)?.takeIf { editableContent == current.content }?.let { pid ->
+        hostPlugins.pluginSurfaceKey(snapshot.value, pid, "", cwd)
+            .takeIf { it.canInvokeRpc(openedGeneration, openedCwd) }
+    }
+    val currentPluginId = bridgeOwner?.pluginId
     val recovery = remember(current.id, editableContent) { PreviewRecovery() }
     val latestRecovery by rememberUpdatedState(recovery)
     val latestPluginId by rememberUpdatedState(currentPluginId)
@@ -365,12 +371,12 @@ fun ArtifactStudioSheet(
         // Bind the viewer's two-argument console API to this document generation.
         wv.evaluateJavascript(
             """
-            window.SolbraidStudioBridge = {
-                onConsole: (level, message) => SolbraidStudioNative.onConsole(${JSONObject.quote(token)}, level, message),
-                onRendered: seq => SolbraidStudioNative.onRendered(seq),
-                onWidgetAction: (token, type, payload) => SolbraidStudioNative.onWidgetAction(token, type, payload)
+            window.GaliaisStudioBridge = {
+                onConsole: (level, message) => GaliaisStudioNative.onConsole(${JSONObject.quote(token)}, level, message),
+                onRendered: seq => GaliaisStudioNative.onRendered(seq),
+                onWidgetAction: (token, type, payload) => GaliaisStudioNative.onWidgetAction(token, type, payload)
             };
-            window.SolbraidStudio && window.SolbraidStudio.render($safePayload);
+            window.GaliaisStudio && window.GaliaisStudio.render($safePayload);
             """.trimIndent(), null,
         )
     }
@@ -392,7 +398,7 @@ fun ArtifactStudioSheet(
         val wv = webViewHolder.view ?: return@LaunchedEffect
         if (!pageLoaded || webViewHolder.lastViewport == viewport) return@LaunchedEffect
         webViewHolder.lastViewport = viewport
-        wv.evaluateJavascript("window.SolbraidStudio && window.SolbraidStudio.setViewport(${JSONObject.quote(viewport)});", null)
+        wv.evaluateJavascript("window.GaliaisStudio && window.GaliaisStudio.setViewport(${JSONObject.quote(viewport)});", null)
     }
 
     // 同一授权范围内复用 WebView，插件来源改变时重建原生桥。
@@ -415,6 +421,7 @@ fun ArtifactStudioSheet(
         }
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -423,6 +430,7 @@ fun ArtifactStudioSheet(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(cCanvas)
         var moreActionsMenu by remember { mutableStateOf(false) }
         Surface(
@@ -643,9 +651,9 @@ fun ArtifactStudioSheet(
                                                     }
                                                 }
                                             },
-                                            "SolbraidStudioNative",
+                                            "GaliaisStudioNative",
                                         )
-                                        if (currentPluginId != null) addJavascriptInterface(
+                                        if (bridgeOwner != null) addJavascriptInterface(
                                             object {
                                                 @JavascriptInterface
                                                 fun onPluginRpc(token: String?, reqId: String?, method: String?, paramsJson: String?) {
@@ -657,7 +665,7 @@ fun ArtifactStudioSheet(
                                                         if (webViewHolder.view !== this@apply) return@launch
                                                         var ok = false
                                                         val payload = try {
-                                                            val result = app.runtime.hubRequest("plugin.$pid.$method", JSONObject(paramsJson), timeoutMs = 15_000)
+                                                            val result = bridgeOwner.invokeRpc(app, method, JSONObject(paramsJson))
                                                             ok = true
                                                             result.toString()
                                                         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -667,11 +675,11 @@ fun ArtifactStudioSheet(
                                                         }
                                                         if (document.pluginFor(token, latestCurrent, latestPluginId) != pid) return@launch
                                                         val args = "${JSONObject.quote(token)}, ${JSONObject.quote(reqId)}, $ok, $payload"
-                                                        evaluateJavascript("window.SolbraidStudio?.resolvePluginRpc($args);", null)
+                                                        evaluateJavascript("window.GaliaisStudio?.resolvePluginRpc($args);", null)
                                                     }
                                                 }
                                             },
-                                            "SolbraidPluginRpcBridge",
+                                            "GaliaisPluginRpcBridge",
                                         )
                                         webViewClient = object : ArtifactWebViewClient({ dead ->
                                             if (webViewHolder.view === dead) {
@@ -692,9 +700,11 @@ fun ArtifactStudioSheet(
                                                 val name = uri.lastPathSegment?.takeIf { it in setOf("artifact-viewer.html", "artifact-latex.js", "artifact-mermaid.js", "artifact-renderer.js") }
                                                     ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
                                                 val mime = if (name.endsWith(".html")) "text/html" else "application/javascript"
+                                                val securityHeaders = studioViewerSecurityHeaders()
                                                 if (!app.extensions.hostPlugins.value.safeMode) {
                                                     val overrideStream = runCatching {
-                                                        val rootDir = LinuxRuntime(ctx, app.settings.state.value.runtimeMode ?: com.galiais.agent.engine.RUNTIME_MODE_ROOT).root
+                                                        val mode = app.settings.state.value.effectiveRuntimeMode.ifBlank { com.galiais.agent.engine.RUNTIME_MODE_ROOT }
+                                                        val rootDir = LinuxRuntime(ctx, mode).root
                                                         val overrideDir = java.io.File(rootDir, "home/agent/.galiais/studio-overrides").canonicalFile
                                                         val candidate = java.io.File(overrideDir, name).canonicalFile
                                                         if (candidate.path.startsWith(overrideDir.path + java.io.File.separator) &&
@@ -705,13 +715,13 @@ fun ArtifactStudioSheet(
                                                         } else null
                                                     }.getOrNull()
                                                     if (overrideStream != null) {
-                                                        return WebResourceResponse(mime, "utf-8", overrideStream)
+                                                        return WebResourceResponse(mime, "utf-8", 200, "OK", securityHeaders, overrideStream)
                                                     }
                                                 }
                                                 return runCatching {
-                                                    WebResourceResponse(mime, "utf-8", ctx.assets.open("galiais/runtime/$name"))
+                                                    WebResourceResponse(mime, "utf-8", 200, "OK", securityHeaders, ctx.assets.open("galiais/runtime/$name"))
                                                 }.getOrElse {
-                                                    WebResourceResponse("text/plain", "utf-8", 404, "Missing Asset", emptyMap(), "".byteInputStream())
+                                                    WebResourceResponse("text/plain", "utf-8", 404, "Missing Asset", securityHeaders, "".byteInputStream())
                                                 }
                                             }
 
@@ -740,7 +750,7 @@ fun ArtifactStudioSheet(
                                         pageLoaded = false
                                         contentRendered = false
                                     }
-                                    ArtifactWebViewPool.destroy(wv, "SolbraidStudioNative", "SolbraidPluginRpcBridge")
+                                    ArtifactWebViewPool.destroy(wv, "GaliaisStudioNative", "GaliaisPluginRpcBridge")
                                 },
                                 update = { wv ->
                                     if (webViewHolder.view !== wv) return@AndroidView
@@ -858,7 +868,7 @@ fun ArtifactStudioSheet(
                     if (tab == 0) {
                         CompactActionButton(
                             text = "导出 PDF",
-                            icon = GaliaisIcons.FileLines,
+                            icon = GaliaisIcons.FilePdf,
                             onClick = {
                                 val wv = webViewHolder.view
                                 if (wv == null) {
@@ -929,7 +939,7 @@ fun ArtifactStudioSheet(
                                             tintOverride = G.accent,
                                             onClick = {
                                                 moreActionsMenu = false
-                                                webViewHolder.view?.evaluateJavascript("window.SolbraidStudio?.toggleDevTools();", null)
+                                                webViewHolder.view?.evaluateJavascript("window.GaliaisStudio?.toggleDevTools();", null)
                                             },
                                         )
                                     }
@@ -939,7 +949,7 @@ fun ArtifactStudioSheet(
                                             icon = GaliaisIcons.FileLines,
                                             onClick = {
                                                 moreActionsMenu = false
-                                                webViewHolder.view?.evaluateJavascript("JSON.stringify(window.SolbraidStudio?.getOutline?.() || [])") { raw ->
+                                                webViewHolder.view?.evaluateJavascript("JSON.stringify(window.GaliaisStudio?.getOutline?.() || [])") { raw ->
                                                     val parsed = runCatching {
                                                         val unquoted = org.json.JSONTokener(raw ?: "\"[]\"").nextValue() as? String ?: "[]"
                                                         val arr = org.json.JSONArray(unquoted)
@@ -1064,6 +1074,7 @@ fun ArtifactStudioSheet(
                 }
             })
         }
+        }
     }
     if (showOutline) {
         GaliaisAlertDialog(
@@ -1084,7 +1095,7 @@ fun ArtifactStudioSheet(
                                     .clickable {
                                         showOutline = false
                                         webViewHolder.view?.evaluateJavascript(
-                                            "window.SolbraidStudio?.scrollToHeading(${org.json.JSONObject.quote(hid)});",
+                                            "window.GaliaisStudio?.scrollToHeading(${org.json.JSONObject.quote(hid)});",
                                             null,
                                         )
                                     }
@@ -1330,3 +1341,9 @@ fun ConversationArtifactsSheet(
         }
     }
 }
+
+internal fun studioViewerSecurityHeaders(): Map<String, String> = mapOf(
+    "Content-Security-Policy" to "default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; connect-src 'none'; media-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self'; child-src 'self';",
+    "X-Content-Type-Options" to "nosniff",
+    "Cache-Control" to "no-store",
+)

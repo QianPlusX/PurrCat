@@ -3,6 +3,12 @@ package com.galiais.agent.ui
 import com.galiais.agent.BuildConfig.APP_NAME
 import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,10 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
-import com.galiais.agent.engine.ChatArtifact
-import com.galiais.agent.engine.HostPluginInfo
-import com.galiais.agent.engine.HostPluginSnapshot
-import com.galiais.agent.engine.HostPluginSourceSnapshot
+import com.galiais.agent.engine.*
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
 import kotlinx.coroutines.launch
@@ -50,22 +53,36 @@ fun HostPluginsSection(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
     var showCorePlugins by remember { mutableStateOf(false) }
-    var editingSettings by remember { mutableStateOf<HostPluginInfo?>(null) }
-    var editingGrants by remember { mutableStateOf<HostPluginInfo?>(null) }
+    var editingSettings by remember { mutableStateOf<Pair<HostPluginInfo, String>?>(null) }
+    var editingGrants by remember { mutableStateOf<Pair<HostPluginInfo, String>?>(null) }
     var viewingLogs by remember { mutableStateOf<HostPluginInfo?>(null) }
     var viewingSnapshots by remember { mutableStateOf<HostPluginInfo?>(null) }
-    var snapshotList by remember { mutableStateOf<List<HostPluginSourceSnapshot>>(emptyList()) }
-    var loadingSnapshots by remember { mutableStateOf(false) }
+    var market by remember { mutableStateOf(false) }
+    var workbench by remember { mutableStateOf<HostPluginInfo?>(null) }
     var creatingLocal by remember { mutableStateOf(false) }
     var importingBundle by remember { mutableStateOf(false) }
     var openingPanel by remember { mutableStateOf<Pair<String, ChatArtifact>?>(null) }
     var openingSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingConfirm by remember { mutableStateOf<Triple<String, String, () -> Unit>?>(null) }
-    val q = searchQuery.trim().lowercase()
-    val filteredExt = remember(hostPlugins.extensionPlugins, q) {
-        if (q.isEmpty()) hostPlugins.extensionPlugins
-        else hostPlugins.extensionPlugins.filter { it.name.lowercase().contains(q) || it.id.lowercase().contains(q) || it.description.lowercase().contains(q) }
+    var exporting by remember { mutableStateOf(false) }
+    var pendingExport by remember { mutableStateOf<ByteArray?>(null) }
+    val exportFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val bytes = pendingExport
+        pendingExport = null
+        if (uri != null && bytes != null) scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    checkNotNull(app.contentResolver.openOutputStream(uri, "wt")) { "文件不可写" }.use { it.write(bytes) }
+                }
+                app.conversations.notify("已导出插件文件")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { app.conversations.notify("导出失败 · ${e.message}") }
+        }
     }
+    val q = searchQuery.trim().lowercase()
+    var statusFilter by remember { mutableStateOf(HostPluginFilter.ALL) }
+    val matches = remember(hostPlugins.extensionPlugins, q) { hostPlugins.extensionPlugins.filter { it.matchesPluginQuery(q) } }
+    val filteredExt = remember(matches, statusFilter) { matches.filter(statusFilter::includes) }
     val filteredCore = remember(hostPlugins.corePlugins, q) {
         if (q.isEmpty()) hostPlugins.corePlugins
         else hostPlugins.corePlugins.filter { it.name.lowercase().contains(q) || it.id.lowercase().contains(q) || it.description.lowercase().contains(q) }
@@ -74,8 +91,8 @@ fun HostPluginsSection(
     val driversByPlugin = remember(hostPlugins.drivers) { hostPlugins.drivers.groupBy { it.pluginId } }
 
     SectionHeader("本地插件") {
-        CompactActionButton("导入 JSON", enabled = runtimeReady, onClick = { importingBundle = true })
-        CompactActionButton("本地插件", icon = GaliaisIcons.Plug, primary = true, enabled = runtimeReady, onClick = { creatingLocal = true })
+        CompactActionButton("导入", icon = GaliaisIcons.File, enabled = runtimeReady, onClick = { importingBundle = true })
+        CompactActionButton("新建", icon = GaliaisIcons.Add, primary = true, enabled = runtimeReady, onClick = { creatingLocal = true })
     }
 
     CrispCard(padding = PaddingValues(14.dp)) {
@@ -85,7 +102,7 @@ fun HostPluginsSection(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    if (hostPlugins.generationId.isBlank()) "未启动" else "插件已加载",
+                    if (!runtimeReady) "环境未就绪" else if (hostPlugins.generationId.isBlank()) "等待同步" else "插件已加载",
                     style = SolTheme.typography.titleSmall,
                     color = G.ink,
                     fontWeight = FontWeight.SemiBold,
@@ -121,6 +138,7 @@ fun HostPluginsSection(
                     }
                 }
             }
+            hostPlugins.stateError?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.warning) }
             SettingsToggleRow(
                 title = "安全模式",
                 subtitle = "仅加载核心插件，暂停扩展插件",
@@ -136,6 +154,7 @@ fun HostPluginsSection(
                 },
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                CompactActionButton("插件市场", icon = GaliaisIcons.Server, enabled = runtimeReady, onClick = { market = true })
                 CompactActionButton("重新加载插件", enabled = runtimeReady, onClick = {
                     scope.launch {
                         onBusy("正在重新加载插件…")
@@ -145,8 +164,8 @@ fun HostPluginsSection(
                     }
                 })
                 if (hostPlugins.hasLastKnownGood) {
-                    CompactActionButton("回滚快照", enabled = runtimeReady, onClick = {
-                        pendingConfirm = Triple("恢复插件快照？", "将恢复上次成功加载的配置并重新加载插件。") {
+                    CompactActionButton("恢复上次正常状态", enabled = runtimeReady, onClick = {
+                        pendingConfirm = Triple("恢复插件状态？", "将恢复上次正常运行时的启停状态和权限，重新加载插件。源码和配置不变。") {
                             scope.launch {
                                 onBusy("正在回滚至上次正常快照…")
                                 try { app.extensions.rollbackHostPlugins() }
@@ -160,10 +179,19 @@ fun HostPluginsSection(
         }
     }
 
+    if (matches.isNotEmpty() || statusFilter != HostPluginFilter.ALL) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            HostPluginFilter.entries.forEach { filter ->
+                val count = matches.count(filter::includes)
+                SelectableChip("${filter.label} $count", selected = statusFilter == filter, onClick = { statusFilter = filter })
+            }
+        }
+    }
     if (filteredExt.isEmpty()) {
         CrispCard {
             Text(
                 when {
+                    statusFilter != HostPluginFilter.ALL -> "没有符合筛选条件的插件"
                     q.isNotEmpty() -> "未找到匹配「$searchQuery」的扩展插件。"
                     runtimeReady -> "暂无扩展插件。可创建本地插件或导入 JSON。"
                     else -> "运行环境就绪后将自动加载本地扩展插件。"
@@ -181,20 +209,22 @@ fun HostPluginsSection(
                     "community" -> "社区"
                     else -> "本地"
                 }
+                var expandedCommands by remember(plugin.id) { mutableStateOf(false) }
                 var menuOpen by remember(plugin.id) { mutableStateOf(false) }
                 val pluginDrivers = driversByPlugin[plugin.id].orEmpty()
                 val metaParts = buildList {
                     add("v${plugin.version}")
                     add(kindLabel)
                     if (plugin.overriddenBuiltin) add("已覆写内置")
-                    if (plugin.isWorkerIsolated) add("线程隔离")
-                    if (plugin.commands.isNotEmpty()) add(plugin.commands.joinToString(" ") { "/${it.name}" })
+                    if (plugin.isWorkerIsolated) add("独立线程")
+                    if (plugin.executionTier == "process-isolated") add("受限进程")
+                    if (plugin.commands.isNotEmpty()) add("命令 ${plugin.commands.size}")
                     if (plugin.composerActions.isNotEmpty()) add("输入栏+${plugin.composerActions.size}")
                     if (plugin.uiSlots.isNotEmpty()) add("槽位+${plugin.uiSlots.size}")
                     if (plugin.translators.isNotEmpty()) add("协议:${plugin.translators.joinToString(",") { it.name }}")
                     if (pluginDrivers.isNotEmpty()) add("驱动:${pluginDrivers.joinToString(",") { it.name }}")
                     if (plugin.requiredCapabilities.isNotEmpty() || plugin.optionalCapabilities.isNotEmpty()) {
-                        add("权限 ${plugin.grantedCapabilities.size}")
+                        add("权限 ${plugin.configuredCapabilities.count { it !in hostPluginBaseGrants }}")
                     }
                 }
                 Column(
@@ -238,11 +268,14 @@ fun HostPluginsSection(
                             }
                             GaliaisDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                                 Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (runtimeReady && !plugin.isCore) {
+                                        GaliaisMenuRow("开发工作台", onClick = { menuOpen = false; workbench = plugin })
+                                    }
                                     if (plugin.settingsFields.isNotEmpty()) {
-                                        GaliaisMenuRow("插件配置", onClick = { menuOpen = false; editingSettings = plugin })
+                                        GaliaisMenuRow("插件配置", onClick = { menuOpen = false; editingSettings = plugin to hostPlugins.generationId })
                                     }
                                     if (plugin.requiredCapabilities.isNotEmpty() || plugin.optionalCapabilities.isNotEmpty()) {
-                                        GaliaisMenuRow("管理权限", onClick = { menuOpen = false; editingGrants = plugin })
+                                        GaliaisMenuRow("管理权限", onClick = { menuOpen = false; editingGrants = plugin to hostPlugins.generationId })
                                     }
                                     if (runtimeReady && !hostPlugins.safeMode) {
                                         GaliaisMenuRow("热重载插件", onClick = {
@@ -259,13 +292,6 @@ fun HostPluginsSection(
                                         GaliaisMenuRow("源码快照", onClick = {
                                             menuOpen = false
                                             viewingSnapshots = plugin
-                                            snapshotList = emptyList()
-                                            loadingSnapshots = true
-                                            scope.launch {
-                                                try { snapshotList = app.extensions.listHostPluginSnapshots(plugin.id) }
-                                                catch (e: Exception) { app.conversations.notify("读取快照失败：${e.message}") }
-                                                finally { loadingSnapshots = false }
-                                            }
                                         })
                                     }
                                     GaliaisMenuRow("诊断日志", onClick = { menuOpen = false; viewingLogs = plugin })
@@ -283,23 +309,45 @@ fun HostPluginsSection(
                                         })
                                     }
                                     if (plugin.dirPath.startsWith("/")) {
-                                        val dirScope = if (plugin.dirPath.startsWith("/home/agent")) FileScope.LINUX_WORKSPACE else FileScope.LINUX_ROOT
-                                        GaliaisMenuRow("编辑入口文件", onClick = {
-                                            menuOpen = false
-                                            onOpenSourceEditor(FileRef(dirScope, "${plugin.dirPath.trimEnd('/')}/index.mjs"), plugin.id)
-                                        })
+                                        val dirScope = if (plugin.dirPath.startsWith("/home/agent/")) FileScope.LINUX_WORKSPACE else FileScope.LINUX_ROOT
+                                        plugin.entrypoint?.let { entry ->
+                                            GaliaisMenuRow("编辑入口文件", onClick = {
+                                                menuOpen = false
+                                                onOpenSourceEditor(FileRef(dirScope, "${plugin.dirPath.trimEnd('/')}/$entry"), plugin.id)
+                                            })
+                                        }
                                         GaliaisMenuRow("编辑插件清单", onClick = {
                                             menuOpen = false
-                                            onOpenSourceEditor(FileRef(dirScope, "${plugin.dirPath.trimEnd('/')}/solbraid-plugin.json"), plugin.id)
+                                            onOpenSourceEditor(FileRef(dirScope, "${plugin.dirPath.trimEnd('/')}/galiais-plugin.json"), plugin.id)
                                         })
                                     }
                                     if (plugin.isRemovable) {
-                                        GaliaisMenuRow("导出插件 JSON 到剪贴板", onClick = {
+                                        GaliaisMenuRow("导出到文件", onClick = {
+                                            menuOpen = false
+                                            if (!exporting && pendingExport == null) scope.launch {
+                                                exporting = true
+                                                try {
+                                                    val bundle = app.extensions.exportLocalHostPluginBundle(plugin.id)
+                                                    pendingExport = withContext(Dispatchers.Default) { bundle.toString().toByteArray() }
+                                                    exportFile.launch("${plugin.id}-${plugin.version}.json")
+                                                } catch (e: CancellationException) { throw e }
+                                                catch (e: Exception) {
+                                                    pendingExport = null
+                                                    app.conversations.notify("导出失败 · ${e.message}")
+                                                } finally { exporting = false }
+                                            }
+                                        })
+                                        GaliaisMenuRow("复制插件 JSON", onClick = {
                                             menuOpen = false
                                             scope.launch {
                                                 try {
                                                     val bundle = app.extensions.exportLocalHostPluginBundle(plugin.id)
-                                                    clipboard.setClipEntry(ClipData.newPlainText("solbraid-plugin", bundle.toString(2)).toClipEntry())
+                                                    val text = withContext(Dispatchers.Default) {
+                                                        val formatted = bundle.toString(2)
+                                                        require(formatted.toByteArray().size <= 256 * 1024) { "内容较大，请导出到文件" }
+                                                        formatted
+                                                    }
+                                                    clipboard.setClipEntry(ClipData.newPlainText("galiais-plugin", text).toClipEntry())
                                                     app.conversations.notify("已导出插件 JSON 到剪贴板：${plugin.name}")
                                                 } catch (e: Exception) {
                                                     app.conversations.notify("导出失败：${e.message}")
@@ -308,7 +356,7 @@ fun HostPluginsSection(
                                         })
                                         GaliaisMenuRow("卸载插件", tintOverride = G.danger, onClick = {
                                             menuOpen = false
-                                            pendingConfirm = Triple("卸载本地插件？", "确定删除插件「${plugin.name}」及其目录文件吗？") {
+                                            pendingConfirm = Triple("卸载本地插件？", "将删除「${plugin.name}」的源码、配置、数据和所有快照。") {
                                                 scope.launch {
                                                     try { app.extensions.removeLocalHostPlugin(plugin.id) }
                                                     catch (e: Exception) { app.conversations.notify("卸载失败：${e.message}") }
@@ -337,7 +385,7 @@ fun HostPluginsSection(
                     if (hasPrimaryActions) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (plugin.status == "active") {
-                                plugin.commands.take(3).forEach { cmd ->
+                                (if (expandedCommands) plugin.commands else plugin.commands.take(3)).forEach { cmd ->
                                     CompactActionButton(
                                         text = "运行 /${cmd.name}",
                                         onClick = {
@@ -365,6 +413,10 @@ fun HostPluginsSection(
                                         },
                                     )
                                 }
+                                if (plugin.commands.size > 3) {
+                                    CompactActionButton(if (expandedCommands) "收起命令" else "全部命令 ${plugin.commands.size}",
+                                        { expandedCommands = !expandedCommands }, ghost = true)
+                                }
                                 plugin.surfaces.forEach { surface ->
                                     CompactActionButton(
                                         text = "打开 ${surface.title}",
@@ -391,7 +443,7 @@ fun HostPluginsSection(
                                 }
                             }
                             if (plugin.settingsFields.isNotEmpty()) {
-                                CompactActionButton("配置", onClick = { editingSettings = plugin })
+                                CompactActionButton("配置", onClick = { editingSettings = plugin to hostPlugins.generationId })
                             }
                         }
                     }
@@ -454,27 +506,38 @@ fun HostPluginsSection(
         }
     }
 
-    editingSettings?.let { plugin ->
+    editingSettings?.let { (plugin, generation) ->
+        var saving by remember(plugin, generation) { mutableStateOf(false) }
+        var error by remember(plugin, generation) { mutableStateOf<String?>(null) }
+        val editorScope = rememberCoroutineScope()
         GaliaisSheetScaffold(
             title = "${plugin.name} · 插件配置",
-            subtitle = "修改后保存以应用配置。",
-            onDismiss = { editingSettings = null },
+            subtitle = if (saving) "正在保存配置" else "保存后应用配置",
+            onDismiss = { if (!saving) editingSettings = null },
         ) {
             JsonSchemaForm(
-                formKey = "${plugin.id}:${hostPlugins.generationId}",
+                formKey = "${plugin.id}:$generation",
                 fields = plugin.settingsFields,
                 initialValues = plugin.settingsValues,
-                submitLabel = "保存配置",
+                submitLabel = if (saving) "保存中" else "保存配置",
                 cancelLabel = "取消",
                 onSubmit = { obj ->
-                    editingSettings = null
-                    scope.launch {
-                        try { app.extensions.updateHostPluginSettings(plugin.id, obj) }
-                        catch (e: Exception) { app.conversations.notify("保存配置失败：${e.message}") }
+                    if (!saving) {
+                        saving = true
+                        error = null
+                        editorScope.launch {
+                            try {
+                                app.extensions.updateHostPluginSettings(plugin.id, obj, generation)
+                                editingSettings = null
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { error = e.message ?: "保存配置失败" }
+                            finally { saving = false }
+                        }
                     }
                 },
-                onCancel = { editingSettings = null },
+                onCancel = { if (!saving) editingSettings = null },
             )
+            error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
         }
     }
 
@@ -482,40 +545,16 @@ fun HostPluginsSection(
         LocalHostPluginCreateSheet(
             onDismiss = { creatingLocal = false },
             onCreate = { id, name, desc, tier, tpl ->
-                creatingLocal = false
-                scope.launch {
-                    onBusy("正在创建本地插件…")
-                    try { app.extensions.createLocalHostPlugin(id, name, desc, executionTier = tier, template = tpl) }
-                    catch (e: Exception) { app.conversations.notify("创建失败：${e.message}") }
-                    finally { onBusy(null) }
-                }
+                app.extensions.createLocalHostPlugin(id, name, desc, executionTier = tier, template = tpl)
             },
         )
     }
 
+    if (market) PluginMarketSheet(app) { market = false }
+    workbench?.let { plugin -> PluginWorkbenchSheet(app, plugin, defaultCwd) { workbench = null } }
+
     if (importingBundle) {
-        PasteImportSheet(
-            app = app,
-            title = "导入本地插件",
-            subtitle = "粘贴导出的插件 JSON。导入前会检查清单和源码。",
-            placeholder = "{ \"payload\": { \"manifest\": {...}, \"files\": {\"index.mjs\": \"...\"} } }",
-            confirmLabel = "校验并导入",
-            onDismiss = { importingBundle = false },
-            onImport = { raw ->
-                try {
-                    org.json.JSONObject(raw.trim())
-                    scope.launch {
-                        onBusy("正在校验并激活导入的插件…")
-                        try { app.extensions.importLocalHostPluginBundle(raw) }
-                        catch (e: Exception) { app.conversations.notify("导入失败：${e.message}") }
-                        finally { onBusy(null) }
-                    }
-                    null
-                } catch (e: Exception) {
-                    "JSON 格式错误：${e.message}"
-                }
-            },
-        )
+        HostPluginImportSheet(app, dismiss = { importingBundle = false })
     }
 
     viewingLogs?.let { plugin ->
@@ -570,23 +609,30 @@ fun HostPluginsSection(
         }
     }
 
-    editingGrants?.let { plugin ->
-        HostPluginGrantsSheet(
-            plugin = plugin,
-            onDismiss = { editingGrants = null },
-            onSave = { nextCaps ->
-                editingGrants = null
-                scope.launch {
-                    onBusy("正在应用插件权限授权并热重载…")
-                    try { app.extensions.updateHostPluginGrants(plugin.id, nextCaps) }
-                    catch (e: Exception) { app.conversations.notify("权限更新失败：${e.message}") }
-                    finally { onBusy(null) }
-                }
-            },
-        )
+    editingGrants?.let { (plugin, generation) ->
+        HostPluginGrantsSheet(plugin, { editingGrants = null }) { nextCaps ->
+            app.extensions.updateHostPluginGrants(plugin.id, nextCaps, generation)
+            editingGrants = null
+        }
     }
 
     viewingSnapshots?.let { plugin ->
+        var snapshotList by remember(plugin.id) { mutableStateOf<List<HostPluginSourceSnapshot>>(emptyList()) }
+        var viewedGeneration by remember(plugin.id) { mutableStateOf(hostPlugins.generationId) }
+        var loadingSnapshots by remember(plugin.id) { mutableStateOf(true) }
+        var failure by remember(plugin.id) { mutableStateOf<String?>(null) }
+        LaunchedEffect(plugin.id, hostPlugins.generationId) {
+            loadingSnapshots = true
+            failure = null
+            val gen = hostPlugins.generationId
+            try {
+                snapshotList = app.extensions.listHostPluginSnapshots(plugin.id)
+                viewedGeneration = gen
+            }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { failure = e.message ?: "读取快照失败" }
+            finally { loadingSnapshots = false }
+        }
         GaliaisSheetScaffold(
             title = "${plugin.name} · 源码快照",
             subtitle = "每次由 Agent 升级或覆写前自动归档，可随时回滚",
@@ -594,6 +640,8 @@ fun HostPluginsSection(
         ) {
             if (loadingSnapshots) {
                 Text("正在读取快照记录…", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
+            } else if (failure != null) {
+                Text(failure.orEmpty(), style = SolTheme.typography.bodySmall, color = G.danger)
             } else if (snapshotList.isEmpty()) {
                 Text("暂无可回滚的历史快照", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
             } else {
@@ -619,12 +667,15 @@ fun HostPluginsSection(
                                 }
                             }
                             CompactActionButton("回滚", enabled = runtimeReady, onClick = {
+                                val expectedGen = viewedGeneration
                                 viewingSnapshots = null
-                                scope.launch {
-                                    onBusy("正在回滚 ${plugin.name} 至 v${snap.version}…")
-                                    try { app.extensions.rollbackHostPluginSnapshot(plugin.id, snap.id) }
-                                    catch (e: Exception) { app.conversations.notify("${plugin.name} 回滚至 v${snap.version} 失败：${e.message}") }
-                                    finally { onBusy(null) }
+                                pendingConfirm = Triple("恢复源码快照", "将把「${plugin.name}」恢复到 ${snap.version} 并重新加载。") {
+                                    scope.launch {
+                                        onBusy("正在恢复源码快照…")
+                                        try { app.extensions.rollbackHostPluginSnapshot(plugin.id, snap.id, expectedGen) }
+                                        catch (e: Exception) { app.conversations.notify("恢复失败 · ${e.message}") }
+                                        finally { onBusy(null) }
+                                    }
                                 }
                             })
                         }
@@ -649,89 +700,40 @@ fun HostPluginsSection(
         )
     }
 
-    openingSurface?.let { (pid, sid) ->
-        PluginSduiSheet(
-            app = app,
-            pluginId = pid,
-            surfaceId = sid,
-            cwd = defaultCwd,
-            onOpenPanel = { panelPid, art ->
-                openingSurface = null
-                openingPanel = panelPid to art
-            },
-            onOpenSurface = { nextPid, nextSid ->
-                openingSurface = nextPid to nextSid
-            },
-            onDismiss = { openingSurface = null },
-        )
-    }
-
-    openingPanel?.let { (pid, artifact) ->
-        ArtifactStudioSheet(
-            app = app,
-            artifacts = listOf(artifact),
-            initialArtifactId = artifact.id,
-            cwd = defaultCwd,
-            pluginId = pid,
-            onDismiss = { openingPanel = null },
-        )
-    }
+    PluginSlotOverlayHost(app, defaultCwd, openingSurface, openingPanel, { openingSurface = it }, { openingPanel = it })
 }
 
 @Composable
 private fun HostPluginGrantsSheet(
     plugin: HostPluginInfo,
     onDismiss: () -> Unit,
-    onSave: (List<String>) -> Unit,
+    onSave: suspend (List<String>) -> Unit,
 ) {
-    val allDeclared = remember(plugin.id) {
-        (plugin.requiredCapabilities + plugin.optionalCapabilities).distinct()
-    }
-    var selected by remember(plugin.id, plugin.grantedCapabilities) {
-        mutableStateOf(plugin.grantedCapabilities.toSet())
-    }
-    val capDescriptions = remember {
-        mapOf(
-            "commands" to "注册 `/` 快捷命令",
-            "settings.schema" to "声明原生配置页",
-            "ui.panel" to "渲染 WebView 交互面板",
-            "ui.composerAction" to "向输入栏「+」菜单添加操作",
-            "ui.sdui" to "渲染原生声明式界面",
-            "ui.slot" to "挂载首页、聊天栏或工作台槽位",
-            "hooks.prompt" to "挂载发送前与回复后钩子",
-            "workspace.read" to "只读读取工作区文件",
-            "workspace.write" to "读写工作区受限目录文件",
-            "storage.local" to "插件独立存储 · 256 KB",
-            "events.observe" to "读取会话事件",
-            "rpc" to "暴露插件命名空间 RPC 方法",
-            "services.provide" to "向服务总线提供服务",
-            "services.consume" to "消费服务总线服务",
-            "agent.driver" to "注册自定义 Agent 驱动",
-            "provider.translator" to "添加 API 协议转换器",
-            "deps.npm" to "安装插件专属 npm 依赖",
-        )
-    }
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var selected by remember(plugin) { mutableStateOf(plugin.configuredCapabilities.toSet()) }
     GaliaisSheetScaffold(
-        title = "${plugin.name} · 能力授权",
-        subtitle = "撤销必需能力将阻止插件激活；撤销可选能力仅关闭对应特性",
-        onDismiss = onDismiss,
+        title = "${plugin.name} · 权限",
+        subtitle = "撤销必需权限会阻止插件运行。基础权限始终生效。",
+        onDismiss = { if (!saving) onDismiss() },
         footer = {
-            SecondaryPillButton("取消", onClick = onDismiss)
-            PrimaryPillButton("保存并生效", modifier = Modifier.weight(1f), onClick = { onSave(selected.toList()) })
+            SecondaryPillButton("取消", enabled = !saving, onClick = onDismiss)
+            PrimaryPillButton("保存权限", enabled = !saving, modifier = Modifier.weight(1f), onClick = {
+                if (!saving) {
+                    saving = true
+                    scope.launch {
+                        try { onSave(selected.toList()) }
+                        catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { error = e.message ?: "保存失败" }
+                        finally { saving = false }
+                    }
+                }
+            })
         },
     ) {
-        allDeclared.forEach { cap ->
-            val isReq = cap in plugin.requiredCapabilities
-            val checked = cap in selected
-            SettingsToggleRow(
-                title = "$cap" + if (isReq) " · 必需" else " · 可选",
-                subtitle = capDescriptions[cap] ?: "插件声明能力",
-                checked = checked,
-                onCheckedChange = { want ->
-                    selected = if (want) selected + cap else selected - cap
-                },
-            )
-        }
+        PluginPermissionChoices(plugin, selected, { selected = it }, enabled = !saving)
+        error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
     }
 }
 
@@ -748,22 +750,24 @@ private fun hostPluginStatusStyle(status: String) = when (status) {
 @Composable
 private fun LocalHostPluginCreateSheet(
     onDismiss: () -> Unit,
-    onCreate: (id: String, name: String, description: String, executionTier: String, template: String) -> Unit,
+    onCreate: suspend (id: String, name: String, description: String, executionTier: String, template: String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
     var id by remember { mutableStateOf("local.my-tool") }
     var name by remember { mutableStateOf("我的本地插件") }
     var description by remember { mutableStateOf("本地 $APP_NAME 扩展插件") }
-    var executionTier by remember { mutableStateOf("worker-isolated") }
+    var executionTier by remember { mutableStateOf("process-isolated") }
     var template by remember { mutableStateOf("basic") }
     var error by remember { mutableStateOf<String?>(null) }
 
     GaliaisSheetScaffold(
-        title = "新建本地 Host 插件",
-        subtitle = "在 ~/.galiais/plugins/<id>/ 下生成清单与入口并热激活",
-        onDismiss = onDismiss,
+        title = "新建本地插件",
+        subtitle = "创建清单与入口文件，保存后按当前环境加载。",
+        onDismiss = { if (!saving) onDismiss() },
         footer = {
-            SecondaryPillButton("取消", onClick = onDismiss)
-            PrimaryPillButton("生成并激活", modifier = Modifier.weight(1f), onClick = {
+            SecondaryPillButton("取消", enabled = !saving, onClick = onDismiss)
+            PrimaryPillButton(if (saving) "创建中" else "创建插件", enabled = !saving, modifier = Modifier.weight(1f), onClick = {
                 val cleanId = id.trim()
                 val cleanName = name.trim()
                 if (!Regex("^[a-z0-9][a-z0-9._-]{1,63}$").matches(cleanId)) {
@@ -774,31 +778,56 @@ private fun LocalHostPluginCreateSheet(
                     error = "请填写插件名称"
                     return@PrimaryPillButton
                 }
-                onCreate(cleanId, cleanName, description.trim(), executionTier, template)
+                if (!saving) {
+                    saving = true
+                    error = null
+                    scope.launch {
+                        try {
+                            onCreate(cleanId, cleanName, description.trim(), executionTier, template)
+                            onDismiss()
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { error = e.message ?: "创建插件失败" }
+                        finally { saving = false }
+                    }
+                }
             })
         },
     ) {
-        Text("执行层隔离", style = SolTheme.typography.labelMedium, color = G.inkMuted)
+        Text("运行方式", style = SolTheme.typography.labelMedium, color = G.inkMuted)
         SegmentedPillBar(
-            options = listOf("worker-isolated" to "Worker 线程隔离", "trusted-in-process" to "同进程运行"),
+            options = listOf("process-isolated" to "受限进程", "worker-isolated" to "独立线程", "trusted-in-process" to "主线程"),
             selected = executionTier,
-            onSelect = { executionTier = it },
+            onSelect = { if (!saving && template != "bot") executionTier = it },
         )
-        Text("脚手架模板", style = SolTheme.typography.labelMedium, color = G.inkMuted)
+        Text("插件模板", style = SolTheme.typography.labelMedium, color = G.inkMuted)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf(
-                "basic" to "命令 + WebView 面板",
-                "sdui" to "原生 Compose SDUI",
-                "hook" to "Prompt Hook 拦截器",
-                "translator" to "自定义协议转换器",
+                "basic" to "命令与网页面板",
+                "sdui" to "原生界面",
+                "hook" to "消息处理",
+                "translator" to "协议转换",
+                "flow" to "事件流程",
+                "bot" to "Bot 驱动",
+                "driver" to "AI 驱动",
             ).forEach { (key, label) ->
-                SelectableChip(label, selected = template == key, onClick = { template = key })
+                SelectableChip(label, selected = template == key, onClick = {
+                    if (!saving) {
+                        template = key
+                        if (key == "bot" || key == "driver") executionTier = "process-isolated"
+                    }
+                })
             }
         }
+        when (template) {
+            "bot" -> PluginNote("在受限进程中统计文本、提取待办或通过 llm.invoke 生成回复。创建后可在 Bot 编辑器选择此驱动。")
+            "driver" -> PluginNote("在受限进程中通过宿主网关 llm.invoke 提供自定义 Agent 驱动。")
+            "flow" -> PluginNote("订阅会话完成事件，调用本地计数服务。执行插件命令可查看本次启动后的回合数。")
+        }
         GaliaisTextField(
+            enabled = !saving,
             value = id,
             onValueChange = { id = it.lowercase(); error = null },
-            label = { Text("插件 ID 仅支持小写字母、数字、点和连字符") },
+            label = { Text("插件 ID") },
             singleLine = true,
             shape = D.fieldShape,
             colors = galiaisTextFieldColors(),
@@ -806,6 +835,7 @@ private fun LocalHostPluginCreateSheet(
             modifier = Modifier.fillMaxWidth(),
         )
         GaliaisTextField(
+            enabled = !saving,
             value = name,
             onValueChange = { name = it; error = null },
             label = { Text("插件显示名称") },
@@ -815,6 +845,7 @@ private fun LocalHostPluginCreateSheet(
             modifier = Modifier.fillMaxWidth(),
         )
         GaliaisTextField(
+            enabled = !saving,
             value = description,
             onValueChange = { description = it },
             label = { Text("功能简介") },

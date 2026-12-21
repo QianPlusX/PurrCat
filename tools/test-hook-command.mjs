@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
 
-const directory = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-hook-stdin-"));
+const directory = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-hook-stdin-"));
 try {
   const source = `
     import assert from "node:assert/strict";

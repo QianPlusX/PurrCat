@@ -1,6 +1,8 @@
 package com.galiais.agent.engine
 
+import com.galiais.agent.newId
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +28,7 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
     private var environment: String? = null
     private var watcher: Job? = null
     private var connected = false
+    private val tracking = mutableMapOf<String, Job>()
     private val activeEnv get() = repo.orchestrationEnv
     private val settings get() = repo.settings.state.value
     private fun current(id: String) = records.value.firstOrNull { it.plan.id == id }
@@ -47,14 +50,16 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
             repo.runtime.hubEvents.collect { packet ->
                 if (packet.optString("method") == "maintenance/changed") {
                     val id = packet.obj("params")?.str("id") ?: return@collect
-                    background { event(id) }
+                    if (id.startsWith("bot:")) background { repo.bots.onCommitEvent(id.removePrefix("bot:")) }
+                    else background { event(id) }
                 }
             }
         }
         background {
             repo.settings.state.collect {
-                records.value.filter { s -> s.enabled && s.plan.repairs > 0 &&
-                    ((!it.claudeAlwaysTrust && s.plan.target !in it.trustedProjects) || it.workerFingerprint() != s.plan.route) }
+                records.value.filter { s -> s.enabled &&
+                    ((s.plan.repairs > 0 || s.plan.regression != null) && s.plan.target !in it.trustedProjects ||
+                        s.plan.repairs > 0 && it.workerFingerprint() != s.plan.route) }
                     .forEach { pause(it.plan.id, "项目或角色授权已变化") }
             }
         }
@@ -74,7 +79,9 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
 
     internal fun ready() = background {
         load()
+        if (!repo.runtime.snapshot.value.ready || environment != activeEnv) return@background
         connected = true
+        repo.superAgent.tickets.value.filter { it.unstartedRepair }.forEach(::resumeRepair)
         watch()
         runDue("就绪补检")
         schedule()
@@ -82,6 +89,8 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
 
     internal fun disconnected() {
         connected = false
+        tracking.values.toList().forEach { it.cancel() }
+        tracking.clear()
         watcher?.cancel()
     }
 
@@ -90,11 +99,14 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
             .onFailure { repo.notify("无法安排系统巡检，运行环境就绪后将补检") }
     }
 
+    internal fun refreshWatches() = watch()
+
     private fun watch() {
         watcher?.cancel()
         if (!connected) return
         watcher = background {
-            val list = records.value.filter { it.active(now()) && it.plan.onCommit }.map { it.plan.fileParams().put("id", it.plan.id) }
+            val list = records.value.filter { it.active(now()) && it.plan.onCommit }.map { it.plan.fileParams().put("id", it.plan.id) } +
+                repo.bots.commitWatchSpecs()
             val response = repo.runtime.hubRequest("maintenance/watch", jsonOf("projects" to JSONArray(list)), 60_000)
             if (response.arr("unavailable").length() != 0) repo.notify("部分项目无法监听提交，将按计划巡检")
         }
@@ -116,10 +128,24 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
         schedule()
     }
 
+    internal suspend fun preview(draft: MaintenancePlan): MaintenancePlan {
+        val test = draft.regression ?: return draft
+        val env = activeEnv
+        val plan = draft.copy(identity = "", branch = "", regression = RegressionSpec(test.file))
+        val pinned = executor.inspect(plan, bindOnly = true).first
+        check(env == activeEnv) { "运行环境已变化，请重新预览" }
+        return pinned
+    }
+
     suspend fun trial(draft: MaintenancePlan): CheckEvidence {
         val owner = "trial:${draft.id}"
         check(repo.executionRegistry.acquire(owner, settings.maxParallelWorkers)) { "执行槽位已满" }
-        return try { executor.inspect(draft.copy(identity = "", branch = "")).second }
+        return try {
+            if (draft.regression != null) {
+                check(draft.identity.isNotBlank() && draft.branch.isNotBlank() && draft.regression.bound) { "请先预览并固定测试版本" }
+                executor.inspect(draft).second
+            } else executor.inspect(draft.copy(identity = "", branch = "")).second
+        }
         finally { repo.executionRegistry.release(owner) }
     }
 
@@ -130,7 +156,11 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
         check(old == null || old.plan.version == draft.version) { "计划已更新，请重新打开" }
         check(old == null || !old.enabled) { "请先暂停原计划" }
         check(old != null || records.value.size < 64) { "最多保存 64 个计划" }
-        val p = draft.copy(version = (old?.plan?.version ?: 0L) + 1, identity = "", branch = "",
+        if (draft.regression != null) check(draft.regression.bound && draft.branch.isNotBlank() && draft.identity.isNotBlank()) {
+            "请重新预览并确认测试版本"
+        }
+        val p = draft.copy(version = (old?.plan?.version ?: 0L) + 1,
+            identity = if (draft.regression == null) "" else draft.identity, branch = if (draft.regression == null) "" else draft.branch,
             route = if (draft.repairs > 0) settings.workerFingerprint() else "")
         p.validate(now())
         if (p.repairs > 0) {
@@ -195,8 +225,8 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
 
     private suspend fun defer(s: MaintenanceState, reason: String, retry: Long? = null) = lock.withLock {
         if (current(s.plan.id) != s || s.plan.id in revoked || environment != activeEnv) return@withLock
-        val deferred = s.deferred(now(), reason)
-        val next = if (retry == null) deferred else deferred.copy(retryAt = retry)
+        val at = now()
+        val next = s.deferred(at, reason, retry ?: (at + s.plan.retryDelay(1)))
         store.put(activeEnv, next)
         publish(next)
     }
@@ -207,6 +237,7 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
         val env = activeEnv
         val at = now()
         if (id in checking.value || id in revoked || !s.active(at) || env != environment) return
+        if (!manual && !s.due(at)) return
         val reason = when {
             !connected || !repo.runtime.snapshot.value.ready -> "等待运行环境就绪"
             else -> deviceBlock(repo.runtime.app, p)
@@ -227,8 +258,8 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
             } catch (cancel: CancellationException) { throw cancel }
             catch (err: PermissionChanged) { CheckEvidence("revoked", err.message.orEmpty()) }
             catch (err: Exception) {
-                if (err.message?.let { it.contains("身份已变化") || it.contains("分支已变化") } == true)
-                    CheckEvidence("revoked", "仓库或分支已变化，请重新授权")
+                if (err.message?.let { it.contains("身份已变化") || it.contains("分支已变化") || it.contains("测试文件已变化") } == true)
+                    CheckEvidence("revoked", "仓库、分支或测试文件已变化，请重新授权")
                 else CheckEvidence("unavailable", "检查未完成，稍后重试")
             }
             if (id in revoked || env != activeEnv || !s.active(now())) return
@@ -241,31 +272,66 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
                 else repo.notify("本分钟已检查相同内容")
                 return
             }
-            var next = s.finish(now(), evidence)
-            val pending = repo.superAgent.tickets.value.any { it.repair?.goal == id && it.active }
+            var githubRetry = records.value.maxOfOrNull { it.githubRetryAt }?.takeIf { it > now() } ?: 0L
+            val page = if (githubRetry == 0L && evidence.links != null && p.github.isNotEmpty() && id !in revoked &&
+                current(id) == s && env == activeEnv && s.active(now())) {
+                try {
+                    val cursor = store.issueCursor(env, p) ?: MaintenanceIssues.initial(p, at)
+                    if (id in revoked || env != activeEnv || current(id) != s || !s.active(now())) return
+                    MaintenanceIssues.pull(p, cursor)
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (limit: IssueLimited) { githubRetry = limit.until; null }
+                catch (_: Exception) { null }
+            } else null
+            val finishedAt = now()
+            val (finishedState, notifyBlind) = recordBlindOutcome(
+                s.finish(finishedAt, evidence),
+                isEnvironmentFailure = evidence.environmentFailure,
+                nowMillis = finishedAt,
+            )
+            var next = finishedState
+            if (evidence.links != null && p.github.isNotEmpty()) {
+                val note = when {
+                    githubRetry > 0 -> " · GitHub 已限流"
+                    page == null -> " · GitHub 同步失败"
+                    page.more -> " · 反馈待续传"
+                    else -> ""
+                }
+                next = next.copy(status = next.status + note, githubRetryAt = githubRetry)
+            }
+            val pending = repo.superAgent.tickets.value.any { it.repair?.goal == id && it.repair.version == p.version && it.active }
             val repair = p.repairs > 0 && evidence.repairable && !pending && s.lastRepairInput != evidence.input
             val allowed = repair && p.dailyLimitMicros == null && settings.workerFingerprint() == p.route &&
                 repo.hub.isInstalled(settings.worker().engineId) && p.target in settings.trustedProjects
-            if (allowed) next = next.copy(lastRepairInput = evidence.input)
-            else if (repair) next = next.copy(status = evidence.message + if (p.dailyLimitMicros != null)
+            val ticket = if (allowed) {
+                val role = settings.worker()
+                val auth = RepairAuthorization(id, p.version, p.file, evidence.head, evidence.code, evidence.input,
+                    p.repairDeadline(now()), key, evidence.regression, evidence.failedCases)
+                val rule = p.regression?.let { "请按 ${it.file} 修复失败用例 ${evidence.failedCases.joinToString()}，不得修改测试。" }.orEmpty()
+                val ticketId = "repair-" + newId().replace("-", "").take(16)
+                next = next.copy(lastRepairInput = evidence.input, repairTicket = ticketId, status = "等待隔离修复")
+                WorkTicket(ticketId, "修复 ${p.file}",
+                    "仅修改 ${p.file}。本地检查发现${evidence.message}。${rule}禁止提交、推送、发布或修改其它文件。",
+                    engineId = role.engineId, providerId = role.providerId, model = role.model, effort = role.effort,
+                    repoCwd = p.target, ruleFile = p.file, repair = auth, ownerEnv = env, revision = 1)
+            } else null
+            if (repair && !allowed) next = next.copy(status = evidence.message + if (p.dailyLimitMicros != null)
                 " · 无法保证金额上限，已暂停修复" else " · 等待实现角色或项目授权")
             lock.withLock {
-                if (env != environment || current(id) != s || id in revoked) return
-                store.finish(env, next, key)
+                if (env != environment || env != activeEnv || current(id) != s || id in revoked) return
+                store.finish(env, next, key, ticket, evidence.links, page)
                 claimed = false
                 publish(next)
+                if (ticket != null && connected && env == activeEnv) resumeRepair(ticket)
             }
-            if (!evidence.passed && (s.failures == 0 || evidence.code == "revoked" ||
+            if (p.options.notifyRecovery && s.failures > 0 && evidence.passed && !evidence.skipped) {
+                repo.notify("${p.title} · 已恢复正常")
+            }
+            if (notifyBlind) {
+                repo.notify("${p.title} · 连续 ${next.blindErrors} 次检查受阻（盲区告警）：${next.status}")
+            } else if (!evidence.passed && (s.failures == 0 || evidence.code == "revoked" ||
                     !evidence.environmentFailure && s.findings.none { it.active && it.code == evidence.code })) {
                 repo.notify("${p.title} · ${next.status}")
-            }
-            if (allowed && id !in revoked && env == activeEnv && next.active(now())) {
-                val auth = RepairAuthorization(id, p.version, p.file, evidence.head, evidence.code, evidence.input,
-                    minOf(now() + p.timeoutMinutes * 60_000L, p.expires), key)
-                val ticket = repo.superAgent.dispatchTicket("修复 ${p.file}",
-                    "仅修改 ${p.file}。本地检查发现${evidence.message}。禁止提交、推送、发布或修改其它文件。",
-                    p.target, repair = auth)
-                track(ticket.id, auth)
             }
         } finally {
             repo.executionRegistry.release(owner)
@@ -283,9 +349,9 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
         }
         val s = current(g.goal)
         check(environment == activeEnv && g.goal !in revoked && s != null && s.active(now()) &&
-            s.plan.version == g.version && s.plan.target == ticket.repoCwd && ticket.repoCwd in settings.trustedProjects &&
+            s.plan.version == g.version && s.repairTicket == ticket.id && s.plan.target == ticket.repoCwd && ticket.repoCwd in settings.trustedProjects &&
             s.plan.repairs > 0 && s.plan.route == settings.workerFingerprint() && s.lastRepairInput == g.input &&
-            s.plan.file == ticket.ruleFile && ticket.ruleFile == g.file && s.plan.branch == ticket.baseBranch &&
+            s.plan.file == ticket.ruleFile && g.matchesRule(s.plan) && s.plan.branch == ticket.baseBranch &&
             ticket.isolated && ticket.baseCommit == g.head) {
             "维护授权已失效，请保留变更并人工核对"
         }
@@ -297,8 +363,8 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
         val p = s.plan
         val r = settings.worker()
         check(connected && environment == activeEnv && g.goal !in revoked && s.active(now()) &&
-            g.version == p.version && g.deadline > now() && g.input == s.lastRepairInput &&
-            p.file == g.file && p.target == ticket.repoCwd && p.target in settings.trustedProjects &&
+            g.version == p.version && s.repairTicket == ticket.id && g.deadline > now() && g.input == s.lastRepairInput &&
+            g.matchesRule(p) && p.target == ticket.repoCwd && p.target in settings.trustedProjects &&
             p.route == settings.workerFingerprint() && r.engineId == ticket.engineId && p.dailyLimitMicros == null &&
             p.repairs > 0 && deviceBlock(repo.runtime.app, p) == null) { "维护授权或运行条件已变化" }
         if (ticket.isolated) check(ticket.baseCommit == g.head && ticket.baseBranch == p.branch) { "目标版本已变化" }
@@ -307,26 +373,31 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
     internal suspend fun checkSource(ticket: WorkTicket) {
         val g = ticket.repair ?: return
         requireGrant(ticket)
-        val evidence = executor.inspect(checkNotNull(current(g.goal)).plan).second
-        check(evidence.head == g.head && evidence.input == g.input && evidence.code == g.problem) { "原问题已变化" }
+        // The approved test has already run. Recheck committed objects without executing it again before each model request.
+        val evidence = executor.inspect(checkNotNull(current(g.goal)).plan, bindOnly = g.regression != null).second
+        check(evidence.head == g.head && evidence.input == g.input &&
+            evidence.code == (if (g.regression == null) g.problem else "bound")) { "原问题已变化" }
         requireGrant(ticket)
     }
 
-    private fun track(ticketId: String, grant: RepairAuthorization) = background {
+    private fun resumeRepair(ticket: WorkTicket) {
+        val grant = ticket.repair ?: return
+        if (!repo.superAgent.admitRepair(ticket)) return
+        val job = track(ticket.id, grant, activeEnv)
+        tracking[ticket.id] = job
+        job.invokeOnCompletion { tracking.remove(ticket.id, job) }
+    }
+
+    private fun track(ticketId: String, grant: RepairAuthorization, env: String) = background {
         val c = repo.superAgent
         fun ticket() = c.tickets.value.firstOrNull { it.id == ticketId }
-        lock.withLock {
-            val s = current(grant.goal) ?: return@withLock
-            if (!s.enabled || s.plan.version != grant.version) return@withLock
-            val next = s.copy(revision = s.revision + 1, repairTicket = ticketId, status = "正在隔离修复")
-            store.put(activeEnv, next)
-            publish(next)
-        }
         val progress = RepairProgress(grant)
-        val limit = current(grant.goal)?.plan?.repairs ?: return@background
+        val plan = current(grant.goal)?.plan ?: return@background
         var status = "已达到返工上限"
-        for (round in 1..limit) {
-            val t = kotlinx.coroutines.withTimeoutOrNull((grant.deadline - now()).coerceAtLeast(1)) {
+        var rounds = 0
+        while (plan.permitsRound(rounds)) {
+            rounds++
+            val t = grant.withinDeadline {
                 c.tickets.first { items -> items.none { it.id == ticketId && it.stage in
                     setOf(TicketStage.WORKING, TicketStage.AWAITING_ANSWER, TicketStage.QUEUED) } }
                 c.awaitWorker(ticketId)
@@ -349,18 +420,46 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
                 status = "检查未通过，未取得进展"
                 break
             }
-            if (round == limit) break
+            if (!plan.permitsRound(rounds)) break
             if (runCatching { requireGrant(t) }.isFailure) { status = "授权或运行条件已变化"; break }
-            val revised = c.reviseTicket(ticketId, "仅修改 ${grant.file}。复验结果 · ${report.message}")
+            val failed = if (report.failedCases.isEmpty()) "" else "。仍失败的用例序号 · ${report.failedCases.joinToString()}"
+            val revised = c.reviseTicket(ticketId, "仅修改 ${grant.file}。复验结果 · ${report.message}$failed")
             if (!revised.first) { status = revised.second; break }
         }
         lock.withLock {
             val s = current(grant.goal) ?: return@withLock
-            if (!s.enabled || s.plan.version != grant.version || grant.goal in revoked) return@withLock
+            if (env != activeEnv || environment != env || s.repairTicket != ticketId || !s.enabled ||
+                s.plan.version != grant.version || grant.goal in revoked) return@withLock
             val next = s.copy(revision = s.revision + 1, status = status.take(120))
-            store.put(activeEnv, next)
+            store.put(env, next)
             publish(next)
         }
+    }
+
+    private fun checkLinks(s: MaintenanceState) {
+        check(s.plan.kind == CheckKind.LINKS && s.active(now()) && s.plan.id !in revoked &&
+            environment == activeEnv && current(s.plan.id) == s) { "计划已变化，请重新打开" }
+    }
+
+    internal suspend fun links(s: MaintenanceState): LinkResult? {
+        checkLinks(s)
+        return store.links(activeEnv, s.plan).also { checkLinks(s) }
+    }
+
+    internal suspend fun noteLink(s: MaintenanceState, ref: String, target: String) {
+        checkLinks(s)
+        store.noteLink(activeEnv, s, ref, target)
+    }
+
+    internal suspend fun linkPackage(s: MaintenanceState, digest: String): ByteArray {
+        val result = checkNotNull(links(s))
+        check(result.audit.digest == digest && s.lastHead == result.audit.head)
+        val current = executor.inspect(s.plan).second.links
+        check(current != null && current.head == result.audit.head && current.input == result.audit.input &&
+            current.digest == digest) { "提交或补丁已变化，请重新检查" }
+        val bytes = withContext(Dispatchers.Default) { result.zip() }
+        checkLinks(s)
+        return bytes
     }
 
     internal suspend fun history(id: String) = store.history(activeEnv, id)

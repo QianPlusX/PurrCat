@@ -69,7 +69,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "ubuntu",
             name = "Ubuntu",
-            summary = "生态完善的主流开发发行版，覆盖最新常规版与多代 LTS",
+            summary = "提供常规版和长期支持版",
             pkgManager = "apt",
             defaultShell = "/bin/bash",
             lxcDistroKey = "ubuntu",
@@ -93,7 +93,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "debian",
             name = "Debian",
-            summary = "轻量稳定、内存占用低，涵盖 Forky、Trixie、Bookworm、Bullseye 与 Sid",
+            summary = "提供稳定版、测试版和 Sid",
             pkgManager = "apt",
             defaultShell = "/bin/bash",
             lxcDistroKey = "debian",
@@ -109,7 +109,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "alpine",
             name = "Alpine Linux",
-            summary = "基于 musl 的超轻量发行版，自动挂载只读 glibc 兼容层",
+            summary = "基于 musl 和 BusyBox",
             pkgManager = "apk",
             defaultShell = "/bin/sh",
             isMusl = true,
@@ -128,7 +128,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "fedora",
             name = "Fedora",
-            summary = "前沿 Linux 工具链与 DNF 包管理，自动适配 CA 证书路径",
+            summary = "使用 RPM 软件包和 DNF",
             pkgManager = "dnf",
             defaultShell = "/bin/bash",
             caCertPath = "/etc/pki/tls/certs/ca-bundle.crt",
@@ -173,7 +173,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "rockylinux",
             name = "Rocky Linux",
-            summary = "企业级 RHEL 兼容发行版，适合生产一致环境",
+            summary = "与 RHEL 兼容",
             pkgManager = "dnf",
             defaultShell = "/bin/bash",
             caCertPath = "/etc/pki/tls/certs/ca-bundle.crt",
@@ -188,7 +188,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "almalinux",
             name = "AlmaLinux",
-            summary = "社区维护的 RHEL 长期兼容发行版",
+            summary = "由社区维护，与 RHEL 兼容",
             pkgManager = "dnf",
             defaultShell = "/bin/bash",
             caCertPath = "/etc/pki/tls/certs/ca-bundle.crt",
@@ -203,7 +203,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "centos",
             name = "CentOS Stream",
-            summary = "上游企业级滚动预览发行版",
+            summary = "RHEL 的上游滚动发行版",
             pkgManager = "dnf",
             defaultShell = "/bin/bash",
             caCertPath = "/etc/pki/tls/certs/ca-bundle.crt",
@@ -217,7 +217,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "opensuse",
             name = "openSUSE",
-            summary = "提供 Tumbleweed 滚动版与多代 Leap 稳定版，采用 Zypper 管理",
+            summary = "提供 Tumbleweed 滚动版与 Leap 稳定版",
             pkgManager = "zypper",
             defaultShell = "/bin/bash",
             lxcDistroKey = "opensuse",
@@ -287,7 +287,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "openeuler",
             name = "openEuler",
-            summary = "面向 ARM64 与服务器生态深度优化的企业级发行版",
+            summary = "面向服务器和云计算的发行版",
             pkgManager = "dnf",
             defaultShell = "/bin/bash",
             caCertPath = "/etc/pki/tls/certs/ca-bundle.crt",
@@ -301,7 +301,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "amazonlinux",
             name = "Amazon Linux",
-            summary = "面向云原生与服务端构建的轻量 RHEL 系发行版",
+            summary = "面向 AWS 云环境的发行版",
             pkgManager = "dnf",
             defaultShell = "/bin/bash",
             caCertPath = "/etc/pki/tls/certs/ca-bundle.crt",
@@ -315,7 +315,7 @@ object LinuxDistroCatalog {
         LinuxDistroFamily(
             distroId = "openwrt",
             name = "OpenWrt",
-            summary = "极简嵌入式网络发行版，适合路由与网络工具链实验",
+            summary = "面向路由器和嵌入式设备",
             pkgManager = "apk",
             defaultShell = "/bin/ash",
             isMusl = true,

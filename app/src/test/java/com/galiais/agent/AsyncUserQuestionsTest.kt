@@ -8,6 +8,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AsyncUserQuestionsTest {
+    @Test fun answerEchoHidesOnlyItsBubbleAndKeepsBothFinalsAcrossCacheUpdates() {
+        val cache = TurnBlockIncrementalCache()
+        val question = codexAgentMessage(message(), false)
+        val answered = question.copy(questionAnswers = mapOf("q_0" to listOf("Later")))
+        val first = TimelineItem.AgentMessage("first", "Checked", false, "final_answer")
+        val second = first.copy(id = "second", text = "Done")
+        val echo = TimelineItem.UserMessage("echo", "Continue testing?\n回答：Later", turnId = "b")
+        fun group(q: TimelineItem.AgentMessage, reply: TimelineItem.UserMessage = echo) = cache.group(
+            listOf(TimelineItem.UserMessage("start", "Start"), q, first, reply, second, echo.copy(id = "manual")),
+            mapOf("b" to 234L), false)
+        assertEquals(echo, group(question)[1].userMessage)
+        assertNull(group(question.copy(pendingQuestionReply = echo.text))[1].userMessage)
+        assertEquals(echo, group(question.copy(questionAnswers = emptyMap()))[1].userMessage)
+        val turns = group(answered)
+        assertEquals(3, turns.size)
+        assertEquals(first, turns.first().finalMessage)
+        assertNull(turns[1].userMessage)
+        assertEquals("echo", turns[1].id)
+        assertEquals(234L, turns[1].durationMs)
+        assertEquals(second, turns[1].finalMessage)
+        assertEquals("manual", turns[2].userMessage?.id)
+        val late = listOf(question.copy(questionAnswers = answered.questionAnswers),
+            TimelineItem.UserMessage("manual", "Other work"), first, echo.copy(id = "steer-answer-late"), second)
+        assertNull(cache.group(late, emptyMap(), false).last().userMessage)
+        assertNotNull(cache.group(late.drop(1), emptyMap(), false).last().userMessage)
+        val replay = listOf(first, echo.copy(id = "steer-answer-late"), answered, second)
+        assertNull(cache.group(replay, emptyMap(), false).last().userMessage)
+        assertEquals(echo, group(question)[1].userMessage)
+        for (reply in listOf(echo.copy(imageCount = 1), echo.copy(submissionUnknown = true),
+                echo.copy(text = "Unrelated"), echo.copy(text = echo.text + "!"))) {
+            val visible = group(answered, reply)
+            assertEquals(reply, visible[1].userMessage)
+            assertNotNull(visible[2].userMessage)
+        }
+    }
+
     private fun message() = JSONObject().put("type", "agentMessage").put("id", "question-1")
         .put("text", "Continue testing?\n- Continue now\n- Later").put("phase", "final_answer").put("delivery", "async")
         .put("questions", JSONArray().put(JSONObject().put("title", "Continue testing?").put("options", JSONArray(listOf("Continue now", "Later")))))

@@ -31,7 +31,7 @@ class SelfBuildClosedLoopTest {
             }
             cur = cur.parentFile ?: return@repeat
         }
-        error("Unable to locate Solbraid repository root from ${System.getProperty("user.dir")}")
+        error("Unable to locate Galiais repository root from ${System.getProperty("user.dir")}")
     }
 
     /**
@@ -236,8 +236,8 @@ class SelfBuildClosedLoopTest {
     fun allKotlinRegexLiteralsComplyWithAndroidIcuSyntax() {
         // 1. 直接验证曾引发点击会话闪退的 SduiExtendedNodes 模板正则可正常初始化与替换
         assertEquals(
-            "Solbraid=42",
-            interpolateSduiTemplate("{{user.name}}={{count}}", mapOf("user.name" to "Solbraid", "count" to 42)),
+            "Galiais=42",
+            interpolateSduiTemplate("{{user.name}}={{count}}", mapOf("user.name" to "Galiais", "count" to 42)),
         )
 
         // 2. 全量扫描 app/src/main/java 下所有静态 Regex / Pattern.compile / .toRegex 字面量
@@ -296,7 +296,7 @@ class SelfBuildClosedLoopTest {
 
         val buildScript = File(repoRoot, "runtime/self-build-apk.sh").readText(Charsets.UTF_8)
         assertTrue("self-build-apk.sh must support Toolchain Center JDK", buildScript.contains(".galiais/toolchains/java/current"))
-        assertTrue("self-build-apk.sh must pass release signing property", buildScript.contains("-PsolbraidReleaseSigningProperties="))
+        assertTrue("self-build-apk.sh must pass release signing property", buildScript.contains("-PgaliaisReleaseSigningProperties="))
         assertTrue("self-build-apk.sh fallback must cover proot/talloc/shmem native libs", buildScript.contains("libproot*.so") && buildScript.contains("libtalloc.so"))
 
         val watchdogScript = File(repoRoot, "runtime/self-update-watchdog.sh").readText(Charsets.UTF_8)
@@ -319,7 +319,7 @@ class SelfBuildClosedLoopTest {
 
     @Test
     fun selfBuildCoordinatorLifecycleAndStagedCleanup() = runBlocking {
-        val tempDir = java.nio.file.Files.createTempDirectory("solbraid-sb-test-").toFile()
+        val tempDir = java.nio.file.Files.createTempDirectory("galiais-sb-test-").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val busy = MutableStateFlow(true)
@@ -333,8 +333,8 @@ class SelfBuildClosedLoopTest {
                 onNotify = { synchronized(notices) { notices += it } },
             )
 
-            val apk1 = File(tempDir, "solbraid-1.apk").apply { writeText("apk1") }
-            val apk2 = File(tempDir, "solbraid-2.apk").apply { writeText("apk2") }
+            val apk1 = File(tempDir, "galiais-1.apk").apply { writeText("apk1") }
+            val apk2 = File(tempDir, "galiais-2.apk").apply { writeText("apk2") }
 
             coordinator.schedule(
                 PendingSelfBuildInstall(
@@ -375,7 +375,7 @@ class SelfBuildClosedLoopTest {
 
             // 取消未执行任务时必须清理暂存 APK
             busy.value = true
-            val apk3 = File(tempDir, "solbraid-3.apk").apply { writeText("apk3") }
+            val apk3 = File(tempDir, "galiais-3.apk").apply { writeText("apk3") }
             coordinator.schedule(
                 PendingSelfBuildInstall(
                     id = "job-3",

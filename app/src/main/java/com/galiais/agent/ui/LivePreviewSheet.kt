@@ -41,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -56,16 +57,52 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.ImageAttachment
+import com.galiais.agent.ui.browser.InAppBrowserSheet
 import kotlinx.coroutines.launch
 
+internal class ChatBrowserCallbacks(
+    val onInsertToComposer: (text: String, images: List<ImageAttachment>) -> Unit,
+    val onSendToChat: (text: String, images: List<ImageAttachment>) -> Unit,
+)
+
+internal class ChatBrowserBridge {
+    var active by mutableStateOf<ChatBrowserCallbacks?>(null)
+}
+
+internal val LocalChatBrowserBridge = staticCompositionLocalOf<ChatBrowserBridge?> { null }
+
 /**
- * 手机端本地实时 Web 预览抽屉：
- * 自动扫描虚拟机内监听的 TCP 端口（如 Vite 5173 / Next 3000 / Python 8000），
- * 一键建立 `127.0.0.1` 回环多路复用隧道并在应用内安全沙箱 WebView 中实时渲染。
+ * 手机端全功能内置浏览器入口（兼容旧 `LivePreviewSheet` 调用点）：
+ * 委托至对标 Codex App IAB 的 [InAppBrowserSheet]，保留本地 Linux VM 端口扫描与自动隧道能力，
+ * 并完整支持多标签、可视化批注、实时样式微调、WebMCP、DevTools 与 Agent 双向操控。
  */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun LivePreviewSheet(
+    app: GaliaisApplication,
+    initialPort: Int? = null,
+    initialUrl: String? = null,
+    onInsertToComposer: ((text: String, images: List<ImageAttachment>) -> Unit)? = null,
+    onSendToChat: ((text: String, images: List<ImageAttachment>) -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    InAppBrowserSheet(
+        app = app,
+        initialPort = initialPort,
+        initialUrl = initialUrl,
+        onInsertToComposer = onInsertToComposer,
+        onSendToChat = onSendToChat,
+        onDismiss = {
+            app.inAppBrowser.setVisible(false)
+            onDismiss()
+        },
+    )
+}
+
+/** 保留最小单页回退预览视图与 WebView 崩溃恢复契约（供审计与极端降级场景复用）。 */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+internal fun LegacySinglePortPreviewSheet(
     app: GaliaisApplication,
     initialPort: Int? = null,
     onDismiss: () -> Unit,
@@ -154,6 +191,7 @@ fun LivePreviewSheet(
         if (activeLocalUrl != null) showAddressBar = false
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -162,6 +200,7 @@ fun LivePreviewSheet(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow()
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -480,6 +519,7 @@ fun LivePreviewSheet(
                     }
                 }
             }
+        }
         }
     }
 }

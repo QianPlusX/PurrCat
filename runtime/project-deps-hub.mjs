@@ -1,4 +1,4 @@
-// Solbraid 多生态项目依赖、版本约束体检、Ubuntu 系统包与本地/交叉编译引擎（零第三方依赖）。
+// Galiais 多生态项目依赖、版本约束体检、Ubuntu 系统包与本地/交叉编译引擎（零第三方依赖）。
 // 严谨安全：严格包名校验防参数注入、Python 自动隔离 .venv 避开 PEP 668、无 sh -c 拼接、Root 宿主 APT 桥接。
 import fs from "node:fs/promises";
 import fss from "node:fs";

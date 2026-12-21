@@ -25,27 +25,54 @@ import (
 func (b *linuxBackend) DesktopSecurity() (map[string]any, error) {
 	const script = `import json, pyatspi
 desktop = pyatspi.Registry.getDesktop(0)
+if desktop is None:
+ raise RuntimeError("无法连接到 AT-SPI 桌面注册表")
 names = []; secure = False; focused = False; count = 0
 def walk(node):
  global secure, focused, count
+ if node is None: return
  count += 1
  if count > 10000: raise RuntimeError("桌面控件过多，无法完整核实安全输入状态")
- state = node.getState()
- if state.contains(pyatspi.STATE_FOCUSED):
-  focused = True
-  if node.getRole() == pyatspi.ROLE_PASSWORD_TEXT: secure = True
- for child in node: walk(child)
+ try:
+  state = node.getState()
+  if state is not None and state.contains(pyatspi.STATE_FOCUSED):
+   focused = True
+   if node.getRole() == pyatspi.ROLE_PASSWORD_TEXT: secure = True
+ except Exception:
+  return
+ try:
+  n = node.childCount
+ except Exception:
+  return
+ for i in range(n):
+  try:
+   child = node.getChildAtIndex(i)
+  except Exception:
+   continue
+  if child is not None:
+   walk(child)
 for app in desktop:
- for frame in app:
-  state = frame.getState()
-  if state.contains(pyatspi.STATE_SHOWING):
-   names.append(app.name or "")
+ if app is None: continue
+ try:
+  app_name = app.name or ""
+  n_frames = app.childCount
+ except Exception:
+  continue
+ for i in range(n_frames):
+  try:
+   frame = app.getChildAtIndex(i)
+   if frame is None: continue
+   state = frame.getState()
+  except Exception:
+   continue
+  if state is not None and state.contains(pyatspi.STATE_SHOWING):
+   names.append(app_name)
    walk(frame)
 if not focused: raise RuntimeError("无法读取当前焦点控件，请检查辅助功能权限")
 print(json.dumps({"appName": " ".join(names), "secureInput": secure}))`
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "python3", "-c", script).Output()
+	out, err := exec.CommandContext(ctx, "python3", "-I", "-c", script).Output()
 	if err != nil {
 		return nil, fmt.Errorf("AT-SPI 安全状态读取失败，请检查 python3-pyatspi 与辅助功能权限：%w", err)
 	}
@@ -128,12 +155,26 @@ func hasBin(name string) bool {
 }
 
 func (b *linuxBackend) CaptureScreen(params map[string]any) (*ScreenCaptureResult, error) {
-	tmp := filepath.Join(os.TempDir(), "solbraid-lin-"+randomHex(6)+".png")
+	tmp := filepath.Join(os.TempDir(), "galiais-lin-"+randomHex(6)+".png")
 	defer os.Remove(tmp)
 
 	isWayland := os.Getenv("WAYLAND_DISPLAY") != ""
+	desktopEnv := strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP") + " " + os.Getenv("DESKTOP_SESSION"))
+	isGNOME := strings.Contains(desktopEnv, "gnome") || strings.Contains(desktopEnv, "ubuntu")
+	isKDE := strings.Contains(desktopEnv, "kde") || strings.Contains(desktopEnv, "plasma")
 	var cmd *exec.Cmd
 	switch {
+	case isWayland && !isGNOME && !isKDE && hasBin("grim"):
+		var args []string
+		if reg, ok := params["region"].(map[string]any); ok && paramInt(reg, "width", 0) > 0 {
+			args = append(args, "-g", fmt.Sprintf("%d,%d %dx%d", paramInt(reg, "x", 0), paramInt(reg, "y", 0), paramInt(reg, "width", 0), paramInt(reg, "height", 0)))
+		}
+		args = append(args, tmp)
+		cmd = exec.Command("grim", args...)
+	case isWayland && isKDE && hasBin("spectacle"):
+		cmd = exec.Command("spectacle", "-b", "-n", "-f", "-o", tmp)
+	case isWayland && isGNOME && hasBin("gnome-screenshot"):
+		cmd = exec.Command("gnome-screenshot", "-f", tmp)
 	case isWayland && hasBin("grim"):
 		var args []string
 		if reg, ok := params["region"].(map[string]any); ok && paramInt(reg, "width", 0) > 0 {
@@ -146,7 +187,7 @@ func (b *linuxBackend) CaptureScreen(params map[string]any) (*ScreenCaptureResul
 	case hasBin("import"):
 		cmd = exec.Command("import", "-window", "root", tmp)
 	default:
-		return nil, fmt.Errorf("未找到截屏工具。Wayland 请安装 grim，X11 请安装 scrot 或 ImageMagick")
+		return nil, fmt.Errorf("未找到截屏工具。Wayland 请安装 grim/gnome-screenshot/spectacle，X11 请安装 scrot 或 ImageMagick")
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("Linux 截屏失败: %s", string(out))
@@ -519,8 +560,21 @@ func (b *linuxBackend) KeyboardAction(params map[string]any) (map[string]any, er
 			return nil, fmt.Errorf("未知键盘动作: %s", act)
 		}
 	}
+	if os.Getenv("WAYLAND_DISPLAY") != "" && hasBin("ydotool") {
+		if act == "type" {
+			if err := exec.Command("ydotool", "type", "--", paramStr(params, "text", "")).Run(); err != nil {
+				return nil, err
+			}
+			if paramBool(params, "pressEnter", false) {
+				if err := exec.Command("ydotool", "key", "28:1", "28:0").Run(); err != nil {
+					return nil, err
+				}
+			}
+			return map[string]any{"ok": true, "backend": "ydotool", "action": "type"}, nil
+		}
+	}
 	if !hasBin("xdotool") {
-		return nil, fmt.Errorf("键盘输入需要额外工具。X11 请安装 xdotool，Wayland 请安装 wtype")
+		return nil, fmt.Errorf("键盘输入需要额外工具。X11 请安装 xdotool，Wayland 请安装 wtype 或 ydotool")
 	}
 	switch act {
 	case "type":
@@ -665,7 +719,10 @@ func (b *linuxBackend) ClipboardAction(params map[string]any) (map[string]any, e
 			return nil, fmt.Errorf("请安装 wl-clipboard 或 xclip")
 		}
 		cmd.Stdin = strings.NewReader(txt)
-		return map[string]any{"ok": true, "action": "set", "length": len([]rune(txt))}, cmd.Run()
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("剪贴板写入失败: %w", err)
+		}
+		return map[string]any{"ok": true, "action": "set", "length": len([]rune(txt))}, nil
 	}
 	var cmd *exec.Cmd
 	if isWayland && hasBin("wl-paste") {

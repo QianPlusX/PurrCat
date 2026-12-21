@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,7 +29,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
-import com.galiais.agent.engine.fs.FileNode
+import com.galiais.agent.ui.AnimatedExpandable
+import com.galiais.agent.ui.HeaderProgressSlot
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileTab
 import com.galiais.agent.engine.fs.formatFileSize
@@ -60,13 +60,9 @@ internal fun DualPaneSecondaryStrip(
     onCloseDualPane: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var peerEntries by remember(peerTab.id, peerTab.path) { mutableStateOf<List<FileNode>>(emptyList()) }
     var expanded by remember { mutableStateOf(true) }
-
-    LaunchedEffect(peerTab.scope, peerTab.path, reloadKey) {
-        peerEntries = runCatching {
-            app.fileManager.list(peerTab.scope, peerTab.path)
-        }.getOrDefault(emptyList())
+    val listing = rememberDirectoryListing(peerTab.path, reloadKey, peerTab.scope) { path ->
+        path to app.fileManager.list(peerTab.scope, path).take(80)
     }
 
     Surface(
@@ -98,41 +94,47 @@ internal fun DualPaneSecondaryStrip(
                     CompactActionButton("移动到对侧 · $selectedCount", tonal = true, onClick = onMoveToPeer)
                 }
             }
-            if (expanded) {
-                val parentPath = FileRef(peerTab.scope, peerTab.path).parentPath
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 156.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (peerTab.path != parentPath && peerTab.path != peerTab.scope.defaultRoot) {
-                        item(key = "..") {
+            AnimatedExpandable(expanded) {
+                HeaderProgressSlot(listing.loading)
+                DirectoryListContent(listing, emptyText = null) { path, peerEntries, _ ->
+                    val parentPath = FileRef(peerTab.scope, path).parentPath
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 156.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (path != parentPath && path != peerTab.scope.defaultRoot) {
+                            item(key = "..") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable { onNavigatePeer(parentPath) }.padding(horizontal = 6.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    SolIcon(GaliaisIcons.Folder, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(14.dp))
+                                    Text(".. 返回上级", style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
+                                }
+                            }
+                        }
+                        if (peerEntries.isEmpty()) item {
+                            Text("当前目录为空", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        }
+                        items(peerEntries, key = { it.path }) { item ->
                             Row(
-                                modifier = Modifier.fillMaxWidth().clickable { onNavigatePeer(parentPath) }.padding(horizontal = 6.dp, vertical = 5.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (item.isDirectory) onNavigatePeer(item.path) else onFocusPeer()
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                SolIcon(GaliaisIcons.Folder, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(14.dp))
-                                Text(".. 返回上级", style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
-                            }
-                        }
-                    }
-                    items(peerEntries.take(80), key = { it.path }) { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    if (item.isDirectory) onNavigatePeer(item.path) else onFocusPeer()
+                                SolIcon(
+                                    if (item.isDirectory) GaliaisIcons.Folder else GaliaisIcons.File,
+                                    contentDescription = null,
+                                    tint = if (item.isDirectory) G.codex else G.inkMuted,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(item.name, style = SolTheme.typography.labelSmall, fontWeight = if (item.isDirectory) FontWeight.Medium else FontWeight.Normal, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                if (!item.isDirectory) {
+                                    Text(formatFileSize(item.size), style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
                                 }
-                                .padding(horizontal = 6.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            SolIcon(
-                                if (item.isDirectory) GaliaisIcons.Folder else GaliaisIcons.File,
-                                contentDescription = null,
-                                tint = if (item.isDirectory) G.codex else G.inkMuted,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(item.name, style = SolTheme.typography.labelSmall, fontWeight = if (item.isDirectory) FontWeight.Medium else FontWeight.Normal, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            if (!item.isDirectory) {
-                                Text(formatFileSize(item.size), style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
                             }
                         }
                     }

@@ -51,7 +51,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Solbraid 扩展包 C（Part 1）：AGSL 高阶着色器特效、实时声纹环与生图/粘连视觉原语。
+ * Galiais 扩展包 C（Part 1）：AGSL 高阶着色器特效、实时声纹环与生图/粘连视觉原语。
  * 吸收 Libraries.dev（`Liquid Metal / Gooey / Voice Ring / Image FX`）与 Rare UI（`Fluid Orb / Grid Reveal`）。
  * 约束：全部连续动效经由全局共享 [AmbientAnimationClock] 驱动；API 33+ 启用 AGSL，API 28-32 无缝降级 Canvas。
  */
@@ -112,7 +112,7 @@ object SolAgslSupport {
 }
 
 /** 面向全版本兼容的着色器封装接口：防止 API 28–32 字节码/lambda 直接引用 `RuntimeShader`。 */
-private interface SolAgslHandle {
+interface SolAgslHandle {
     fun orbBrush(width: Float, height: Float, timeSec: Float, energy: Float, colorA: Int, colorB: Int): Brush? = null
     fun sheenBrush(width: Float, height: Float, timeSec: Float, tint: Int): Brush? = null
 }
@@ -144,6 +144,18 @@ private class SolAgslShaderHandle(source: String) : SolAgslHandle {
         shader.setColorUniform("uTint", tint)
         cachedBrush
     }.getOrNull()
+}
+
+@Composable
+private fun rememberSolShader(source: String, reducedMotion: Boolean): SolAgslHandle? {
+    val host = LocalSolPlatform.current
+    return remember(host, source, reducedMotion) {
+        when {
+            reducedMotion -> null
+            host != null -> runCatching { host.shader(source) }.getOrNull()
+            else -> createSolAgslHandle(source)
+        }
+    }
 }
 
 private fun createSolAgslHandle(source: String): SolAgslHandle? =
@@ -213,7 +225,7 @@ fun SolFluidOrb(
         smoothedAudio = smoothSolAudioLevel(smoothedAudio, target)
     }
 
-    val agslHandle = remember(reducedMotion) { if (reducedMotion) null else createSolAgslHandle(SolAgslSupport.FLUID_ORB_AGSL) }
+    val agslHandle = rememberSolShader(SolAgslSupport.FLUID_ORB_AGSL, reducedMotion)
 
     Canvas(modifier = modifier.size(size).clip(CircleShape).semantics { stateDescription = phase.label }) {
         if (this.size.minDimension <= 0f) return@Canvas
@@ -389,7 +401,7 @@ fun Modifier.solLiquidSheen(
     val animateNow = rememberAmbientAnimationActive(active = active)
     val clockMs = if (animateNow) rememberAmbientElapsedMsState(smoothMotion = false, active = true) else null
     val rPx = D.radius(cornerRadius)
-    val agslHandle = remember(reducedMotion) { if (reducedMotion) null else createSolAgslHandle(SolAgslSupport.LIQUID_SHEEN_AGSL) }
+    val agslHandle = rememberSolShader(SolAgslSupport.LIQUID_SHEEN_AGSL, reducedMotion)
 
     drawWithContent {
         drawContent()

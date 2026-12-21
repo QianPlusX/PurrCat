@@ -71,10 +71,10 @@ object FolderCompareEngine {
         for (entry in entries.sortedBy { it.relativePath }) {
             if (entry.status == DiffStatus.IDENTICAL || entry.status ==
                 (if (leftToRight) DiffStatus.ONLY_RIGHT else DiffStatus.ONLY_LEFT)) continue
-            val id = SolbraidDocumentsProvider.encodeDocumentId("sync", entry.relativePath)
+            val id = GaliaisDocumentsProvider.encodeDocumentId("sync", entry.relativePath)
             require(entry.relativePath.isNotEmpty())
-            val src = SolbraidDocumentsProvider.decodeAndResolveFile(id, mapOf("sync" to source))
-            val dst = SolbraidDocumentsProvider.decodeAndResolveFile(id, mapOf("sync" to dest))
+            val src = GaliaisDocumentsProvider.decodeAndResolveFile(id, mapOf("sync" to source))
+            val dst = GaliaisDocumentsProvider.decodeAndResolveFile(id, mapOf("sync" to dest))
             if (src.isDirectory) Files.createDirectories(dst.toPath()) else {
                 require(src.isFile && !dst.isDirectory) { "Incompatible entry: ${entry.relativePath}" }
                 writeFsAtomically(dst) { stage ->

@@ -164,10 +164,12 @@ fun ImageAnnotatorDialog(
         (pt.y / canvasSize.height.coerceAtLeast(1)).coerceIn(0f, 1f),
     )
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(G.canvas)
         Surface(Modifier.fillMaxSize(), color = G.canvas) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -297,6 +299,7 @@ fun ImageAnnotatorDialog(
                     }
                 }
             }
+        }
         }
     }
 }

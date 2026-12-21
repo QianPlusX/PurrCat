@@ -396,15 +396,22 @@ internal fun ComposerLivePreviewStrip(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 SolIcon(GaliaisIcons.Sparkles, contentDescription = null, tint = G.accent, modifier = Modifier.size(12.5.dp))
-                Text(
-                    "实时渲染预览",
-                    style = SolTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = G.inkMuted,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                AnimatedChevron(expanded = !collapsed, tint = G.inkSubtle, size = 12.5.dp)
-                Spacer(Modifier.weight(1f))
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        "实时渲染预览",
+                        style = SolTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = G.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    AnimatedChevron(expanded = !collapsed, tint = G.inkSubtle, size = 12.5.dp)
+                }
                 TagPill("大屏编辑", fg = G.accent, bg = G.accentContainer, onClick = onExpandEditor)
             }
             AnimatedExpandable(expanded = !collapsed) {
@@ -457,6 +464,7 @@ internal fun ExpandedComposerDialog(
         } else VisualTransformation.None
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = dismissEditor,
         properties = DialogProperties(
@@ -465,6 +473,7 @@ internal fun ExpandedComposerDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(G.canvas)
         Surface(
             modifier = Modifier
@@ -612,6 +621,7 @@ internal fun ExpandedComposerDialog(
                     PrimaryPillButton(primaryActionLabel, enabled = canSend, onClick = { dismissEditor(); onSend() })
                 }
             }
+        }
         }
     }
 }

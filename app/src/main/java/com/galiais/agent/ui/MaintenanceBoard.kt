@@ -1,7 +1,7 @@
 package com.galiais.agent.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
+import com.galiais.agent.ui.ds.rememberSolClipboard
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -39,7 +39,7 @@ internal fun MaintenanceBoard(app: GaliaisApplication, cwd: String, openTicket: 
         CrispCard(padding = PaddingValues(14.dp), background = G.surfaceSubtle) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("定期巡检，异常时提醒", style = SolTheme.typography.titleSmall, color = G.ink)
-                Text("可检查项目文件、用量、插件和电脑连接。无需安装 Agent。关闭看板后仍会按条件执行。",
+                Text("可检查项目文件、文档链接、用量、插件和电脑连接。无需安装 Agent。关闭看板后仍会按条件执行。",
                     style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
         }
@@ -59,20 +59,38 @@ private fun PlanCard(app: GaliaisApplication, state: MaintenanceState, running: 
     val scope = rememberCoroutineScope()
     val p = state.plan
     var report by remember { mutableStateOf(false) }
+    var links by remember(p.version) { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     val tickets by app.superAgent.tickets.collectAsState()
     val ticket = tickets.firstOrNull { it.id == state.repairTicket }
-    val due = if (state.dueAt == 0L) "等待检查" else stamp(state.dueAt)
+    val wake = state.nextWake(System.currentTimeMillis())
+    val due = when {
+        wake == 0L -> "等待检查"
+        wake >= p.expires -> "到期 ${stamp(p.expires)}"
+        else -> "下次 ${stamp(wake)}"
+    }
     CrispCard(padding = PaddingValues(13.dp), borderColor = if (state.failures > 0) G.warning.copy(alpha = .55f) else G.accent.copy(alpha = .25f)) {
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(p.title, style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
-                TagPill(if (!state.enabled) "已暂停" else if (running) "正在检查" else "每 ${p.intervalHours} 小时",
+                TagPill(if (!state.enabled) "已暂停" else if (running) "正在检查" else p.intervalLabel,
                     fg = G.inkMuted, bg = G.surfaceSubtle)
             }
-            if (p.kind == CheckKind.FILE) Text("${p.target} · ${p.branch}", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            if (p.kind == CheckKind.FILE || p.kind == CheckKind.LINKS)
+                Text("${p.target} · ${p.branch}", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            p.regression?.let {
+                Text("回归测试 · ${it.file} · ${it.blob.take(12)}", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            }
+            if (p.noExpiry || p.options.window != null) {
+                Text(listOfNotNull("有效期不限".takeIf { p.noExpiry }, p.options.window?.label).joinToString(" · "),
+                    style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            }
+            if (p.repairs > 0) Text(p.repairLabel, style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            if (state.enabled && state.githubRetryAt > 0L)
+                Text("GitHub 将在 ${stamp(state.githubRetryAt)} 后随巡检重试",
+                    style = SolTheme.typography.labelSmall, color = G.warning)
             Text(state.status, style = SolTheme.typography.bodySmall, color = if (state.failures > 0) G.warning else G.ink)
-            if (state.enabled) Text("上次通过 ${stamp(state.lastPassed)} · 下次 $due",
+            if (state.enabled) Text("上次通过 ${stamp(state.lastPassed)} · $due",
                 style = SolTheme.typography.labelSmall, color = G.inkMuted)
             if (ticket != null) {
                 Text("修复工单 · ${ticket.stage.label}", style = SolTheme.typography.labelMedium, color = G.accent)
@@ -82,6 +100,8 @@ private fun PlanCard(app: GaliaisApplication, state: MaintenanceState, running: 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 CompactActionButton("维护报告", onClick = { report = true })
                 if (state.enabled) {
+                    if (p.kind == CheckKind.LINKS && state.lastHead.isNotEmpty())
+                        CompactActionButton("链接与反馈", onClick = { links = true })
                     CompactActionButton("立即检查", enabled = !running, onClick = { manager.runNow(p.id) })
                     CompactActionButton("暂停并撤权", onClick = { manager.pause(p.id) })
                 } else {
@@ -92,6 +112,7 @@ private fun PlanCard(app: GaliaisApplication, state: MaintenanceState, running: 
         }
     }
     if (report) MaintenanceReport(app, state) { report = false }
+    if (links) key(state.revision) { MaintenanceLinksDialog(app, state) { links = false } }
     if (deleting) GaliaisConfirmDialog("删除计划和历史记录？", "已有工单和待核对的执行记录会保留。", "删除", danger = true,
         onConfirm = {
             deleting = false
@@ -109,10 +130,11 @@ private fun MaintenanceReport(app: GaliaisApplication, s: MaintenanceState, dism
     val report = remember(s, history) {
         buildString {
             appendLine("${p.title} · 第 ${p.version} 版 · ${p.zone}")
-            appendLine("授权到期 ${stamp(p.expires)} · 上次通过 ${stamp(s.lastPassed)}")
+            appendLine(p.policySummary())
+            p.regression?.let { appendLine("回归测试 · ${it.file} · ${it.blob}") }
+            appendLine("上次通过 ${stamp(s.lastPassed)}")
             if (s.missedSince != 0L) appendLine("漏检开始 ${stamp(s.missedSince)}")
             if (s.lastMissedMs >= 60_000) appendLine("上轮延迟 ${s.lastMissedMs / 60_000} 分钟")
-            if (p.repairs > 0) appendLine("每日最多 ${p.repairs} 轮 · 修复时限 ${p.timeoutMinutes} 分钟")
             if (s.lastHead.isNotEmpty()) appendLine("最近提交 ${s.lastHead.take(12)}")
             s.findings.forEach {
                 appendLine("${if (it.active) "待处理" else "已解除"} · ${it.code} · ${it.count} 次 · 复发 ${it.recurrences} 次")
@@ -126,8 +148,9 @@ private fun MaintenanceReport(app: GaliaisApplication, s: MaintenanceState, dism
     }
     GaliaisAlertDialog(title = "维护报告", onDismissRequest = dismiss, confirmText = "关闭", dismissText = null,
         onConfirm = dismiss) {
-        SolCopyAction("复制报告") {
-            app.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("维护报告", report))
+        val clipboard = rememberSolClipboard()
+        SolCopyAction("复制报告", targetKey = report) {
+            clipboard.write("维护报告", report)
         }
         Text(report, style = SolTheme.typography.bodySmall, color = G.ink)
     }

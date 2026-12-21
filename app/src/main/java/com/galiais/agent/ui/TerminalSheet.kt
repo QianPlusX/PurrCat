@@ -155,7 +155,6 @@ fun TerminalSheet(
     val density = LocalDensity.current
     val isImeOpen = WindowInsets.ime.getBottom(density) > 0
     val appWasDark = G.dark
-    val termPrefs = remember(app) { app.getSharedPreferences("galiais_terminal", Context.MODE_PRIVATE) }
     val chromePalette = remember(scheme) { TerminalChromePalette.from(scheme) }
 
     var selectedId by rememberSaveable(cwd, sshHost?.id, initialSessionId) { mutableStateOf(initialSessionId) }
@@ -167,9 +166,9 @@ fun TerminalSheet(
     var focusedPaneIndex by rememberSaveable { mutableIntStateOf(0) }
     var zoomedPaneIndex by rememberSaveable { mutableIntStateOf(-1) }
     var broadcastInput by rememberSaveable { mutableStateOf(false) }
-    var deckExpanded by rememberSaveable { mutableStateOf(termPrefs.getBoolean("extra_deck_expanded_v3", false)) }
+    var deckExpanded by rememberSaveable { mutableStateOf(manager.extraDeckExpanded) }
     var deckSubPage by remember { mutableStateOf(ExtraKeysSubPage.SYMBOLS_NAV) }
-    var keepScreenOn by rememberSaveable { mutableStateOf(termPrefs.getBoolean("keep_screen_on", true)) }
+    var keepScreenOn by rememberSaveable { mutableStateOf(manager.keepScreenOn) }
     var showCommandBar by rememberSaveable { mutableStateOf(false) }
     var showSearchBar by rememberSaveable { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -398,7 +397,7 @@ fun TerminalSheet(
                 val (initCols, initRows) = initialPtyDims()
                 val envCfg = app.linuxEnvs.getEnv(envId)
                 val (port, token) = app.linuxEnvs.spawnEnvTerminalBridge(envId, targetCwd, initCols, initRows)
-                val s = manager.openLocalEnv(targetCwd, envId, envCfg.distroLabel.ifBlank { envCfg.name }, port, token, initCols, initRows, app.linuxEnvs::spawnEnvTerminalBridge)
+                val s = manager.openLocalEnv(targetCwd, envId, envCfg.name.ifBlank { envCfg.distroLabel }, port, token, initCols, initRows, app.linuxEnvs::spawnEnvTerminalBridge)
                 if (attachToSplit && primarySession != null) {
                     splitSecondId = s.id
                     focusedPaneIndex = 1
@@ -407,7 +406,7 @@ fun TerminalSheet(
                     focusedPaneIndex = 0
                 }
             } catch (e: Exception) {
-                errorBanner = e.message ?: "启动目标 Linux 终端失败"
+                errorBanner = e.message ?: "打开环境终端失败"
             }
         }
     }
@@ -963,7 +962,7 @@ fun TerminalSheet(
                                 icon = GaliaisIcons.Code,
                                 onClick = { showMoreMenu = false; manager.setLayoutMode(layoutMode.next()) },
                             )
-                            GaliaisMenuRow("播放视频 / 渲染媒体…", subtitle = "支持本地或网络 MP4/HLS、PDF、MD、图片与 Sixel/动图", icon = GaliaisIcons.Play, onClick = { showMoreMenu = false; showMediaUrlDialog = true })
+                            GaliaisMenuRow("播放视频 / 渲染媒体…", subtitle = "支持本地或网络 MP4/HLS、PDF、MD、图片与 Sixel/动图", icon = GaliaisIcons.Film, onClick = { showMoreMenu = false; showMediaUrlDialog = true })
                             GaliaisMenuRow("命令历史模糊检索", subtitle = "支持通配符 * / ? 与智能大小写", icon = GaliaisIcons.History, enabled = usable, onClick = { showMoreMenu = false; showHistorySheet = true })
                             if (focusedSession != null) {
                                 val recording = focusedTranscriptPath != null
@@ -1058,12 +1057,12 @@ fun TerminalSheet(
                             GaliaisMenuRow(if (deckExpanded) "收起底部扩展副栏" else "展开符号 / F1–F12 扩展副栏", icon = GaliaisIcons.Keyboard, onClick = {
                                 showMoreMenu = false
                                 deckExpanded = !deckExpanded
-                                termPrefs.edit().putBoolean("extra_deck_expanded_v3", deckExpanded).apply()
+                                manager.extraDeckExpanded = deckExpanded
                             })
                             GaliaisMenuRow(if (keepScreenOn) "关闭屏幕常亮" else "开启屏幕常亮", icon = GaliaisIcons.Sun, onClick = {
                                 showMoreMenu = false
                                 keepScreenOn = !keepScreenOn
-                                termPrefs.edit().putBoolean("keep_screen_on", keepScreenOn).apply()
+                                manager.keepScreenOn = keepScreenOn
                             })
                             if (focusedSession != null) {
                                 GaliaisMenuRow("原位重连 · ${focusedDims.first}×${focusedDims.second}", icon = GaliaisIcons.Refresh, onClick = {
@@ -1350,8 +1349,8 @@ fun TerminalSheet(
                             Text("当前无活跃终端会话", style = SolTheme.typography.titleMedium, color = scheme.fgColor)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                if (runtime.ready) "可新建本地 Linux 终端，或原生直连任意 SSH 主机。"
-                                else "本地 Linux 运行环境未启动，你仍可直接原生连接 SSH 主机，或先启动本地环境。",
+                                if (runtime.ready) "可新建本地终端或直连 SSH 主机"
+                                else "本地环境未启动，可直接连接 SSH 或先启动环境",
                                 style = SolTheme.typography.bodySmall,
                                 color = chromePalette.mutedFg,
                             )
@@ -1420,7 +1419,7 @@ fun TerminalSheet(
                 modifiers = stickyModifiers,
                 onToggleDeck = {
                     deckExpanded = !deckExpanded
-                    termPrefs.edit().putBoolean("extra_deck_expanded_v3", deckExpanded).apply()
+                    manager.extraDeckExpanded = deckExpanded
                 },
                 onSelectSubPage = { deckSubPage = it },
                 onDispatchKey = { key ->
@@ -1555,7 +1554,7 @@ fun TerminalSheet(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "输入手机或 Linux 文件路径，或 MP4、WebM、HLS 视频地址。终端可通过 OSC 1338;play=<路径> 打开播放器。",
+                            "输入本地路径或 MP4/WebM/HLS 地址；终端支持 OSC 1338;play=<路径>",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )

@@ -224,55 +224,52 @@ fun DelegationNavigationBar(
     onManage: () -> Unit,
 ) {
     val awaiting = parent == null && runs.any { it.awaitingApproval }
-    val stripBg = if (awaiting) G.warningTint else G.surfaceSubtle
-    Column(Modifier.fillMaxWidth()) {
-        Surface(color = stripBg, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 38.dp)
-                    .clickable(role = Role.Button) { if (parent != null) onOpenParent(parent) else onManage() }
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (parent == null) {
-                    if (awaiting) {
-                        SolIcon(GaliaisIcons.AlertTriangle, contentDescription = null, tint = G.warning, modifier = Modifier.size(13.5.dp))
-                    } else if (runs.isNotEmpty()) {
-                        PulsingDot(G.accent, size = 6.dp)
-                    }
+    val label = when {
+        parent != null -> "返回父会话"
+        awaiting -> "子代理 · ${runs.size} 个"
+        else -> "子代理 · ${runs.size} 运行中"
+    }
+    val detail = when {
+        parent != null -> parent.engine.label
+        awaiting -> "${runs.count { it.awaitingApproval }} 个待确认"
+        else -> summary
+    }
+    val tint = if (awaiting) G.warning else G.accent
+    Surface(
+        color = if (awaiting) G.warningTint else G.surfaceSubtle,
+        shape = D.shape(12.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 40.dp)
+                .clickable(role = Role.Button, onClickLabel = if (parent != null) label else "管理子代理") {
+                    if (parent != null) onOpenParent(parent) else onManage()
                 }
-                Text(
-                    text = when {
-                        parent != null -> "← 返回父会话"
-                        else -> "子代理${if (runs.isNotEmpty()) " · ${runs.size} 运行中" else ""}"
-                    },
-                    modifier = Modifier.weight(1f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    style = SolTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (awaiting) G.warning else G.accent,
-                )
-                val trailingText = when {
-                    parent != null -> parent.engine.label
-                    awaiting -> "有子代理等待确认 →"
-                    else -> summary
-                }
-                if (trailingText.isNotBlank()) {
-                    Text(
-                        text = trailingText,
-                        modifier = Modifier.widthIn(max = 180.dp),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.End,
-                        style = SolTheme.typography.labelSmall,
-                        fontWeight = if (awaiting) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (awaiting) G.warning else G.inkMuted,
-                    )
-                }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SolIcon(
+                when {
+                    parent != null -> GaliaisIcons.ArrowBack
+                    awaiting -> GaliaisIcons.Clock
+                    else -> GaliaisIcons.GitBranch
+                },
+                contentDescription = null, tint = tint, modifier = Modifier.size(16.dp),
+            )
+            Text(label, modifier = Modifier.weight(1.4f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = SolTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = tint)
+            if (detail.isNotBlank()) {
+                Text(detail, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End, style = SolTheme.typography.labelSmall,
+                    color = if (awaiting) G.warning else G.inkMuted)
+            }
+            if (parent == null) {
+                SolIcon(GaliaisIcons.ChevronRight, contentDescription = null, tint = tint, modifier = Modifier.size(12.dp))
             }
         }
-        Hairline()
     }
 }
 
@@ -310,7 +307,7 @@ fun DelegationsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item(key = "header", contentType = "header") {
                 Text("子代理", style = SolTheme.typography.titleLarge, color = G.ink)
-                Text("当前会话自动委派的子代理，可进入查看进度或处理审批；如需用户主导拆解并隔离并行，请使用 Super-Agent 编排。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                Text("当前会话委派的子代理，可查看进度与审批；并行拆解请用 Super-Agent。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
             if (parent?.summary?.parent == null) item(key = "route-config", contentType = "route-card") {
                 CrispCard(verticalSpacing = SolSpacing.Xs) {
@@ -324,7 +321,7 @@ fun DelegationsSheet(
                     }
                 }
             }
-            if (!settings.delegationEnabled) item(key = "disabled-warn", contentType = "notice") { Text("委派已关闭，可在「工作区与会话」设置中启用。", color = G.warning, style = SolTheme.typography.bodySmall) }
+            if (!settings.delegationEnabled) item(key = "disabled-warn", contentType = "notice") { Text("委派已关闭，可在「设置 → 工作区与文件」中启用。", color = G.warning, style = SolTheme.typography.bodySmall) }
             if (runs.isNotEmpty()) item(key = "sec-runs", contentType = "section") { SectionLabel("运行中 · ${runs.size}") }
             items(runs, key = { "run-${it.itemId}" }, contentType = { "run-card" }) { run ->
                 CrispCard(verticalSpacing = SolSpacing.Xs) {

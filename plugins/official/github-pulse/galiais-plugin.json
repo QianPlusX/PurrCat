@@ -1,0 +1,27 @@
+{
+  "manifestVersion": "1.0.0",
+  "apiVersion": "^1.0.0",
+  "id": "official.github-pulse",
+  "name": "GitHub 仓库动态",
+  "version": "1.0.0",
+  "description": "在受限进程中通过安全网络代理与加密密钥库展示 GitHub 仓库 Star/Issue/PR 实时看板。",
+  "author": "PurrCat Official",
+  "kind": "local",
+  "executionTier": "process-isolated",
+  "entrypoint": "index.mjs",
+  "allowedDomains": ["api.github.com"],
+  "capabilities": {
+    "required": ["ui.sdui", "ui.slot", "commands", "rpc", "settings.schema", "storage.local"],
+    "optional": ["net.http", "secrets.local"]
+  },
+  "settingsSchema": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "title": "默认仓库 (owner/repo)",
+        "default": "octocat/Hello-World"
+      }
+    }
+  }
+}

@@ -1,7 +1,15 @@
 package com.galiais.agent.engine
 
 import androidx.compose.runtime.Immutable
+import java.net.URI
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,14 +23,17 @@ import org.json.JSONObject
  * - Antigravity: Remote SSH 12B Bootstrap (`antigravity_ssh`) / Boq Mesh `remote-control` / DesktopHost ECDSA P-256
  */
 enum class RemoteEndpointKind(val id: String, val engine: String, val label: String, val subtitle: String) {
-    CODEX_WS("codex_ws", "codex", "Codex WebSocket 直连", "通过 ws:// 或 wss:// 连接远端 codex app-server"),
-    CODEX_DAEMON("codex_daemon", "codex", "Codex Daemon Socket", "直连本机常驻 app-server-control.sock"),
-    CODEX_SSH("codex_ssh", "codex", "Codex SSH 远端主机", "硬化 OpenSSH 隧道直连远端 codex app-server"),
-    CLAUDE_SSH("claude_ssh", "claude", "Claude SSH 远端主机", "硬化 OpenSSH 直连远端 claude stream-json"),
-    CLAUDE_CCR("claude_ccr", "claude", "Claude CCR 云桥接", "通过 /v1/code/sessions 连接 cse_* 桌面或远程会话"),
-    ANTIGRAVITY_SSH("antigravity_ssh", "antigravity", "Antigravity Remote SSH", "12B 防伪造引导 + 远端 agy acp + localOnly 降权"),
-    ANTIGRAVITY_REMOTE_CONTROL("antigravity_remote_control", "antigravity", "Antigravity Remote Control", "托管 agy remote-control 的 Boq Mesh 守护进程"),
-    ANTIGRAVITY_DESKTOP_HOST("antigravity_desktop_host", "antigravity", "Antigravity DesktopHost", "ECDSA P-256 短指纹配对端点");
+    CODEX_WS("codex_ws", "codex", "Codex WebSocket", "填写电脑上 Codex app-server 的 ws 或 wss 地址"),
+    CODEX_DAEMON("codex_daemon", "codex", "Codex 本机套接字", "连接当前 Linux 环境中的 Codex 守护进程"),
+    CODEX_SSH("codex_ssh", "codex", "Codex SSH", "通过 SSH 在电脑上启动 Codex app-server"),
+    CLAUDE_SSH("claude_ssh", "claude", "Claude SSH", "通过 SSH 在电脑上运行 Claude Code"),
+    CLAUDE_CCR("claude_ccr", "claude", "Claude 云会话", "通过 Claude 账号或独立令牌连接远程会话"),
+    ANTIGRAVITY_SSH("antigravity_ssh", "antigravity", "Antigravity SSH", "通过 SSH 连接电脑上的 Antigravity CLI"),
+    ANTIGRAVITY_REMOTE_CONTROL("antigravity_remote_control", "antigravity", "Antigravity Remote Control", "使用官方远控页连接"),
+    ANTIGRAVITY_DESKTOP_HOST("antigravity_desktop_host", "antigravity", "Antigravity DesktopHost", "仅保存电脑公钥。会话连接请使用 SSH");
+
+    val executable get() = this != ANTIGRAVITY_REMOTE_CONTROL && this != ANTIGRAVITY_DESKTOP_HOST
+    val ssh get() = id.endsWith("_ssh")
 
     companion object {
         fun of(id: String): RemoteEndpointKind? = entries.firstOrNull { it.id == id }
@@ -56,23 +67,61 @@ data class RemoteEndpointConfig(
     val desktopHostFingerprint: String = "",
     val updatedAt: Long = 0L,
 ) {
+    fun validated(): RemoteEndpointConfig {
+        require(kind.engine == engine) { "连接方式与引擎不匹配" }
+        return when (kind) {
+            RemoteEndpointKind.CODEX_WS -> {
+                val (clean, token) = RemoteQrParser.splitCodexAddress(url)
+                require(token.isBlank() || bearerToken.isBlank() || bearerToken == token) { "地址与输入的令牌不一致" }
+                copy(url = clean, bearerToken = token.ifBlank { bearerToken }, name = if (name == url) URI(clean).host else name)
+            }
+            RemoteEndpointKind.CLAUDE_CCR -> {
+                require(sessionId.matches(Regex("(cse|session)_[A-Za-z0-9_-]+"))) { "请填写 cse_ 或 session_ 开头的会话 ID" }
+                val uri = runCatching { URI(url.ifBlank { "https://api.anthropic.com" }) }.getOrNull()
+                require(uri != null && uri.scheme.equals("https", true) && !uri.host.isNullOrBlank() &&
+                    uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null) { "请填写有效的 HTTPS 服务地址" }
+                require(!accountAuth || (uri.host.equals("api.anthropic.com", true) && uri.port in setOf(-1, 443) &&
+                    uri.path in setOf("", "/"))) { "自定义地址需要独立令牌" }
+                copy(url = uri.toString().trimEnd('/'))
+            }
+            RemoteEndpointKind.CODEX_DAEMON -> {
+                require(socketPath.isBlank() || socketPath.startsWith("/")) { "请填写套接字绝对路径，或留空使用默认路径" }
+                this
+            }
+            RemoteEndpointKind.ANTIGRAVITY_DESKTOP_HOST -> {
+                require(desktopHostPubKey.isNotBlank()) { "请填写公钥" }
+                this
+            }
+            RemoteEndpointKind.ANTIGRAVITY_REMOTE_CONTROL -> this
+            else -> {
+                require(sshHost.isNotBlank() && !sshHost.startsWith("-") && sshHost.none { it.isWhitespace() || it == '@' }) { "请单独填写 SSH 主机和用户名" }
+                require(sshUser.none { it.isWhitespace() || it == '@' }) { "SSH 用户名无效" }
+                require(sshPort in 1..65535) { "SSH 端口应在 1 到 65535 之间" }
+                this
+            }
+        }
+    }
+
     fun toUpsertJson(setActive: Boolean = false): JSONObject = JSONObject().apply {
-        if (id.isNotBlank()) put("id", id)
+        if (id.isNotBlank()) {
+            put("id", id)
+            put("expectedUpdatedAt", updatedAt)
+        }
         put("kind", kind.id)
         put("name", name)
         if (url.isNotBlank()) put("url", url)
-        if (socketPath.isNotBlank()) put("socketPath", socketPath)
+        if (id.isNotBlank() || socketPath.isNotBlank()) put("socketPath", socketPath)
         if (sshHost.isNotBlank()) put("sshHost", sshHost)
-        if (sshUser.isNotBlank()) put("sshUser", sshUser)
+        if (id.isNotBlank() || sshUser.isNotBlank()) put("sshUser", sshUser)
         put("sshPort", sshPort)
-        if (sshIdentityFile.isNotBlank()) put("sshIdentityFile", sshIdentityFile)
-        if (remoteCwd.isNotBlank()) put("remoteCwd", remoteCwd)
-        if (remoteBinary.isNotBlank()) put("remoteBinary", remoteBinary)
+        if (id.isNotBlank() || sshIdentityFile.isNotBlank()) put("sshIdentityFile", sshIdentityFile)
+        if (id.isNotBlank() || remoteCwd.isNotBlank()) put("remoteCwd", remoteCwd)
+        if (id.isNotBlank() || remoteBinary.isNotBlank()) put("remoteBinary", remoteBinary)
         if (sessionId.isNotBlank()) put("sessionId", sessionId)
         if (socksPort > 0) put("socksPort", socksPort)
         put("localOnlyGuard", localOnlyGuard)
         if (bearerToken.isNotBlank()) put("bearerToken", bearerToken)
-        if (accountAuth) put("accountAuth", true)
+        put("accountAuth", accountAuth)
         if (machineName.isNotBlank()) put("machineName", machineName)
         if (webUrl.isNotBlank()) put("webUrl", webUrl)
         if (environmentId.isNotBlank()) put("environmentId", environmentId)
@@ -240,6 +289,7 @@ data class DesktopDiscoverySnapshot(
     val codex: EngineDiscoveryState = EngineDiscoveryState("codex"),
     val antigravity: EngineDiscoveryState = EngineDiscoveryState("antigravity"),
     val loading: Boolean = false,
+    val error: String = "",
 ) {
     fun forEngine(engine: String): EngineDiscoveryState = when (engine) {
         "claude" -> claude
@@ -258,10 +308,72 @@ data class RemoteConnectionsState(
     val antigravityRemoteControl: RemoteControlDaemonState = RemoteControlDaemonState("antigravity"),
     val discovery: DesktopDiscoverySnapshot = DesktopDiscoverySnapshot(),
     val loading: Boolean = false,
+    val loadError: String = "",
+    val probes: Map<String, DesktopProbe> = emptyMap(),
 ) {
     fun activeEndpointFor(engine: String): RemoteEndpointConfig? {
-        val activeId = activeByEngine[engine] ?: return null
-        return endpoints.firstOrNull { it.id == activeId && it.engine == engine }
+        if (!verified || tampered || loadError.isNotBlank()) return null
+        val activeId = activeByEngine[engine]?.takeIf { it.isNotBlank() } ?: return null
+        return endpoints.firstOrNull { it.id == activeId && it.engine == engine && it.kind.engine == engine && it.kind.executable }
+    }
+
+    val sessionTargets: List<RemoteEndpointConfig>
+        get() = listOf("codex", "claude", "antigravity").mapNotNull(::activeEndpointFor)
+}
+
+/** 仅保留目标标识和展示信息。连接凭据由运行时单独保管。 */
+@Immutable
+data class DesktopTarget(val id: String, val updatedAt: Long, val name: String, val cwd: String) {
+    fun matches(endpoint: RemoteEndpointConfig?) = endpoint?.id == id && endpoint.updatedAt == updatedAt
+
+    fun toJson() = jsonOf("id" to id, "updatedAt" to updatedAt, "name" to name, "cwd" to cwd)
+
+    companion object {
+        fun fromJson(data: JSONObject) = DesktopTarget(data.getString("id"), data.getLong("updatedAt"),
+            data.getString("name"), data.getString("cwd")).also { require(it.id.isNotBlank()) }
+    }
+}
+
+internal fun RemoteEndpointConfig.sessionTarget(directory: String = remoteCwd): DesktopTarget {
+    require(id.isNotBlank() && kind.engine == engine && kind.executable) { "请选择可用的桌面连接" }
+    val path = if (kind == RemoteEndpointKind.CLAUDE_CCR) "" else directory.trim()
+    require(path.none { it.isISOControl() } && (path.isEmpty() || path.startsWith('/') ||
+        (engine == "codex" && Regex("""[a-zA-Z]:[/\\].*""").matches(path)))) { "请填写电脑上的绝对路径" }
+    require(kind != RemoteEndpointKind.ANTIGRAVITY_SSH || path.isNotBlank()) { "请填写电脑上的项目目录" }
+    return DesktopTarget(id, updatedAt, name.ifBlank { kind.label }, path)
+}
+
+class DesktopSavedException(message: String, cause: Throwable) : IllegalStateException(message, cause)
+
+@Immutable
+data class DesktopProbe(val ok: Boolean, val detail: String, val checkedAt: Long = System.currentTimeMillis())
+
+internal suspend fun switchDesktopRoute(
+    engine: String,
+    previous: String,
+    next: String,
+    write: suspend (target: String, expected: String) -> Unit,
+    reload: suspend () -> JSONObject,
+) {
+    if (previous == next) return
+    write(next, previous)
+    if (engine != "codex") return
+    var busy = false
+    try {
+        val result = reload()
+        busy = result.optBoolean("busy")
+        check(!busy) { "Codex 正在处理任务或等待确认，请稍后再切换" }
+        check(result.optJSONObject("info") != null) { "未确认 Codex 已重启" }
+    } catch (failure: Exception) {
+        try {
+            write(previous, next)
+            if (!busy) check(reload().optJSONObject("info") != null) { "未确认原连接已恢复" }
+        } catch (recovery: Exception) {
+            failure.addSuppressed(recovery)
+            throw IllegalStateException("切换失败，无法确认原连接已恢复。请刷新并检查 Codex 状态", failure)
+        }
+        if (failure is CancellationException) throw failure
+        throw IllegalStateException(if (busy) failure.message else "切换失败，已恢复原连接。${failure.message}", failure)
     }
 }
 
@@ -272,125 +384,197 @@ data class RemoteConnectionsState(
  */
 class RemoteConnectionRepository(
     private val runtime: RuntimeClient,
+    private val beforeCodexSwitch: suspend () -> Unit,
+    private val onRestarted: (String) -> Unit,
     private val onNotify: (String) -> Unit,
 ) {
     private val stateFlow = MutableStateFlow(RemoteConnectionsState())
     val state: StateFlow<RemoteConnectionsState> = stateFlow.asStateFlow()
 
-    suspend fun refresh() {
-        if (!runtime.snapshot.value.ready) return
-        stateFlow.value = stateFlow.value.copy(loading = true)
+    private val routes = Mutex()
+    private val refreshes = Mutex()
+    private val discoveries = Mutex()
+
+    suspend fun refresh() = refreshes.withLock {
+        if (!runtime.snapshot.value.ready) return@withLock
+        stateFlow.update { it.copy(loading = true) }
         try {
-            val res = runtime.hubRequest("remote/list", JSONObject())
-            val eps = buildList {
-                val arr = res.optJSONArray("endpoints") ?: JSONArray()
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let(RemoteEndpointConfig::fromJson)?.let(::add)
-                }
+            val res = runtime.hubRequest("remote/list", JSONObject(), timeoutMs = 10_000)
+            val eps = res.arr("endpoints").objects().mapNotNull(RemoteEndpointConfig::fromJson)
+            val active = res.optJSONObject("activeByEngine")
+            val routes = eps.filter { active?.optString(it.engine) == it.id && it.kind.executable }.associate { it.engine to it.id }
+            stateFlow.update { before ->
+                before.copy(
+                    endpoints = eps, activeByEngine = routes,
+                    verified = res.optBoolean("verified", true), tampered = res.optBoolean("tampered"),
+                    loadError = "",
+                    probes = before.probes.filterKeys { id -> eps.any { it.id == id && it in before.endpoints } },
+                )
             }
-            val active = buildMap {
-                val obj = res.optJSONObject("activeByEngine")
-                val keys = obj?.keys()
-                while (keys != null && keys.hasNext()) {
-                    val k = keys.next()
-                    val v = obj.optString(k).trim()
-                    if (v.isNotEmpty()) put(k, v)
-                }
-            }
-            val agyRc = runCatching { runtime.hubRequest("remote/controlStatus", jsonOf("engine" to "antigravity")) }.getOrNull()
-            val claudeRc = runCatching { runtime.requestObject(EngineKind.CLAUDE, "remote/controlStatus", JSONObject()) }.getOrNull()
-            stateFlow.value = stateFlow.value.copy(
-                endpoints = eps,
-                activeByEngine = active,
-                verified = res.optBoolean("verified", true),
-                tampered = res.optBoolean("tampered", false),
-                claudeRemoteControl = RemoteControlDaemonState.fromJson("claude", claudeRc),
-                antigravityRemoteControl = RemoteControlDaemonState.fromJson("antigravity", agyRc),
-                loading = false,
-            )
         } catch (e: CancellationException) {
-            stateFlow.value = stateFlow.value.copy(loading = false)
             throw e
         } catch (e: Exception) {
-            stateFlow.value = stateFlow.value.copy(loading = false)
-            onNotify("刷新远端连接失败：${e.message}")
+            stateFlow.update { it.copy(loadError = e.message ?: "读取桌面连接失败") }
+        } finally {
+            stateFlow.update { it.copy(loading = false) }
         }
     }
 
-    /** 复用本机三大 CLI 已登录账号，自动发现同账号下电脑端在线的桌面会话 / 实例。 */
-    suspend fun discoverDesktops() {
+    fun acceptControlStatus(engine: String, data: JSONObject): RemoteControlDaemonState {
+        val daemon = RemoteControlDaemonState.fromJson(engine, data)
+        stateFlow.update { if (engine == "claude") it.copy(claudeRemoteControl = daemon) else it.copy(antigravityRemoteControl = daemon) }
+        return daemon
+    }
+
+    suspend fun refreshControls() {
         if (!runtime.snapshot.value.ready) return
-        stateFlow.value = stateFlow.value.copy(discovery = stateFlow.value.discovery.copy(loading = true))
+        suspend fun status(engine: String): RemoteControlDaemonState? = try {
+            withTimeoutOrNull(5_000) {
+                val data = if (engine == "claude") runtime.requestObject(EngineKind.CLAUDE, "remote/controlStatus", JSONObject())
+                    else runtime.hubRequest("remote/controlStatus", jsonOf("engine" to engine))
+                RemoteControlDaemonState.fromJson(engine, data)
+            }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        val initial = stateFlow.value
+        status("antigravity")?.let { agy ->
+            stateFlow.update { if (it.antigravityRemoteControl == initial.antigravityRemoteControl) it.copy(antigravityRemoteControl = agy) else it }
+        }
+        status("claude")?.let { claude ->
+            stateFlow.update { if (it.claudeRemoteControl == initial.claudeRemoteControl) it.copy(claudeRemoteControl = claude) else it }
+        }
+    }
+
+    suspend fun discoverDesktops() {
+        if (!runtime.snapshot.value.ready || !discoveries.tryLock()) return
+        stateFlow.update { it.copy(discovery = it.discovery.copy(loading = true, error = "")) }
         try {
             val res = runtime.hubRequest("remote/discover", JSONObject(), timeoutMs = 20_000)
-            val engines = res.optJSONObject("engines")
-            stateFlow.value = stateFlow.value.copy(
-                discovery = DesktopDiscoverySnapshot(
-                    refreshedAt = res.optLong("refreshedAt", System.currentTimeMillis()),
-                    claude = EngineDiscoveryState.fromJson("claude", engines?.optJSONObject("claude")),
-                    codex = EngineDiscoveryState.fromJson("codex", engines?.optJSONObject("codex")),
-                    antigravity = EngineDiscoveryState.fromJson("antigravity", engines?.optJSONObject("antigravity")),
-                    loading = false,
-                ),
+            val engines = res.getJSONObject("engines")
+            val snapshot = DesktopDiscoverySnapshot(
+                refreshedAt = res.optLong("refreshedAt", System.currentTimeMillis()),
+                claude = EngineDiscoveryState.fromJson("claude", engines.optJSONObject("claude")),
+                codex = EngineDiscoveryState.fromJson("codex", engines.optJSONObject("codex")),
+                antigravity = EngineDiscoveryState.fromJson("antigravity", engines.optJSONObject("antigravity")),
             )
+            stateFlow.update { it.copy(discovery = snapshot) }
         } catch (e: CancellationException) {
-            stateFlow.value = stateFlow.value.copy(discovery = stateFlow.value.discovery.copy(loading = false))
             throw e
         } catch (e: Exception) {
-            stateFlow.value = stateFlow.value.copy(discovery = stateFlow.value.discovery.copy(loading = false))
-            onNotify("发现同账号桌面失败：${e.message}")
+            stateFlow.update { it.copy(discovery = it.discovery.copy(error = e.message ?: "未能刷新桌面列表")) }
+        } finally {
+            stateFlow.update { it.copy(discovery = it.discovery.copy(loading = false)) }
+            discoveries.unlock()
         }
     }
 
-    suspend fun upsert(endpoint: RemoteEndpointConfig, setActive: Boolean = false): RemoteEndpointConfig? {
-        val res = runtime.hubRequest("remote/upsert", endpoint.toUpsertJson(setActive = false))
-        val saved = res.optJSONObject("endpoint")?.let(RemoteEndpointConfig::fromJson)
-        if (setActive && saved != null) {
-            setActive(saved.engine, saved.id)
-        } else {
-            refresh()
+    private suspend fun restart(engine: String, stopOnly: Boolean = false): JSONObject {
+        val result = runtime.reloadSingleEngine(engine, stopOnly)
+        val info = result.optJSONObject("info") ?: return result
+        onRestarted(engine)
+        val generation = info.str("galiaisGeneration")
+        if (!generation.isNullOrBlank()) {
+            check(withTimeoutOrNull(3_000) {
+                runtime.snapshot.first { it.engineInfo?.optJSONObject(engine)?.str("galiaisGeneration") == generation }
+            } != null) { "未确认桌面连接，请刷新后重试" }
         }
-        return saved
+        return result
     }
 
-    suspend fun remove(id: String) {
-        val wasCodexActive = stateFlow.value.activeByEngine["codex"] == id
-        runtime.hubRequest("remote/remove", jsonOf("id" to id))
-        if (wasCodexActive && runtime.snapshot.value.ready) {
-            runCatching { runtime.reloadSingleEngine("codex") }
-        }
+    internal suspend fun <T> withDesktop(engine: String, target: DesktopTarget, block: suspend () -> T): T = routes.withLock {
+        check(runtime.snapshot.value.ready) { "请先启动运行环境" }
         refresh()
-    }
-
-    suspend fun setActive(engine: String, endpointId: String?) {
-        val targetId = endpointId?.trim().orEmpty()
-        if (engine == "codex" && targetId.isNotEmpty()) {
-            // 切换 Codex 通道前先探测连通性，避免无效地址导致热重载失败
-            testEndpoint(targetId)
-        }
-        val prevId = stateFlow.value.activeByEngine[engine]
-        runtime.hubRequest("remote/setActive", jsonOf("engine" to engine, "endpointId" to targetId))
-        if (engine == "codex" && runtime.snapshot.value.ready) {
-            try {
-                runtime.reloadSingleEngine("codex")
-            } catch (e: Exception) {
-                // 回滚至先前配置并恢复本地通道，确保不影响本地运行环境
-                runCatching {
-                    runtime.hubRequest("remote/setActive", jsonOf("engine" to engine, "endpointId" to (prevId ?: "")))
-                    runtime.reloadSingleEngine("codex")
-                }
-                refresh()
-                throw IllegalStateException("切换 Codex 桌面通道失败，已自动回退：${e.message}", e)
+        check(target.matches(stateFlow.value.activeEndpointFor(engine))) { "桌面连接已变更，请重新选择" }
+        if (engine == "codex" || engine == "claude") {
+            val info = runtime.snapshot.value.engineInfo?.optJSONObject(engine)
+            val desktop = info?.optJSONObject("galiaisDesktop")
+            val stale = engine == "codex" && (desktop?.str("id") != target.id || desktop.optLong("updatedAt") != target.updatedAt)
+            if (info == null || info.has("error") || stale) {
+                val result = restart(engine)
+                check(result.has("info")) { "引擎正在处理任务，请稍后重试" }
             }
         }
-        refresh()
+        block()
+    }
+
+    private suspend fun <T> changeRoute(block: suspend () -> T): T = routes.withLock {
+        check(runtime.snapshot.value.ready) { "请先启动运行环境" }
+        check(!stateFlow.value.tampered && stateFlow.value.loadError.isBlank()) { "请刷新并确认桌面配置" }
+        withContext(NonCancellable) {
+            try { block() } finally { refresh() }
+        }
+    }
+
+    suspend fun upsert(endpoint: RemoteEndpointConfig, setActive: Boolean = false, clearToken: Boolean = false): RemoteEndpointConfig = changeRoute {
+        val cfg = endpoint.validated()
+        require(!setActive || cfg.kind.executable) { "这项配对信息只能保存" }
+        val request = cfg.toUpsertJson().put("verifyBeforeSave", setActive).put("clearToken", clearToken)
+        val res = runtime.hubRequest("remote/upsert", request, timeoutMs = 30_000)
+        val saved = checkNotNull(res.optJSONObject("endpoint")?.let(RemoteEndpointConfig::fromJson)) { "未收到保存结果" }
+        if (setActive) {
+            try {
+                if (res.optJSONObject("probe")?.optBoolean("ok") != true) probe(saved)
+                switch(saved.engine, saved)
+            } catch (e: Exception) {
+                throw DesktopSavedException("连接已保存，切换失败。${e.message}", e)
+            }
+        }
+        saved
+    }
+
+    suspend fun remove(id: String) = changeRoute {
+        val ep = checkNotNull(stateFlow.value.endpoints.find { it.id == id }) { "未找到桌面连接" }
+        if (stateFlow.value.activeByEngine[ep.engine] == id) switch(ep.engine, null)
+        runtime.hubRequest("remote/remove", jsonOf("id" to id, "requireInactive" to true, "expectedUpdatedAt" to ep.updatedAt))
+        Unit
+    }
+
+    suspend fun setActive(engine: String, endpointId: String?) = changeRoute {
+        val endpoint = endpointId?.takeIf { it.isNotBlank() }?.let { id ->
+            checkNotNull(stateFlow.value.endpoints.find { it.id == id && it.engine == engine }) { "未找到桌面连接" }
+        }
+        if (endpoint != null) probe(endpoint)
+        switch(engine, endpoint)
+    }
+
+    private suspend fun switch(engine: String, endpoint: RemoteEndpointConfig?) {
+        val previous = stateFlow.value.activeEndpointFor(engine)
+        if (engine == "codex" && previous?.id != endpoint?.id) beforeCodexSwitch()
+        switchDesktopRoute(engine, previous?.id.orEmpty(), endpoint?.id.orEmpty(), write = { target, expected ->
+            val params = jsonOf("engine" to engine, "endpointId" to target, "expectedActiveId" to expected)
+            listOfNotNull(endpoint, previous).find { it.id == target }?.let { params.put("expectedUpdatedAt", it.updatedAt) }
+            runtime.hubRequest("remote/setActive", params, timeoutMs = 10_000)
+        }, reload = {
+            // 回滚也读取实际写入结果，手机未安装 CLI 时允许断开最后一个桌面连接。
+            val active = runtime.hubRequest("remote/list", JSONObject()).optJSONObject("activeByEngine")?.optString("codex")
+            val stopOnly = active.isNullOrBlank() && runtime.hubRequest("cli/status", JSONObject())
+                .arr("updates").objects().any { it.str("id") == "codex" && it.str("installedVersion").isNullOrBlank() }
+            restart("codex", stopOnly)
+        })
     }
 
     /** 一键连接同账号发现的桌面会话或端点。 */
     suspend fun connectDiscovered(item: DiscoveredDesktopItem): RemoteEndpointConfig? {
+        require(item.connectable && item.id.isNotBlank()) { "此桌面暂不可直连" }
+        val saved = stateFlow.value.endpoints.find { it.engine == item.engine && when (item.engine) {
+            "claude" -> it.sessionId == item.id && it.accountAuth
+            "codex" -> it.environmentId == item.id
+            else -> false
+        } }
+        if (saved != null) {
+            val sameAddress = item.engine == "claude" || (item.wsUrl.isNotBlank() &&
+                RemoteQrParser.splitCodexAddress(item.wsUrl).let { (url, token) -> url == saved.url && token.isEmpty() })
+            if (stateFlow.value.activeByEngine[item.engine] == saved.id) {
+                testEndpoint(saved.id)
+                return saved
+            }
+            if (sameAddress) {
+                setActive(item.engine, saved.id)
+                return saved
+            }
+        }
         val cfg = when {
             item.engine == "claude" && item.kind == "claude_ccr" -> RemoteEndpointConfig(
-                id = "ccr-${item.id.take(36)}",
+                id = saved?.id.orEmpty(), updatedAt = saved?.updatedAt ?: 0,
                 engine = "claude",
                 kind = RemoteEndpointKind.CLAUDE_CCR,
                 name = item.title.ifBlank { "Claude 桌面 · ${item.id.takeLast(6)}" },
@@ -402,7 +586,7 @@ class RemoteConnectionRepository(
                 localOnlyGuard = true,
             )
             item.engine == "codex" && item.wsUrl.isNotBlank() -> RemoteEndpointConfig(
-                id = "codex-env-${item.id.take(32)}",
+                id = saved?.id.orEmpty(), updatedAt = saved?.updatedAt ?: 0,
                 engine = "codex",
                 kind = RemoteEndpointKind.CODEX_WS,
                 name = item.title.ifBlank { "Codex 桌面" },
@@ -417,9 +601,21 @@ class RemoteConnectionRepository(
         return upsert(cfg, setActive = true)
     }
 
-    suspend fun testEndpoint(id: String): String {
-        val res = runtime.hubRequest("remote/test", jsonOf("id" to id), timeoutMs = 25_000)
-        return res.optString("detail").ifBlank { res.optString("version", "连接探测通过") }
+    suspend fun testEndpoint(id: String): String = routes.withLock {
+        probe(checkNotNull(stateFlow.value.endpoints.find { it.id == id }) { "未找到桌面连接" })
+    }
+
+    private suspend fun probe(endpoint: RemoteEndpointConfig): String {
+        val result = try {
+            val res = runtime.hubRequest("remote/test", jsonOf("id" to endpoint.id), timeoutMs = 25_000)
+            check(res.optBoolean("ok")) { "未能验证桌面连接" }
+            DesktopProbe(true, res.optString("detail").ifBlank { res.optString("version").ifBlank { "连接测试通过" } })
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            DesktopProbe(false, e.message ?: "连接测试失败")
+        }
+        stateFlow.update { if (endpoint !in it.endpoints) it else it.copy(probes = it.probes + (endpoint.id to result)) }
+        check(result.ok) { result.detail }
+        return result.detail
     }
 
     suspend fun startRemoteControl(engine: String, cwd: String): RemoteControlDaemonState {
@@ -428,8 +624,7 @@ class RemoteConnectionRepository(
         } else {
             runtime.hubRequest("remote/controlStart", jsonOf("engine" to engine, "cwd" to cwd))
         }
-        refresh()
-        return RemoteControlDaemonState.fromJson(engine, res)
+        return acceptControlStatus(engine, res)
     }
 
     suspend fun stopRemoteControl(engine: String): RemoteControlDaemonState {
@@ -438,8 +633,7 @@ class RemoteConnectionRepository(
         } else {
             runtime.hubRequest("remote/controlStop", jsonOf("engine" to engine))
         }
-        refresh()
-        return RemoteControlDaemonState.fromJson(engine, res)
+        return acceptControlStatus(engine, res)
     }
 
     suspend fun searchHistory(query: String, engines: List<String> = listOf("antigravity", "claude", "codex"), limit: Int = 30): List<HistorySearchHit> =

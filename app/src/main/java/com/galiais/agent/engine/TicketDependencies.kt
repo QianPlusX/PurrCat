@@ -60,7 +60,8 @@ internal fun WorkTicket.waitsFor(other: WorkTicket): Boolean {
             (wantWorktree || other.wantWorktree || other.stage != TicketStage.AWAITING_REVIEW)
         DependencyGate.DELIVERED -> other.stage != TicketStage.MERGED
         DependencyGate.VERIFIED -> other.verification?.let {
-            it.manual || it.ruleFile != other.ruleFile || !it.matches(other.previewId, it.squash, it.testFile) || other.stage !in
+            it.manual || it.ruleFile != other.ruleFile || it.regression != other.repair?.regression ||
+                !it.matches(other.previewId, it.squash, it.testFile) || other.stage !in
                 setOf(TicketStage.AWAITING_REVIEW, TicketStage.MERGED)
         } != false
         DependencyGate.FAILURE, DependencyGate.FINISHED -> !other.finished

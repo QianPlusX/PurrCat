@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -50,6 +51,15 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun ModeSelectionScreen(app: GaliaisApplication) {
+    LaunchedEffect(app) {
+        app.runtime.probeRoot()
+        app.runtime.refreshEnvironment(RUNTIME_MODE_ROOT)
+    }
+    ModeSelectionContent(app)
+}
+
+@Composable
+internal fun ModeSelectionContent(app: GaliaisApplication) {
     val rootAvailable by app.runtime.rootAvailable.collectAsState()
     val rootAccess by app.runtime.rootAccess.collectAsState()
     val requestingRoot by app.runtime.requestingRoot.collectAsState()
@@ -66,10 +76,6 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
         app.runtime.start()
     }
 
-    LaunchedEffect(Unit) {
-        app.runtime.probeRoot()
-        app.runtime.refreshEnvironment(RUNTIME_MODE_ROOT)
-    }
     LaunchedEffect(rootAvailable) {
         if (!userPicked && rootAvailable != null) {
             // Root 优先：检测到 Root 默认推荐 Root 模式，否则自动选中免 Root 模式
@@ -77,7 +83,7 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
         }
     }
 
-    Surface(color = G.canvas, modifier = Modifier.fillMaxSize()) {
+    Surface(color = Color.Transparent, modifier = Modifier.fillMaxSize().galiaisCanvasBackground()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -96,7 +102,7 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Image(
-                                painter = painterResource(R.drawable.ic_solbraid_brand),
+                                painter = painterResource(R.drawable.ic_galiais_brand),
                                 contentDescription = APP_NAME,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.size(36.dp).clip(D.shape(10.dp)).border(0.75.dp, G.border, D.shape(10.dp)),
@@ -117,7 +123,7 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "系统与内置 Agent 可离线安装，在线模型需联网。",
+                        "基础 Linux 运行环境内置于安装包，离线即可就绪；Agent CLI 与在线模型需联网获取。",
                         style = SolTheme.typography.bodyMedium,
                         color = G.inkMuted,
                     )
@@ -177,9 +183,6 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
                         selected = RUNTIME_MODE_ROOT
                         userPicked = true
                         rootDeniedHint = false
-                        if (rootAvailable != true && !requestingRoot) {
-                            scope.launch { rootDeniedHint = !app.runtime.requestRoot() }
-                        }
                     },
                 )
 
@@ -243,7 +246,7 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
                             enterWithMode(selected)
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }

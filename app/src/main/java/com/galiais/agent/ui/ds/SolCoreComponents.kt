@@ -1,5 +1,12 @@
 package com.galiais.agent.ui.ds
 
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalWindowInfo
+
 import com.galiais.agent.ui.Surface
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -56,7 +63,7 @@ import com.galiais.agent.ui.D
 import com.galiais.agent.ui.G
 import com.galiais.agent.ui.LocalFlatCardContext
 import com.galiais.agent.ui.LocalReducedMotion
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -192,14 +199,17 @@ fun SolHoldActionButton(
     spec: SolHoldSpec = SolHoldSpec(),
     enabled: Boolean = true,
     accessibilityHoldLabel: String = text,
-) {
+    targetKey: Any = text,
+) = androidx.compose.runtime.key(targetKey, spec) {
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val latestOnHold by rememberUpdatedState(onHoldComplete)
     val latestOnTap by rememberUpdatedState(onTap)
     val latestOnProgress by rememberUpdatedState(onProgressChange)
-    val latestEnabled by rememberUpdatedState(enabled)
+    val window = LocalWindowInfo.current
+    val windowFocused = window.isWindowFocused
+    val latestEnabled by rememberUpdatedState(enabled && windowFocused)
 
     val tonalColors = rememberSolToneColors(tone = tone, variant = SolButtonVariant.Tonal, enabled = enabled)
     val solidColors = rememberSolToneColors(tone = tone, variant = SolButtonVariant.Solid, enabled = enabled)
@@ -208,6 +218,34 @@ fun SolHoldActionButton(
     var progress by remember { mutableFloatStateOf(0f) }
     var holding by remember { mutableStateOf(false) }
 
+    val interaction = remember { MutableInteractionSource() }
+    var heldKey by remember { mutableStateOf<Key?>(null) }
+    var keyCompleted by remember { mutableStateOf(false) }
+    LaunchedEffect(heldKey, enabled, windowFocused) {
+        if (!enabled || !windowFocused) heldKey = null
+        if (heldKey == null) return@LaunchedEffect
+        val started = System.nanoTime()
+        holding = true
+        try {
+            while (heldKey != null && latestEnabled && window.isWindowFocused) {
+                delay(spec.frameStepMs.coerceAtMost(spec.holdDurationMs))
+                progress = ((System.nanoTime() - started) / 1_000_000f / spec.holdDurationMs).coerceIn(0f, 1f)
+                latestOnProgress?.invoke(progress)
+                if (progress == 1f) {
+                    if (heldKey != null && latestEnabled && window.isWindowFocused) {
+                        keyCompleted = true
+                        haptics.reject()
+                        latestOnHold()
+                    }
+                    break
+                }
+            }
+        } finally {
+            holding = false
+            progress = 0f
+            latestOnProgress?.invoke(0f)
+        }
+    }
     DisposableEffect(Unit) {
         onDispose { latestOnProgress?.invoke(0f) }
     }
@@ -224,6 +262,29 @@ fun SolHoldActionButton(
                 val border = tonalColors.border
                 if (border != null) mod.border(d.hairline, border, shape) else mod
             }
+            .solFocusIndicator(interaction, shape, activeFg, enabled)
+            .onFocusChanged { if (!it.isFocused) heldKey = null }
+            .onPreviewKeyEvent { event ->
+                when {
+                    event.key == Key.Escape && heldKey != null -> { heldKey = null; true }
+                    event.key != Key.Enter && event.key != Key.Spacebar -> false
+                    else -> {
+                        if (event.type == KeyEventType.KeyUp && heldKey == event.key) {
+                            heldKey = null
+                            if (!keyCompleted && latestEnabled && window.isWindowFocused) latestOnTap?.let { tap ->
+                                haptics.confirm()
+                                tap()
+                            }
+                        } else if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0 &&
+                            latestEnabled && !holding && heldKey == null) {
+                            keyCompleted = false
+                            heldKey = event.key
+                        }
+                        true
+                    }
+                }
+            }
+            .focusable(enabled, interaction)
             .semantics(mergeDescendants = true) {
                 role = Role.Button
                 if (!enabled) disabled()
@@ -255,10 +316,11 @@ fun SolHoldActionButton(
                     },
                 )
             }
-            .pointerInput(spec, enabled) {
-                if (!enabled) return@pointerInput
+            .pointerInput(spec, enabled, windowFocused) {
+                if (!enabled || !windowFocused) return@pointerInput
                 detectTapGestures(
                     onPress = { coroutineScope {
+                        if (holding || heldKey != null) return@coroutineScope
                         holding = true
                         progress = 0f
                         latestOnProgress?.invoke(0f)
@@ -268,7 +330,7 @@ fun SolHoldActionButton(
                         val ticker = launch {
                             while (true) {
                                 delay(spec.frameStepMs.coerceAtMost(spec.holdDurationMs))
-                                if (!latestEnabled) break
+                                if (!latestEnabled || !window.isWindowFocused) break
                                 val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
                                 val frac = (elapsedMs.toFloat() / spec.holdDurationMs.toFloat()).coerceIn(0f, 1f)
                                 progress = frac
@@ -301,7 +363,7 @@ fun SolHoldActionButton(
                             releasedInside = releasedInside,
                             holdDurationMs = spec.holdDurationMs,
                         )
-                        if (latestEnabled) when (outcome) {
+                        if (latestEnabled && window.isWindowFocused) when (outcome) {
                             SolHoldOutcome.HOLD_COMPLETED -> if (!completed) {
                                 haptics.reject()
                                 latestOnHold()
@@ -322,7 +384,7 @@ fun SolHoldActionButton(
                 val fillW = if (reducedMotion) this.size.width else this.size.width * progress
                 drawRect(
                     color = solidColors.container.copy(alpha = if (reducedMotion) 0.25f + 0.65f * progress else 0.92f),
-                    topLeft = Offset.Zero,
+                    topLeft = Offset(if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) this.size.width - fillW else 0f, 0f),
                     size = Size(fillW, this.size.height),
                 )
             }

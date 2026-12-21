@@ -537,7 +537,7 @@ internal fun DebugInternalsPanel(
                     }
                     if (shownWiretap.isEmpty()) {
                         Text(
-                            text = if (wiretapOn) "抓包已开启，等待下一次引擎 / 网关 / Hub RPC 调用…" else "开启上方开关后，即可捕获 Codex / Claude / Antigravity / MCP 的原始协议耗时与报文。",
+                            text = if (wiretapOn) "抓包已开启，等待下一次 RPC 调用…" else "开启后捕获 Codex / Claude / Antigravity / MCP 协议耗时与报文",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )
@@ -590,7 +590,7 @@ internal fun DebugInternalsPanel(
                     )
                     Hairline()
                     SettingsToggleRow(
-                        title = "输入区背景模糊",
+                        title = "输入框阴影",
                         subtitle = "排查渲染性能或耗电时可临时关闭对比",
                         checked = settings.progressiveGlassChrome,
                         onCheckedChange = app.settings::setProgressiveGlassChrome,

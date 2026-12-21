@@ -1,6 +1,6 @@
 package com.galiais.agent
 
-import com.galiais.agent.engine.terminal.SolbraidTerminalEngine
+import com.galiais.agent.engine.terminal.GaliaisTerminalEngine
 import com.galiais.agent.engine.terminal.TerminalChromePalette
 import com.galiais.agent.engine.terminal.TerminalLayoutCalculator
 import com.galiais.agent.engine.terminal.TerminalLayoutMode
@@ -136,7 +136,7 @@ class TerminalColorAndLayoutTest {
 
     @Test
     fun semanticHighlighterColorsPromptsMotdMetricsIpsUrlsAndWarningsCleanly() {
-        val engine = SolbraidTerminalEngine(100, 10, onSendInput = {})
+        val engine = GaliaisTerminalEngine(100, 10, onSendInput = {})
         engine.writeText("Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-138-generic x86_64)\r\n")
         engine.writeText("  Swap usage:   0%                 IPv4 address for eth0: 172.16.145.80\r\n")
         engine.writeText("Learn more at https://ubuntu.com/esm or /var/log/unattended-upgrades/log.txt\r\n")
@@ -188,7 +188,7 @@ class TerminalColorAndLayoutTest {
 
     @Test
     fun semanticHighlighterReturnsPreSortedSpansWhenLaterRuleMatchesEarlierColumn() {
-        val engine = SolbraidTerminalEngine(80, 4, onSendInput = {})
+        val engine = GaliaisTerminalEngine(80, 4, onSendInput = {})
         engine.writeText("ERROR at https://example.com/status\r\n")
         engine.writeText("Last login: Mon Dec 7 17:26:30 2026 from 211.90.236.86\r\n")
         val snap = engine.captureViewport(0)

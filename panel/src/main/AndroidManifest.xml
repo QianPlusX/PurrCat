@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries><package android:name="${corePackage}" /></queries>
+    <uses-permission android:name="${corePackage}.permission.SESSION_PANEL" />
+    <application android:allowBackup="false" android:label="PurrCat 会话"
+        android:icon="@drawable/panel_icon" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <meta-data android:name="com.galiais.panel.PROTOCOL" android:value="1" />
+        <activity android:name=".PanelActivity" android:exported="true" android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

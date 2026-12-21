@@ -5,7 +5,9 @@ import android.app.Application
 import android.content.ComponentName
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.IBinder
+import android.os.RemoteException
 import com.galiais.agent.BuildConfig
 import com.galiais.agent.engine.fs.RootFsDaemon
 import kotlinx.coroutines.CompletableDeferred
@@ -41,12 +43,12 @@ internal class ShizukuBridge(private val app: Application) {
     val status: StateFlow<ShizukuStatus> = statusFlow.asStateFlow()
 
     private val bindMutex = Mutex()
-    @Volatile private var service: ISolbraidShizukuService? = null
-    @Volatile private var pendingBind: CompletableDeferred<ISolbraidShizukuService>? = null
+    @Volatile private var service: IGaliaisShizukuService? = null
+    @Volatile private var pendingBind: CompletableDeferred<IGaliaisShizukuService>? = null
     private var listenersRegistered = false
 
     private val userServiceArgs: Shizuku.UserServiceArgs by lazy {
-        Shizuku.UserServiceArgs(ComponentName(app.packageName, SolbraidShizukuUserService::class.java.name))
+        Shizuku.UserServiceArgs(ComponentName(app.packageName, GaliaisShizukuUserService::class.java.name))
             .daemon(false)
             .processNameSuffix("shizuku_shell")
             .debuggable(BuildConfig.DEBUG)
@@ -55,19 +57,36 @@ internal class ShizukuBridge(private val app: Application) {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            val svc = if (binder != null && binder.pingBinder()) ISolbraidShizukuService.Stub.asInterface(binder) else null
+            val svc = if (binder != null && binder.pingBinder()) IGaliaisShizukuService.Stub.asInterface(binder) else null
             service = svc
+            val pending = pendingBind
             if (svc != null) {
-                pendingBind?.complete(svc)
+                pending?.complete(svc)
             } else {
-                pendingBind?.completeExceptionally(IllegalStateException("Shizuku UserService Binder 无效"))
+                pending?.completeExceptionally(IllegalStateException("Shizuku UserService Binder 无效"))
             }
-            pendingBind = null
+            if (pendingBind === pending) pendingBind = null
             refreshStatus()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             service = null
+            refreshStatus()
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            service = null
+            val pending = pendingBind
+            pending?.completeExceptionally(IllegalStateException("Shizuku UserService 连接已中止"))
+            if (pendingBind === pending) pendingBind = null
+            refreshStatus()
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            service = null
+            val pending = pendingBind
+            pending?.completeExceptionally(IllegalStateException("Shizuku UserService 返回空绑定"))
+            if (pendingBind === pending) pendingBind = null
             refreshStatus()
         }
     }
@@ -142,7 +161,7 @@ internal class ShizukuBridge(private val app: Application) {
         }.getOrDefault(false)
     }
 
-    private suspend fun ensureService(): ISolbraidShizukuService = bindMutex.withLock {
+    private suspend fun ensureService(): IGaliaisShizukuService = bindMutex.withLock {
         val existing = service
         if (existing != null && runCatching { existing.asBinder().pingBinder() }.getOrDefault(false)) {
             return existing
@@ -150,7 +169,7 @@ internal class ShizukuBridge(private val app: Application) {
         val st = refreshStatus()
         check(st.binderAlive) { "Shizuku 服务未运行，请先打开 Shizuku 并通过无线调试启动" }
         check(st.permissionGranted) { "尚未向 $APP_NAME 授予 Shizuku 权限，请在「设置 → 手机操控」中点击授权 Shizuku" }
-        val deferred = CompletableDeferred<ISolbraidShizukuService>()
+        val deferred = CompletableDeferred<IGaliaisShizukuService>()
         pendingBind = deferred
         withContext(Dispatchers.Main) {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)
@@ -158,7 +177,7 @@ internal class ShizukuBridge(private val app: Application) {
         try {
             withTimeout(8_000L) { deferred.await() }
         } catch (e: Exception) {
-            pendingBind = null
+            if (pendingBind === deferred) pendingBind = null
             runCatching {
                 withContext(Dispatchers.Main) {
                     Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
@@ -175,65 +194,82 @@ internal class ShizukuBridge(private val app: Application) {
     /** 通过 ParcelFileDescriptor 管道直接流式接收 Shizuku 命令原始二进制输出（彻底规避 Binder 1MB 限制，适用于 screencap -p 等）。 */
     suspend fun execToFile(command: String, destFile: java.io.File, timeoutSec: Int = 25, maxBytes: Long = 32L * 1024 * 1024): Int =
         withContext(Dispatchers.IO) {
-            val svc = ensureService()
-            destFile.parentFile?.mkdirs()
-            val pipe = android.os.ParcelFileDescriptor.createPipe()
-            val readFd = pipe[0]
-            val writeFd = pipe[1]
-            var readErr: Exception? = null
-            val readerThread = Thread({
-                try {
-                    android.os.ParcelFileDescriptor.AutoCloseInputStream(readFd).use { ins ->
-                        destFile.outputStream().use { out ->
-                            val buf = ByteArray(32_768)
-                            var total = 0L
-                            while (true) {
-                                val n = ins.read(buf)
-                                if (n < 0) break
-                                total += n
-                                if (total > maxBytes) {
-                                    throw IllegalStateException("Shizuku 输出超过 ${maxBytes / (1024 * 1024)} MB")
+            var lastErr: Exception? = null
+            for (attempt in 0..1) {
+                val svc = ensureService()
+                destFile.parentFile?.mkdirs()
+                val pipe = android.os.ParcelFileDescriptor.createPipe()
+                val readFd = pipe[0]
+                val writeFd = pipe[1]
+                var readErr: Exception? = null
+                val readerThread = Thread({
+                    try {
+                        android.os.ParcelFileDescriptor.AutoCloseInputStream(readFd).use { ins ->
+                            destFile.outputStream().use { out ->
+                                val buf = ByteArray(32_768)
+                                var total = 0L
+                                while (true) {
+                                    val n = ins.read(buf)
+                                    if (n < 0) break
+                                    total += n
+                                    if (total > maxBytes) {
+                                        throw IllegalStateException("Shizuku 输出超过 ${maxBytes / (1024 * 1024)} MB")
+                                    }
+                                    out.write(buf, 0, n)
                                 }
-                                out.write(buf, 0, n)
+                                out.flush()
                             }
-                            out.flush()
                         }
+                    } catch (e: Exception) {
+                        readErr = e
                     }
-                } catch (e: Exception) {
-                    readErr = e
-                }
-            }, "shizuku-fd-reader").apply { isDaemon = true; start() }
-            try {
-                val exitCode = try {
-                    svc.execToFd(command, timeoutSec, writeFd)
-                } catch (e: Exception) {
-                    service = null
-                    refreshStatus()
-                    throw IllegalStateException("Shizuku 流式执行失败：${e.message}", e)
+                }, "shizuku-fd-reader").apply { isDaemon = true; start() }
+                try {
+                    val exitCode = try {
+                        svc.execToFd(command, timeoutSec, writeFd)
+                    } catch (e: Exception) {
+                        service = null
+                        refreshStatus()
+                        if (attempt == 0 && (e is DeadObjectException || e is RemoteException) && refreshStatus().ready) {
+                            lastErr = e
+                            continue
+                        }
+                        throw IllegalStateException("Shizuku 流式执行失败：${e.message}", e)
+                    } finally {
+                        runCatching { writeFd.close() }
+                    }
+                    readerThread.join(10_000L)
+                    readErr?.let { throw it }
+                    return@withContext exitCode
                 } finally {
                     runCatching { writeFd.close() }
+                    runCatching { readFd.close() }
                 }
-                readerThread.join(10_000L)
-                readErr?.let { throw it }
-                exitCode
-            } finally {
-                runCatching { writeFd.close() }
-                runCatching { readFd.close() }
             }
+            throw IllegalStateException("Shizuku 流式执行失败：${lastErr?.message}", lastErr)
         }
 
-    suspend fun exec(command: String, timeoutSec: Int = 25): RootFsDaemon.ExecOutput = withContext(Dispatchers.IO) {
-        val svc = ensureService()
-        val raw = try {
-            svc.exec(command, timeoutSec)
-        } catch (e: Exception) {
-            service = null
-            refreshStatus()
-            throw IllegalStateException("Shizuku 执行失败：${e.message}", e)
+    suspend fun exec(command: String, timeoutSec: Int = 25, retryOnDisconnect: Boolean = true): RootFsDaemon.ExecOutput = withContext(Dispatchers.IO) {
+        val lastAttempt = if (retryOnDisconnect) 1 else 0
+        var lastErr: Exception? = null
+        for (attempt in 0..lastAttempt) {
+            val svc = ensureService()
+            val raw = try {
+                svc.exec(command, timeoutSec)
+            } catch (e: Exception) {
+                service = null
+                val st = refreshStatus()
+                if (attempt < lastAttempt && (e is DeadObjectException || e is RemoteException) && st.ready) {
+                    lastErr = e
+                    continue
+                }
+                throw IllegalStateException("Shizuku 执行失败：${e.message}", e)
+            }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+                ?: return@withContext RootFsDaemon.ExecOutput(1, raw)
+            return@withContext RootFsDaemon.ExecOutput(obj.optInt("exitCode", 1), obj.optString("stdout"))
         }
-        val obj = runCatching { JSONObject(raw) }.getOrNull()
-            ?: return@withContext RootFsDaemon.ExecOutput(1, raw)
-        RootFsDaemon.ExecOutput(obj.optInt("exitCode", 1), obj.optString("stdout"))
+        throw IllegalStateException("Shizuku 执行失败：${lastErr?.message}", lastErr)
     }
 
     companion object {

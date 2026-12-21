@@ -30,6 +30,8 @@ internal fun accountAuthModeLabel(rawMode: String?): String = when (rawMode?.tri
     "agent-platform" -> "Agent Platform"
     "claude.ai" -> "Claude.ai"
     "chatgpt" -> "ChatGPT"
+    "opencode" -> "OpenCode"
+    "omp" -> "OMP"
     "apikey", "api_key" -> "API Key"
     "oauth" -> "OAuth"
     else -> rawMode?.trim().orEmpty().takeIf { it.isNotEmpty() && !it.equals("none", true) && !it.equals("null", true) }.orEmpty()
@@ -178,7 +180,7 @@ internal fun AccountPoolAddSheet(
                             )
                         }.onSuccess {
                             busy = false
-                            app.conversations.notify("已备份原账号，请在上方完成新账号登录")
+                            app.conversations.notify("已备份原账号，请在下方完成新账号登录")
                             onPrepared()
                         }.onFailure { err ->
                             busy = false

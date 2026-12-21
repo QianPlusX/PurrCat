@@ -23,7 +23,7 @@ for (const interrupt of [async () => false, async () => true, async () => { thro
 }
 const home = await fs.mkdtemp(path.join(os.tmpdir(), "m2-android-"));
 const child = spawn(process.execPath, [fileURLToPath(new URL("../runtime/agent-hub.mjs", import.meta.url))], {
-  env: {...process.env, HOME: home, SOLBRAID_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock")},
+  env: {...process.env, HOME: home, GALIAIS_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock")},
   stdio: ["pipe", "pipe", "inherit"],
 });
 const closed = once(child, "close");

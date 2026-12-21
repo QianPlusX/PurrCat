@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
@@ -17,7 +18,6 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
@@ -37,7 +37,7 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class AdaptiveAppearanceAcceptanceTest {
-    @get:Rule val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule val compose = mainScreenComposeRule()
 
     private data class Scene(
         val width: Int = 360,
@@ -210,12 +210,15 @@ class AdaptiveAppearanceAcceptanceTest {
         var scene by mutableStateOf(Scene(width = 412))
         var queue by mutableStateOf(true)
         var steer by mutableStateOf(true)
+        var showLatest by mutableStateOf(false)
+        var latestClicks = 0
         compose.setContent {
             Viewport(scene) {
                 ChatQueueAndSteerDock(
                     queuedSubmissions = emptyList(), isRunning = true, canSteerMode = steer,
                     canSteer = steer, canQueue = queue, onQueue = { events += "排队" }, onSteer = { events += "引导" },
                     onRecallQueued = {}, onSteerQueued = {}, onStartQueued = {}, onDeleteQueued = {}, onOpenQueueManager = {},
+                    onScrollToLatest = if (showLatest) ({ latestClicks++ }) else null,
                 )
             }
         }
@@ -235,8 +238,23 @@ class AdaptiveAppearanceAcceptanceTest {
             assertFalse(buttons[0].overlaps(buttons[1]))
             assertTrue(buttons.none { it.overlaps(hintBounds) })
             if (next.width == 320) assertEquals(buttons[0].top, buttons[1].top, 1f)
+            compose.runOnIdle { showLatest = true }
+            val latest = compose.onNodeWithTag("scroll-to-latest").assertIsDisplayed()
+            val bounds = latest.fetchSemanticsNode().boundsInRoot
+            val dock = compose.onNodeWithTag("chat-queue-steer-dock").fetchSemanticsNode().boundsInRoot
+            assertTrue(dock.contains(bounds.center))
+            assertEquals(dock.center.x, bounds.center.x, 1f)
+            icon.assertIsDisplayed()
+            for (label in listOf(hint, "排队", "引导")) {
+                assertReadable(label, next)
+                assertFalse(bounds.overlaps(compose.onNodeWithText(label).fetchSemanticsNode().boundsInRoot))
+            }
+            latest.performClick()
+            compose.runOnIdle { showLatest = false }
+            compose.onNodeWithTag("scroll-to-latest").assertDoesNotExist()
         }
         compose.runOnIdle {
+            assertEquals(3, latestClicks)
             assertEquals(List(3) { listOf("排队", "引导") }.flatten(), events)
             steer = false
         }
@@ -247,6 +265,40 @@ class AdaptiveAppearanceAcceptanceTest {
         assertReadable(resolveRunningDeliveryHint(canQueue = false, canSteer = true), scene)
         compose.runOnIdle { steer = false }
         compose.onNodeWithTag("chat-queue-steer-dock").assertDoesNotExist()
+    }
+
+    @Test fun commandReportUsesCodeColorsAndOnlyAppearsAfterCompletion() {
+        var compact by mutableStateOf(true)
+        var expected = 0
+        var item by mutableStateOf(TimelineItem.CommandRun(
+            "report", "pytest", null, "FAILED tests/test_one.py::test_run\n2 passed, 1 failed, 3 skipped in 0.2s",
+            null, ItemStatus.RUNNING,
+        ))
+        val scene = Scene(width = 320, scale = 1.5f)
+        compose.setContent {
+            Viewport(scene) {
+                expected = G.codeHeader.toArgb()
+                Column(Modifier.background(G.codeBg)) { CommandDetails(item, compact) }
+            }
+        }
+        val card = compose.onNodeWithTag("test-build-report")
+        card.assertDoesNotExist()
+        compose.runOnIdle { item = item.copy(status = ItemStatus.FAILED, exitCode = 1) }
+        for (inline in listOf(true, false)) {
+            compose.runOnIdle { compact = inline }
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("test-build-report").fetchSemanticsNodes().size == 1 }
+            for (label in listOf("pytest", "通过 2", "失败 1", "跳过 3")) assertReadable(label, scene)
+            val image = card.captureToImage().asAndroidBitmap()
+            val pixels = IntArray(image.width * image.height)
+            image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+            assertTrue("Report must use the code surface", pixels.count { it == expected } > pixels.size / 3)
+            compose.onNodeWithText("tests/test_one.py::test_run").assertIsDisplayed()
+            compose.onNodeWithText("失败用例 · 1").performClick()
+            compose.onNodeWithText("tests/test_one.py::test_run").assertDoesNotExist()
+            compose.onNodeWithText("失败用例 · 1").performClick()
+        }
+        compose.runOnIdle { item = item.copy(output = "verification 18 passed checks") }
+        card.assertDoesNotExist()
     }
 
     @Test fun commandExpansionTracksWrappedLinesAndSurvivesStreamingOutput() {
@@ -299,6 +351,8 @@ class AdaptiveAppearanceAcceptanceTest {
         for (inline in listOf(true, false)) {
             compose.runOnIdle { compact = inline }
             if (!inline) compose.onNodeWithText("echo 1", substring = true).performClick()
+            val limit = if (inline) 12_000 else 20_000
+            compose.onNodeWithText("仅显示末尾 $limit 个字符，复制可获取全部输出").assertIsDisplayed()
             for (label in listOf("展开 7 行", "复制命令", "复制输出")) assertEquals(1, assertReadable(label, scene))
             compose.onNodeWithText("展开 7 行").performClick()
             compose.onNodeWithText("收起").assertIsDisplayed().performClick()

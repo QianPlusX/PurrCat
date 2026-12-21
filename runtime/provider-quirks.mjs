@@ -459,9 +459,16 @@ export function isHealableUpstreamError(status, errorText = "") {
   return false;
 }
 
+export function isAdditionalToolsRefusal(status, errorText = "") {
+  if (!isHealableUpstreamError(status, errorText)) return false;
+  return /\badditional_tools\b['"`]?\s+(?:(?:is|are)\s+)?(?:not supported|unsupported|not allowed|unrecognized|unknown)\b/i.test(errorText) ||
+    /\b(?:unsupported|unknown|unrecognized|invalid)\s+(?:input\s+)?(?:items?\s+)?(?:of\s+)?(?:type|variant|value)\s*:?\s*['"`]?additional_tools\b/i.test(errorText);
+}
+
 export function isCustomToolRefusal(status, errorText = "") {
   if (status !== 400 && status !== 422) return false;
   const err = String(errorText || "");
+  if (/\btools? of type ['"`]?(?:custom|namespace)['"`]? (?:is |are )?not supported/i.test(err)) return true;
   return /unsupported custom tool|custom tools? (?:with a grammar format )?(?:is |are )?not (?:supported|allowed)|(?:unsupported|unknown|invalid) (?:tool )?(?:type|value)[^\n{}]{0,30}['"`]?(?:custom|namespace)['"`]?|tool type ['"`]?(?:custom|namespace)['"`]? (?:is )?(?:not supported|unsupported)|unknown variant[^\n{}]{0,25}['"`]?(?:custom|namespace)['"`]?/i.test(err);
 }
 

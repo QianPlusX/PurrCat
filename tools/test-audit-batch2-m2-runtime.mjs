@@ -170,7 +170,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
 });`, {mode: 0o700});
   const pluginDir = path.join(home, ".galiais/plugins/local.m2-hook");
   await fs.mkdir(pluginDir, {recursive: true});
-  await fs.writeFile(path.join(pluginDir, "solbraid-plugin.json"), JSON.stringify({
+  await fs.writeFile(path.join(pluginDir, "galiais-plugin.json"), JSON.stringify({
     manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0", id: "local.m2-hook", name: "Fixture",
     version: "1.0.0", kind: "local", executionTier: "trusted-in-process", entrypoint: "index.mjs",
     capabilities: {required: ["hooks.prompt"], optional: []},
@@ -182,7 +182,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     });
   }`);
   const child = spawn(process.execPath, [fileURLToPath(new URL("../runtime/agent-hub.mjs", import.meta.url))], {
-    env: {...process.env, HOME: home, SOLBRAID_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock")}, stdio: ["pipe", "pipe", "inherit"]});
+    env: {...process.env, HOME: home, GALIAIS_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock")}, stdio: ["pipe", "pipe", "inherit"]});
   const closed = once(child, "close");
   const bus = new EventEmitter();
   let seq = 0;

@@ -10,7 +10,7 @@ class AuditBatch1M4Test {
     @Test fun importAndSaveRequireExactOrigin() {
         val base = "https://api.relay.co.uk/v1"
         fun draft(url: String) = parseProviderImportUri(
-            "solbraid://provider/import?baseUrl=" + URLEncoder.encode(base, "UTF-8") +
+            "galiais://provider/import?baseUrl=" + URLEncoder.encode(base, "UTF-8") +
                 "&balanceUrl=" + URLEncoder.encode(url, "UTF-8")
         )!!
         val valid = "https://API.relay.co.uk:443/usage"

@@ -402,6 +402,19 @@ internal object ChatTimelinePrepCache {
         }
     }
 
+    fun trimMemory(aggressive: Boolean) = synchronized(lock) {
+        if (aggressive) {
+            pool.values.forEach { it.inFlightJob?.cancel() }
+            pool.clear()
+        } else {
+            while (pool.size > 2) {
+                val eldest = pool.entries.firstOrNull() ?: break
+                eldest.value.inFlightJob?.cancel()
+                pool.remove(eldest.key)
+            }
+        }
+    }
+
     fun clearForTests() = synchronized(lock) {
         pool.values.forEach { it.inFlightJob?.cancel() }
         pool.clear()
@@ -517,6 +530,14 @@ internal object ChatTimelinePrepCache {
     }
 }
 
+/** 已结束的步骤清单归档在“轨迹之后、正文之前”；当前轮仍在执行工具且尚未开始输出最终正文时不置底残留。 */
+internal fun shouldShowExecutionPlanOutput(
+    isLastTurn: Boolean,
+    showLivePlan: Boolean,
+    inProgress: Boolean,
+    hasFinalMessage: Boolean,
+): Boolean = (!isLastTurn || !showLivePlan) && (!inProgress || hasFinalMessage)
+
 /**
  * 与 `ChatTimelineViewport` + `turnBlockItems` 严格一致的纯函数行数计算器：
  * 返回 `"conversation-end"` 哨兵项的精确 0-based 索引，确保 LazyColumn 首次挂载即直接定位到底部，
@@ -546,7 +567,12 @@ internal fun countChatTimelineRows(
                 (traceChoices[block.id] ?: block.traceExpandedByDefault(expandByDefault))
             if (traceExpanded) count += block.traceItems.size
         }
-        val showExecPlan = !isLastTurn || !showLivePlan
+        val showExecPlan = shouldShowExecutionPlanOutput(
+            isLastTurn = isLastTurn,
+            showLivePlan = showLivePlan,
+            inProgress = block.inProgress,
+            hasFinalMessage = block.finalMessage != null,
+        )
         if (showExecPlan && block.userMessage?.executionPlan != null) count++
         count += block.receipts.size
         count += block.planItems.size

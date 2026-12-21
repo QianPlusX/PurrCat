@@ -6,14 +6,14 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {test} from "node:test";
-import {createRelayServer} from "../pc-agent/solbraid-relay.mjs";
+import {createRelayServer} from "../pc-agent/galiais-relay.mjs";
 import {buildNativeAgent, getBuildStatus} from "../runtime/computer-use-builder.mjs";
 import {decodeIpv6Hex} from "../runtime/debug-hub.mjs";
 import {runCompile} from "../runtime/project-deps-hub.mjs";
 import {downloadFileResumable, PARALLEL_MIN_BYTES} from "../runtime/resumable-download.mjs";
 
 async function tempHome(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-m6-"));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-m6-"));
   t.after(() => fs.rm(dir, {recursive: true, force: true}));
   return dir;
 }
@@ -38,7 +38,7 @@ test("only authenticated agent traffic starts or refreshes the 35 second window"
     const sig = createHmac("sha256", secret).update([now, nonce, "pair", endpoint].join(".")).digest("hex");
     return fetch(base + "/relay/pair/" + endpoint, {
       method: body == null ? "GET" : "POST", body,
-      headers: {"x-solbraid-relay-ts": String(now), "x-solbraid-relay-nonce": nonce, "x-solbraid-relay-auth": sig},
+      headers: {"x-galiais-relay-ts": String(now), "x-galiais-relay-nonce": nonce, "x-galiais-relay-auth": sig},
     });
   }
   const online = async () => (await (await request("health")).json()).agentOnline;

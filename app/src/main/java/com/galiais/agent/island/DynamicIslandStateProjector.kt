@@ -98,9 +98,6 @@ internal object DynamicIslandStateProjector {
             val approval = requests.firstOrNull { it !is PendingRequest.UserInput && it !is PendingRequest.Elicitation }
             if (approval != null) {
                 val conv = approval.conversation?.let { conversations[it] }
-                val allowOnce = approval !is PendingRequest.ToolApproval ||
-                    approval.engine.id in setOf("codex", "claude") ||
-                    approval.permissionOptions.any { it.kind == "allow_once" }
                 val detail = requestDetail(approval)
                 val extraCount = if (requests.size > 1) " · 共 ${requests.size} 项" else ""
                 return DynamicIslandState(
@@ -117,7 +114,8 @@ internal object DynamicIslandStateProjector {
                     approvalAction = IslandApprovalAction(
                         engineId = approval.engine.id,
                         requestId = approval.requestId.toString(),
-                        allowOnceSupported = allowOnce,
+                        allowOnceSupported = approval.allowOnceOnSurface,
+                        surfaceId = approval.surfaceId,
                     ),
                     updatedAtMs = nowMs,
                 )

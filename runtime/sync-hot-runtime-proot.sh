@@ -2,17 +2,17 @@
 # 免 Root PRoot 模式下常驻守护进程热重连时原子同步最新平台脚本。
 set -eu
 umask 022
-base="${GALIAIS_APP_FILES:-/data/user/0/com.galiais.agent/files}"
+base="${GALIAIS_APP_FILES:?缺少应用目录}"
 root="$base/linux-proot"
 source="$base/vm-runtime"
 mkdir -p "$root/opt/galiais-codex/android" "$root/opt/galiais-codex/usr/lib/chatgpt/resources"
-solbraid_bin="$root/opt/galiais-codex/usr/lib/chatgpt/resources/solbraid"
-printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"' > "$solbraid_bin.next"
-if [ -f "$solbraid_bin" ] && [ -x "$solbraid_bin" ] && cmp -s "$solbraid_bin.next" "$solbraid_bin" 2>/dev/null; then
-    rm -f "$solbraid_bin.next"
+galiais_bin="$root/opt/galiais-codex/usr/lib/chatgpt/resources/galiais"
+printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/galiais-cli.mjs "$@"' > "$galiais_bin.next"
+if [ -f "$galiais_bin" ] && [ -x "$galiais_bin" ] && cmp -s "$galiais_bin.next" "$galiais_bin" 2>/dev/null; then
+    rm -f "$galiais_bin.next"
 else
-    chmod 755 "$solbraid_bin.next"
-    mv "$solbraid_bin.next" "$solbraid_bin"
+    chmod 755 "$galiais_bin.next"
+    mv "$galiais_bin.next" "$galiais_bin"
 fi
 changed=0
 while IFS= read -r name; do
@@ -26,6 +26,8 @@ while IFS= read -r name; do
     mv "$dst.next" "$dst"
     changed=1
 done < "$source/guest-runtime.list"
+. "$source/runtime-migration.sh"
+remove_previous_launchers "$root"
 if [ "$changed" = 1 ]; then
     find "$root/opt/galiais-codex/android" ! -type l -exec chmod a+rX {} + 2>/dev/null || true
 fi

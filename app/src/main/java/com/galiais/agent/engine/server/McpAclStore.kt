@@ -1,5 +1,6 @@
 package com.galiais.agent.engine.server
 
+import com.galiais.agent.engine.PREVIOUS_NAMESPACE
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
@@ -40,7 +41,7 @@ data class McpAuditEntry(
     val status: McpAuditStatus, val startedAtMs: Long, val durationMs: Long = 0L, val resultSummary: String = "",
 )
 data class McpServerConfig(
-    val port: Int = 18765, val bindLan: Boolean = true, val homeDir: String = "/home/agent/workspace",
+    val port: Int = 18765, val bindLan: Boolean = false, val homeDir: String = "/home/agent/workspace",
     val authEnabled: Boolean = true, val keepAliveBall: Boolean = false,
     val toolPreset: McpToolPreset = McpToolPreset.BASIC_ONLY, val enabledTools: Set<String> = DEFAULT_BASIC_TOOLS,
     val rules: List<PathAclRule> = emptyList(), val defaultAllowOtherPaths: PathAccessMode = PathAccessMode.DENY,
@@ -59,7 +60,7 @@ internal fun digest(value: String): ByteArray = MessageDigest.getInstance("SHA-2
 internal fun File.inside(root: File) = toPath().startsWith(root.toPath())
 internal fun atomicFile(target: File, write: (File) -> Unit) {
     val parent = requireNotNull(target.absoluteFile.parentFile)
-    val temp = Files.createTempFile(parent.toPath(), ".solbraid-stage-", ".tmp").toFile()
+    val temp = Files.createTempFile(parent.toPath(), ".galiais-stage-", ".tmp").toFile()
     try {
         write(temp)
         Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -100,9 +101,11 @@ private fun McpServerConfig.validated(): McpServerConfig {
 
 internal fun isProtected(file: File): Boolean {
     val p = file.path
-    if (file.toPath().any { it.toString().startsWith(".solbraid-stage-") }) return true
+    if (file.toPath().any { it.toString().startsWith(".galiais-stage-") || it.toString().startsWith(".$PREVIOUS_NAMESPACE-stage-") }) return true
     if (listOf("/proc", "/sys", "/dev", "/data/misc/keystore").any { file.inside(File(it)) }) return true
-    return Regex("""^/data/(?:data|user(?:_de)?/\d+)/com\.galiais\.agent(?:\.acceptance)?/(?:shared_prefs|databases|no_backup|files/(?:mcp-tokens\.json|archive-passwords\.json|remote-mounts\.json|mobile-server))(?:/|$)""").containsMatchIn(p)
+    if (Regex("""^/data/(?:data|user(?:_de)?/\d+)/com\.galiais\.agent(?:\.acceptance)?/(?:shared_prefs|databases|no_backup|files/(?:mcp-tokens\.json|archive-passwords\.json|remote-mounts\.json|mobile-server|vm-runtime))(?:/|$)""").containsMatchIn(p)) return true
+    if (Regex("""^/data/(?:data|user(?:_de)?/\d+)/com\.galiais\.agent(?:\.acceptance)?/files/(?:linux|linux-proot)(?:/(?!home/agent/(?!\.)[^/]+)|$)""").containsMatchIn(p)) return true
+    return Regex("""^/data/(?:data|user(?:_de)?/\d+)/com\.galiais\.agent(?:\.acceptance)?/files/lx(?:/(?![a-z0-9_-]+/home/agent/(?!\.)[^/]+)|$)""").containsMatchIn(p)
 }
 
 class McpAclStore(private val storageFile: File) {
@@ -162,7 +165,17 @@ class McpAclStore(private val storageFile: File) {
             return AclDecision(false, "Invalid path", "invalid")
         }
         if (protected(file)) return AclDecision(false, "Protected path", "protected")
-        if (file.inside(File(config.homeDir))) return AclDecision(true, "Home", "home")
+        val homeFile = runCatching { checkedPath(config.homeDir) }.getOrElse { File(config.homeDir) }
+        if (file.inside(homeFile)) {
+            if (!configCorrupted) {
+                val subRule = config.rules.firstOrNull { it.enabled && File(it.path).inside(homeFile) && file.inside(File(it.path)) }
+                if (subRule != null) {
+                    val allowed = subRule.mode == PathAccessMode.READ_WRITE || (!requireWrite && subRule.mode == PathAccessMode.READ_ONLY)
+                    return AclDecision(allowed, subRule.mode.label, subRule.id)
+                }
+            }
+            return AclDecision(true, "Home", "home")
+        }
         if (configCorrupted) return AclDecision(false, "Corrupt configuration", "corrupted")
         val rule = config.rules.firstOrNull { it.enabled && file.inside(File(it.path)) }
         val access = rule?.mode ?: config.defaultAllowOtherPaths

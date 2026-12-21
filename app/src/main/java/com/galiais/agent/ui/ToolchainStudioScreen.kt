@@ -100,7 +100,7 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
     }
 
     SubPageScaffold(
-        title = "工具链中心",
+        title = "工具链",
         onBack = onBack,
         snackbar = snackbar,
         loading = busyOp,

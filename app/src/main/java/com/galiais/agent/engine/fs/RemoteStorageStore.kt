@@ -28,7 +28,7 @@ data class RemoteFileEntry(
 internal inline fun <T> writeFsAtomically(target: File, write: (File) -> T): T {
     val parent = requireNotNull(target.absoluteFile.parentFile)
     Files.createDirectories(parent.toPath())
-    val stage = File.createTempFile(".solbraid-", ".part", parent)
+    val stage = File.createTempFile(".galiais-", ".part", parent)
     try {
         val result = write(stage)
         LocalFsHelper.replaceAtomically(stage, target)

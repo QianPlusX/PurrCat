@@ -51,7 +51,7 @@ async function gatewayAndKeys() {
       baseUrl: "http://127.0.0.1:" + upstream.address().port, authMode: "bearer"};
     const sync = config => rpc("providers/sync", {providers: [{...base, ...config}]});
     const request = extra => fetch("http://127.0.0.1:" + port + "/anthropic/audit/v1/messages?key=" + token +
-      "&solbraid_sid=s&solbraid_token=private&beta=yes" + (extra || ""), {
+      "&galiais_sid=s&galiais_token=private&beta=yes" + (extra || ""), {
       method: "POST", headers: {"Content-Type": "application/json"}, signal: AbortSignal.timeout(4000),
       body: JSON.stringify({model: "demo", messages: [{role: "user", content: "hi"}], max_tokens: 8}),
     });
@@ -113,7 +113,7 @@ async function projectSecrets() {
   const config = path.join(project, ".codex/config.toml");
   await fs.mkdir(path.dirname(config), {recursive: true});
   const before = "# hand written\r\n\r\n", after = "[user]\r\nx = 2  \r\n";
-  const old = "# >>> solbraid-managed-mcp-start >>>\r\nold = 'obsolete-secret'\r\n# <<< solbraid-managed-mcp-end <<<\r\n";
+  const old = "# >>> galiais-managed-mcp-start >>>\r\nold = 'obsolete-secret'\r\n# <<< galiais-managed-mcp-end <<<\r\n";
   await fs.writeFile(config, before + old + after);
   const seen = [];
   const server = http.createServer((req, res) => {

@@ -9,11 +9,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOME_DIR="${HOME:-/home/agent}"
-SIGNING_PROPERTIES="${SOLBRAID_SIGNING_PROPERTIES:-$HOME_DIR/.galiais/self-build-signing.properties}"
+SIGNING_PROPERTIES="${GALIAIS_SIGNING_PROPERTIES:-$HOME_DIR/.galiais/release-signing.properties}"
 HEARTBEAT_FILE="/data/user/0/com.galiais.agent/files/self-update-healthy.json"
-WATCHDOG_WORK_DIR="/data/adb/solbraid-self-update"
+WATCHDOG_WORK_DIR="/data/adb/galiais-self-update"
 WATCHDOG_STATUS_FILE="$WATCHDOG_WORK_DIR/status.json"
-LEGACY_WATCHDOG_WORK_DIR="/data/local/tmp/solbraid-self-update"
+LEGACY_WATCHDOG_WORK_DIR="/data/local/tmp/galiais-self-update"
 
 update_sdk_dir() (
     local properties="$1/local.properties" input=/dev/null tmp
@@ -125,7 +125,7 @@ detect_aapt2() {
     local sdk="$1"
     local cand=""
     # AGP 9 严格校验 android.aapt2FromMavenOverride 的文件名必须为 aapt2
-    for cand in "${SOLBRAID_AAPT2_BIN:-}" "$sdk"/build-tools/*/aapt2 "$sdk/arm64-tools/aapt2" "/usr/bin/aapt2"; do
+    for cand in "${GALIAIS_AAPT2_BIN:-}" "$sdk"/build-tools/*/aapt2 "$sdk/arm64-tools/aapt2" "/usr/bin/aapt2"; do
         if [ -n "$cand" ] && [ -x "$cand" ]; then
             if "$cand" version >/dev/null 2>&1; then
                 echo "$cand"
@@ -137,7 +137,7 @@ detect_aapt2() {
 
 detect_repo_dir() {
     local explicit="${1:-}"
-    for d in "$explicit" "${SOLBRAID_REPO_DIR:-}" "$HOME_DIR/workspace/PurrCat" "$HOME_DIR/workspace/Solbraid" "$HOME_DIR/workspace/GALIAIS" "$PWD"; do
+    for d in "$explicit" "${GALIAIS_REPO_DIR:-}" "$HOME_DIR/workspace/PurrCat" "$HOME_DIR/workspace/Galiais" "$HOME_DIR/workspace/GALIAIS" "$PWD"; do
         if [ -n "$d" ] && [ -f "$d/gradlew" ] && [ -f "$d/app/build.gradle.kts" ]; then
             (cd "$d" && pwd)
             return
@@ -151,7 +151,7 @@ hydrate_offline_assets() {
     local -a requested_abis
     IFS=, read -r -a requested_abis <<< "$requested"
     local native_src="" native_abi d
-    for d in "/opt/galiais-native" "${SOLBRAID_NATIVE_LIB_DIR:-}"; do
+    for d in "/opt/galiais-native" "${GALIAIS_NATIVE_LIB_DIR:-}"; do
         if [ -n "$d" ] && [ -f "$d/libbin_node.so" ]; then
             native_src="$d"
             break
@@ -160,6 +160,9 @@ hydrate_offline_assets() {
     if [ -n "$native_src" ]; then
         native_abi="$(host_abi "$(detect_arch)")"
         for abi in "${requested_abis[@]}"; do
+            abi="${abi#"${abi%%[![:space:]]*}"}"
+            abi="${abi%"${abi##*[![:space:]]}"}"
+            [ -n "$abi" ] || continue
             [ "$abi" = "$native_abi" ] || continue
             hydrate_native_assets "$repo" "$native_src" "$abi"
             break
@@ -255,7 +258,7 @@ detect_signing_cert_sha256() {
 }
 
 cmd_init_signing() {
-    local ks="${HOME_DIR}/.galiais/solbraid-signing.keystore"
+    local ks="${HOME_DIR}/.galiais/galiais-signing.keystore"
     local alias_name="androiddebugkey"
     local store_pass="android"
     local key_pass="android"
@@ -288,8 +291,56 @@ EOF
         "$(json_escape "$SIGNING_PROPERTIES")" "$(json_escape "$ks")" "$(json_escape "$fp")"
 }
 
+# Preserve the original positional repository argument. Both setup commands
+# also accept the build target and ABI list used by the subsequent build.
+parse_setup_args() {
+    repo_arg="" target="app" abis=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target) target="${2:?}"; shift 2 ;;
+            --abis|--abi) abis="${2:?}"; shift 2 ;;
+            --repo) repo_arg="${2:?}"; shift 2 ;;
+            --*) echo "未知初始化参数 $1" >&2; return 1 ;;
+            *) repo_arg="$1"; shift ;;
+        esac
+    done
+    case "$target" in app|panel) ;; *) echo "构建目标无效" >&2; return 1 ;; esac
+    if [ "$target" = app ] && [ -z "$abis" ]; then abis="$(host_abi "$(detect_arch)")"; fi
+}
+
+# Match tools/runtime-assets.cjs. Native cc cannot build another architecture.
+missing_guard_compilers() {
+    local repo="$1" target="$2" abis="$3" native abi triple package
+    local -a requested packages=()
+    [ "$target" = app ] && [ -n "$repo" ] && [ -f "$repo/runtime/plugin-sandbox.c" ] || return 0
+    if command -v clang >/dev/null && command -v ld.lld >/dev/null; then return 0; fi
+    native="$(host_abi "$(detect_arch)")"
+    IFS=, read -r -a requested <<< "$abis"
+    for abi in "${requested[@]}"; do
+        abi="${abi#"${abi%%[![:space:]]*}"}"
+        abi="${abi%"${abi##*[![:space:]]}"}"
+        [ -n "$abi" ] || continue
+        case "$abi" in
+            arm64-v8a) triple=aarch64-linux-gnu; package=gcc-aarch64-linux-gnu ;;
+            x86_64) triple=x86_64-linux-gnu; package=gcc-x86-64-linux-gnu ;;
+            *) echo "不支持的插件隔离架构 $abi" >&2; return 1 ;;
+        esac
+        if command -v "$triple-gcc" >/dev/null; then continue; fi
+        if [ "$abi" = "$native" ]; then
+            if command -v cc >/dev/null || command -v gcc >/dev/null; then continue; fi
+            package=gcc
+        fi
+        case " ${packages[*]} " in
+            *" $package "*) ;;
+            *) packages+=("$package") ;;
+        esac
+    done
+    printf '%s' "${packages[*]}"
+}
+
 cmd_status() {
-    local repo_arg="${1:-}"
+    local repo_arg target abis missing_compilers compiler
+    parse_setup_args "$@"
     local arch java_home java_ver android_home aapt2_bin repo_dir
     arch="$(detect_arch)"
     java_home="$(detect_java_home || true)"
@@ -310,6 +361,9 @@ cmd_status() {
     [ -n "$repo_dir" ] && repo_ok="true"
     local keystore_ok="false"
     local signing_cert_sha256=""
+    if [ ! -r "$SIGNING_PROPERTIES" ] && [ -r "$HOME_DIR/.galiais/release-signing.properties" ]; then
+        SIGNING_PROPERTIES="$HOME_DIR/.galiais/release-signing.properties"
+    fi
     if [ -r "$SIGNING_PROPERTIES" ]; then
         local sf
         sf="$(awk -F= '/^storeFile=/{sub(/^[^=]*=/,""); print; exit}' "$SIGNING_PROPERTIES" | tr -d '\r')"
@@ -335,7 +389,9 @@ cmd_status() {
     if [ "$arch" = "aarch64" ] && [ "$aapt2_ok" != "true" ]; then
         add_missing "arm64-aapt2"
     fi
-    [ "$repo_ok" = "true" ] || add_missing "solbraid-git-repo"
+    [ "$repo_ok" = "true" ] || add_missing "galiais-git-repo"
+    missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
+    for compiler in $missing_compilers; do add_missing "$compiler"; done
     [ "$keystore_ok" = "true" ] || add_missing "原版本签名配置"
 
     local ready="true"
@@ -386,20 +442,24 @@ cmd_status() {
 }
 
 cmd_bootstrap() {
-    local repo_arg="${1:-}"
-    local android_home
+    local repo_arg target abis repo_dir android_home missing_compilers
+    local -a compilers
+    parse_setup_args "$@"
+    repo_dir="$(detect_repo_dir "$repo_arg" || true)"
+    missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
+    read -r -a compilers <<< "$missing_compilers"
     android_home="$(detect_android_home)"
     mkdir -p "$android_home" "$HOME_DIR/.android"
 
     if [ "$(id -u)" = "0" ] && command -v apt-get >/dev/null 2>&1; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get -o APT::Sandbox::User=root update -y
-        apt-get -o APT::Sandbox::User=root install -y --no-install-recommends openjdk-17-jdk-headless unzip curl ca-certificates
+        apt-get -o APT::Sandbox::User=root install -y --no-install-recommends openjdk-17-jdk-headless unzip curl ca-certificates "${compilers[@]}"
     fi
 
     # ARM64 环境自动安装原生 aarch64-glibc aapt2（用于 AGP android.aapt2FromMavenOverride，文件名必须为 aapt2）
     if [ "$(detect_arch)" = "aarch64" ] && [ -z "$(detect_aapt2 "$android_home" || true)" ] && command -v curl >/dev/null 2>&1; then
-        local aapt2_tag="${SOLBRAID_ARM64_BT_TAG:-platform-tools-36.1.0}"
+        local aapt2_tag="${GALIAIS_ARM64_BT_TAG:-platform-tools-36.1.0}"
         local aapt2_direct="https://github.com/Commit451/android-arm-build-tools/releases/download/${aapt2_tag}/aapt2"
         local gh_mirror="" dl_proxy=""
         local net_cfg="$HOME_DIR/.galiais/download-network.json"
@@ -425,21 +485,24 @@ cmd_bootstrap() {
             rm -f "$tmp_aapt2"
         done
         if [ -n "$downloaded_url" ] && [ -f "$tmp_aapt2" ]; then
-            local expected_sha="${SOLBRAID_AAPT2_SHA256:-}"
-            if [ -z "$expected_sha" ]; then
-                expected_sha="$(curl -fsSL --connect-timeout 15 --max-time 30 "${curl_extra[@]}" "${downloaded_url}.sha256" 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
-            fi
+            local expected_sha="${GALIAIS_AAPT2_SHA256:-}"
             if [ -z "$expected_sha" ] && [ "$aapt2_tag" = "platform-tools-36.1.0" ]; then
                 expected_sha="4c26df03aaffd2878b5e57390b6a7b889583e804cfa62b35c3ed179ba6d5954a"
             fi
-            if [ -n "$expected_sha" ]; then
-                local actual_sha
-                actual_sha="$(sha256sum "$tmp_aapt2" | awk '{print $1}')"
-                if [ "$actual_sha" != "$expected_sha" ]; then
-                    echo "ERROR: 下载的 aapt2 SHA-256 校验失败，预期 $expected_sha，实际 $actual_sha" >&2
-                    rm -f "$tmp_aapt2"
-                    exit 1
-                fi
+            if [ -z "$expected_sha" ]; then
+                expected_sha="$(curl -fsSL --connect-timeout 15 --max-time 30 "${curl_extra[@]}" "${downloaded_url}.sha256" 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
+            fi
+            if [ -z "$expected_sha" ] || ! [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+                echo "ERROR: 缺少有效的 aapt2 SHA-256 校验值，已拒绝使用未验签二进制" >&2
+                rm -f "$tmp_aapt2"
+                exit 1
+            fi
+            local actual_sha
+            actual_sha="$(sha256sum "$tmp_aapt2" | awk '{print $1}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+                echo "ERROR: 下载的 aapt2 SHA-256 校验失败，预期 $expected_sha，实际 $actual_sha" >&2
+                rm -f "$tmp_aapt2"
+                exit 1
             fi
             chmod 755 "$tmp_aapt2"
             if ! "$tmp_aapt2" version >/dev/null 2>&1; then
@@ -453,13 +516,11 @@ cmd_bootstrap() {
         fi
     fi
 
-    local repo_dir
-    repo_dir="$(detect_repo_dir "$repo_arg" || true)"
     if [ -n "$repo_dir" ]; then
-        hydrate_offline_assets "$repo_dir" "arm64-v8a"
+        if [ "$target" = app ]; then hydrate_offline_assets "$repo_dir" "$abis"; fi
         update_sdk_dir "$repo_dir" "$android_home"
     fi
-    cmd_status "$repo_arg"
+    cmd_status "$@"
 }
 
 host_abi() {
@@ -478,7 +539,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const [dir, abi] = process.argv.slice(2);
 const {elements} = JSON.parse(fs.readFileSync(path.join(dir, "output-metadata.json")));
-const matches = elements.filter(e => e.filters?.some(f => f.filterType === "ABI" && f.value === abi));
+const matches = elements.filter(e => abi === "panel" ? e.filters?.length === 0 : e.filters?.some(f => f.filterType === "ABI" && f.value === abi));
 if (matches.length !== 1) throw new Error("无法唯一匹配 APK ABI " + abi);
 const file = matches[0].outputFile;
 if (file !== path.basename(file) || !file.endsWith(".apk")) throw new Error("APK 文件名无效");
@@ -489,20 +550,22 @@ NODE
 cmd_build() {
     local repo_arg=""
     local skip_tests="false" fast="false" started=$SECONDS
-    local variant="debug"
-    local abis="" target_abi=""
+    local variant="release"
+    local abis="" target_abi="" target="app"
     while [ $# -gt 0 ]; do
         case "$1" in
             --repo) repo_arg="${2:-}"; shift 2 ;;
             --skip-tests) skip_tests="true"; shift ;;
             --fast) fast="true"; shift ;;
-            --variant) variant="${2:-debug}"; shift 2 ;;
+            --variant) variant="${2:-release}"; shift 2 ;;
+            --target) target="${2:?}"; shift 2 ;;
             --abi) target_abi="${2:?}"; shift 2 ;;
             --abis) abis="${2:?}"; shift 2 ;;
             *) shift ;;
         esac
     done
 
+    case "$target" in app|panel) ;; *) echo "构建目标无效" >&2; return 1 ;; esac
     case "$variant" in
         debug) ;;
         release) [ "$fast" = false ] || { echo "ERROR: 快速构建仅适用于 Debug" >&2; return 1; } ;;
@@ -519,19 +582,26 @@ cmd_build() {
     [ -f "$android_home/platforms/android-36/android.jar" ] || { echo "ERROR: 未找到 Android SDK platforms/android-36 · $android_home" >&2; exit 1; }
     [ -n "$repo_dir" ] || { echo "ERROR: 未找到 PurrCat 源码仓库，请传入 --repo <path>" >&2; exit 1; }
     local release_signing=""
+    local debug_signing=""
     if [ "$variant" = "release" ]; then
-        for cand_sig in "${SOLBRAID_RELEASE_SIGNING_PROPERTIES:-}" "$repo_dir/release-signing.properties" "$HOME_DIR/.galiais/release-signing.properties" "$SIGNING_PROPERTIES"; do
+        for cand_sig in "${GALIAIS_RELEASE_SIGNING_PROPERTIES:-}" "$repo_dir/release-signing.properties" "$HOME_DIR/.galiais/release-signing.properties" "$SIGNING_PROPERTIES"; do
             if [ -n "$cand_sig" ] && [ -r "$cand_sig" ]; then
                 release_signing="$cand_sig"
                 break
             fi
         done
-        [ -n "$release_signing" ] || { echo "ERROR: Release 构建缺少签名配置，请提供 release-signing.properties 或设置 SOLBRAID_RELEASE_SIGNING_PROPERTIES" >&2; exit 1; }
+        [ -n "$release_signing" ] || { echo "ERROR: Release 构建缺少签名配置，请提供 release-signing.properties 或设置 GALIAIS_RELEASE_SIGNING_PROPERTIES" >&2; exit 1; }
     else
-        [ -r "$SIGNING_PROPERTIES" ] || { echo "ERROR: 请先配置已安装版本的原签名密钥" >&2; exit 1; }
+        for cand_sig in "$SIGNING_PROPERTIES" "$HOME_DIR/.galiais/release-signing.properties" "$repo_dir/release-signing.properties" "$HOME_DIR/.galiais/self-build-signing.properties"; do
+            if [ -n "$cand_sig" ] && [ -r "$cand_sig" ]; then
+                debug_signing="$cand_sig"
+                break
+            fi
+        done
+        [ -n "$debug_signing" ] || { echo "ERROR: 请先配置已安装版本的原签名密钥" >&2; exit 1; }
     fi
     if [ "$arch" = "aarch64" ] && [ -z "$aapt2_bin" ]; then
-        echo "ERROR: ARM64 环境缺少原生 aapt2，请安装 apt-get install -y aapt2 或设置 SOLBRAID_AAPT2_BIN" >&2
+        echo "ERROR: ARM64 环境缺少原生 aapt2，请安装 apt-get install -y aapt2 或设置 GALIAIS_AAPT2_BIN" >&2
         exit 1
     fi
 
@@ -539,7 +609,17 @@ cmd_build() {
         case "$abis" in ""|*,*) target_abi="$(host_abi "$arch")" ;; *) target_abi="$abis" ;; esac
     fi
     abis="${abis:-$target_abi}"
-    hydrate_offline_assets "$repo_dir" "$abis"
+    if [ "$target" = panel ]; then
+        target_abi=panel
+    else
+        local missing_compilers
+        missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
+        if [ -n "$missing_compilers" ]; then
+            echo "缺少插件隔离组件编译器 $missing_compilers，请初始化构建工具链" >&2
+            return 1
+        fi
+        hydrate_offline_assets "$repo_dir" "$abis"
+    fi
     update_sdk_dir "$repo_dir" "$android_home"
 
     export JAVA_HOME="$java_home"
@@ -547,30 +627,52 @@ cmd_build() {
     export ANDROID_SDK_ROOT="$android_home"
     export PATH="$JAVA_HOME/bin:/opt/galiais-codex/usr/lib/chatgpt/resources:$PATH"
 
-    local heap_mb="${SOLBRAID_GRADLE_HEAP_MB:-4096}"
+    local heap_mb="${GALIAIS_GRADLE_HEAP_MB:-4096}"
     case "$heap_mb" in
         ''|*[!0-9]*) heap_mb=4096 ;;
     esac
     if [ "$heap_mb" -lt 1536 ]; then heap_mb=1536; fi
     if [ "$heap_mb" -gt 8192 ]; then heap_mb=8192; fi
 
+    local cpu_cores workers
+    cpu_cores="$(nproc 2>/dev/null || echo 4)"
+    case "$cpu_cores" in ''|*[!0-9]*) cpu_cores=4 ;; esac
+    workers=3
+    if [ "$cpu_cores" -ge 6 ]; then workers=4; fi
+    if [ "$cpu_cores" -le 2 ]; then workers=2; fi
+
     local gradle_args=(
-        "--max-workers=3"
+        "--max-workers=$workers"
         "--build-cache"
         "-Pkotlin.compiler.execution.strategy=in-process"
-        "-PsolbraidAbis=$abis"
+        "-PgaliaisAbis=$abis"
         "-Dorg.gradle.jvmargs=-Xmx${heap_mb}m -Dfile.encoding=UTF-8"
     )
     if [ "$fast" = true ]; then
-        gradle_args+=("-PsolbraidR8=false" "-PsolbraidAot=true")
+        gradle_args+=("-PgaliaisR8=false" "-PgaliaisAot=true")
     fi
-    if [ -r "$SIGNING_PROPERTIES" ]; then
-        gradle_args+=("-PsolbraidSigningProperties=$SIGNING_PROPERTIES")
+    local passwd_home=""
+    passwd_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+    local default_release_signing="$HOME_DIR/.galiais/release-signing.properties"
+    local unset_env=()
+    if [ -n "$debug_signing" ]; then
+        if [ -n "$passwd_home" ] && [ "$HOME_DIR" = "$passwd_home" ] && [ "$debug_signing" = "$default_release_signing" ] && [ ! -f "$repo_dir/release-signing.properties" ] && [ ! -f "$repo_dir/signing.properties" ]; then
+            # build.gradle.kts 默认自动发现 ~/.galiais/release-signing.properties；避免附加多余属性导致 Configuration Cache 失效。
+            unset_env+=(-u GALIAIS_SIGNING_PROPERTIES)
+        else
+            gradle_args+=("-PgaliaisSigningProperties=$debug_signing")
+        fi
     fi
     if [ "$variant" = "release" ] && [ -n "$release_signing" ]; then
-        gradle_args+=("-PsolbraidReleaseSigningProperties=$release_signing")
+        if [ -n "$passwd_home" ] && [ "$HOME_DIR" = "$passwd_home" ] && [ "$release_signing" = "$default_release_signing" ] && [ ! -f "$repo_dir/release-signing.properties" ]; then
+            unset_env+=(-u GALIAIS_RELEASE_SIGNING_PROPERTIES)
+        elif [ "$release_signing" = "$repo_dir/release-signing.properties" ]; then
+            unset_env+=(-u GALIAIS_RELEASE_SIGNING_PROPERTIES)
+        else
+            gradle_args+=("-PgaliaisReleaseSigningProperties=$release_signing")
+        fi
     fi
-    if [ "${SOLBRAID_GRADLE_NO_DAEMON:-0}" = "1" ] || [ "${SOLBRAID_KEEP_GRADLE_DAEMON:-1}" = "0" ]; then
+    if [ "${GALIAIS_GRADLE_NO_DAEMON:-0}" = "1" ] || [ "${GALIAIS_KEEP_GRADLE_DAEMON:-1}" = "0" ]; then
         gradle_args+=("--no-daemon")
     else
         # 复用当前工具链的守护进程，空闲五分钟后由 Gradle 回收。
@@ -579,14 +681,24 @@ cmd_build() {
     if [ -n "$aapt2_bin" ]; then
         gradle_args+=("-Pandroid.aapt2FromMavenOverride=$aapt2_bin")
     fi
-    if [ -n "${SOLBRAID_EXTRA_GRADLE_ARGS:-}" ]; then
+    if [ -n "${GALIAIS_EXTRA_GRADLE_ARGS:-}" ]; then
         local tok
-        for tok in $SOLBRAID_EXTRA_GRADLE_ARGS; do
-            case "$tok" in
-                -[A-Za-z0-9._:=/-]*) gradle_args+=("$tok") ;;
-                *) echo "ERROR: 不允许的附加 Gradle 参数：$tok" >&2; exit 1 ;;
-            esac
+        set -f
+        for tok in $GALIAIS_EXTRA_GRADLE_ARGS; do
+            if [[ "$tok" =~ ^-(I|-init-script(=.*)?)$ ]]; then
+                set +f
+                echo "ERROR: 安全拦截：禁止通过附加参数注入 Gradle init-script" >&2
+                exit 1
+            fi
+            if [[ "$tok" =~ ^-[A-Za-z0-9._:=/-]+$ ]]; then
+                gradle_args+=("$tok")
+            else
+                set +f
+                echo "ERROR: 不允许的附加 Gradle 参数：$tok" >&2
+                exit 1
+            fi
         done
+        set +f
     fi
 
     local tasks=()
@@ -598,21 +710,27 @@ cmd_build() {
             tasks+=(":app:testDebugUnitTest")
         fi
     fi
-    if [ "$variant" = "release" ]; then
+    if [ "$target" = panel ]; then
+        tasks+=(":panel:assemble${variant^}")
+    elif [ "$variant" = "release" ]; then
         tasks+=(":app:assembleRelease")
     else
         tasks+=(":app:assembleDebug")
     fi
 
-    echo "[self-build] repo=$repo_dir arch=$arch abis=$abis heap=${heap_mb}m tasks=${tasks[*]}"
+    echo "[self-build] repo=$repo_dir arch=$arch abis=$abis heap=${heap_mb}m workers=$workers tasks=${tasks[*]}"
     # Kotlin 使用同一个 Gradle 进程。取消时只通知本次构建的客户端。
-    (cd "$repo_dir" && exec bash ./gradlew "${tasks[@]}" "${gradle_args[@]}") &
+    if [ "${#unset_env[@]}" -gt 0 ]; then
+        (cd "$repo_dir" && exec env "${unset_env[@]}" bash ./gradlew "${tasks[@]}" "${gradle_args[@]}") &
+    else
+        (cd "$repo_dir" && exec bash ./gradlew "${tasks[@]}" "${gradle_args[@]}") &
+    fi
     local client=$!
     trap 'kill -TERM "$client" 2>/dev/null || true; wait "$client" 2>/dev/null || true; exit 130' INT TERM
     wait "$client"
     trap - INT TERM
 
-    local apk_dir="$repo_dir/app/build/outputs/apk/$variant"
+    local apk_dir="$repo_dir/$target/build/outputs/apk/$variant"
     local out_apk
     out_apk="$(select_apk "$apk_dir" "$target_abi")" || exit 1
     [ -f "$out_apk" ] || { echo "ERROR: 编译完成但未找到产物 APK：$out_apk" >&2; exit 1; }
@@ -620,23 +738,29 @@ cmd_build() {
     size="$(stat -c %s "$out_apk" 2>/dev/null || wc -c < "$out_apk")"
     [ "${size:-0}" -gt 1024 ] || { echo "ERROR: APK 大小异常 · ${size:-0} B · $out_apk" >&2; exit 1; }
     sha="$(sha256sum "$out_apk" | awk '{print $1}')"
-    printf 'SOLBRAID_SELF_BUILD_RESULT:{"ok":true,"apkPath":"%s","size":%s,"sha256":"%s","variant":"%s","abis":"%s","elapsedSeconds":%s}\n' \
+    printf 'GALIAIS_SELF_BUILD_RESULT:{"ok":true,"apkPath":"%s","size":%s,"sha256":"%s","variant":"%s","abis":"%s","elapsedSeconds":%s}\n' \
         "$(json_escape "$out_apk")" "$size" "$sha" "$variant" "$abis" "$((SECONDS - started))"
 }
 
 cmd_apply() {
     local apk=""
+    local target="app"
     local confirmed="false"
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes) confirmed="true"; shift ;;
+            --target) target="${2:?}"; shift 2 ;;
             *) [ -z "$apk" ] && apk="$1"; shift ;;
         esac
     done
+    case "$target" in
+        app|panel) ;;
+        *) echo "ERROR: 无效目标：$target（支持 app 或 panel）" >&2; exit 1 ;;
+    esac
     [ "$confirmed" = "true" ] || { echo "ERROR: 安全护栏：安装并重启 App 必须显式传入 --yes" >&2; exit 1; }
     [ -n "$apk" ] && [ -f "$apk" ] || { echo "ERROR: 无效 APK 路径：$apk" >&2; exit 1; }
 
-    node "$SCRIPT_DIR/solbraid-cli.mjs" self-build apply --apk "$apk" --confirm
+    node "$SCRIPT_DIR/galiais-cli.mjs" self-build apply --target "$target" --apk "$apk" --confirm
 }
 
 cmd_rollback() {
@@ -649,20 +773,20 @@ cmd_rollback() {
     done
     [ "$confirmed" = "true" ] || { echo "ERROR: 安全护栏：回滚并重启 App 必须显式传入 --yes" >&2; exit 1; }
 
-    node "$SCRIPT_DIR/solbraid-cli.mjs" self-build rollback
+    node "$SCRIPT_DIR/galiais-cli.mjs" self-build rollback
 }
 
 sub="${1:-status}"
 shift || true
 case "$sub" in
-    status) cmd_status "${1:-}" ;;
+    status) cmd_status "$@" ;;
     init-signing) cmd_init_signing "$@" ;;
-    bootstrap) cmd_bootstrap "${1:-}" ;;
+    bootstrap) cmd_bootstrap "$@" ;;
     build) cmd_build "$@" ;;
     apply) cmd_apply "$@" ;;
     rollback) cmd_rollback "$@" ;;
     *)
-        echo "Usage: $0 {status [repo] | init-signing [--keystore path] | bootstrap [repo] | build [--repo dir] [--fast] [--skip-tests] [--variant debug|release] [--abis arm64-v8a] | apply <apk> --yes | rollback --yes}" >&2
+        echo "Usage: $0 {status [repo] [--target app|panel] [--abis list] | init-signing [--keystore path] | bootstrap [repo] [--target app|panel] [--abis list] | build [--target app|panel] [--repo dir] [--fast] [--skip-tests] [--variant debug|release] [--abis list] | apply <apk> [--target app|panel] --yes | rollback --yes}" >&2
         exit 1
         ;;
 esac

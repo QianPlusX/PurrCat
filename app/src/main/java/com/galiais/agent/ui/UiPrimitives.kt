@@ -2,6 +2,13 @@ package com.galiais.agent.ui
 
 import androidx.compose.animation.animateContentSize
 import com.galiais.agent.ui.ds.SolButtonLayout
+import com.galiais.agent.ui.ds.solDismissOnEscape
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import com.galiais.agent.ui.ds.SolLabeledButton
 import com.galiais.agent.ui.ds.SolActionFeedback
 import android.graphics.drawable.ColorDrawable
@@ -61,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
@@ -95,17 +103,47 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+
+private val modalLayerOrderSeq = AtomicLong(0L)
+
+internal fun nextModalLayerOrder(): Long = modalLayerOrderSeq.incrementAndGet()
+
+internal sealed interface ActiveModalChildWindow {
+    val windowView: Any
+    val order: Long
+
+    class Hosted(
+        val host: InWindowModalHostState,
+        override val order: Long,
+    ) : ActiveModalChildWindow {
+        override val windowView: Any get() = host.windowView
+    }
+
+    class Unhosted(
+        override val windowView: Any,
+        override val order: Long,
+    ) : ActiveModalChildWindow
+}
 
 /** 同步全屏 Dialog 独立窗口底色并去除默认暗色遮罩与切窗动画，消除打开/关闭全屏预览器与编辑器时的闪白/闪黑。 */
 @Composable
 fun SyncFullscreenDialogWindow(canvasColor: Color = G.canvas) {
     val view = LocalView.current
+    val parentHost = LocalInWindowModalHost.current
     val argb = canvasColor.toArgb()
     SideEffect {
         (view.parent as? DialogWindowProvider)?.window?.let { w ->
             w.setBackgroundDrawable(ColorDrawable(argb))
             w.setDimAmount(0f)
             w.setWindowAnimations(0)
+        }
+    }
+    if (parentHost != null && parentHost.windowView !== view) {
+        val unhosted = remember(view) { ActiveModalChildWindow.Unhosted(view, nextModalLayerOrder()) }
+        DisposableEffect(parentHost, unhosted) {
+            parentHost.registerChildDialog(unhosted)
+            onDispose { parentHost.unregisterChildDialog(unhosted) }
         }
     }
 }
@@ -135,8 +173,62 @@ internal class InWindowModalEntry(
 }
 
 @Stable
-internal class InWindowModalHostState(val windowView: android.view.View) {
+internal class InWindowModalHostState(
+    val windowView: Any,
+    val parent: InWindowModalHostState? = null,
+) {
     val entries = mutableStateListOf<InWindowModalEntry>()
+    val childDialogs = mutableStateListOf<ActiveModalChildWindow>()
+
+    /** Walk nested hosts on the same Android window so they share one child-dialog registry. */
+    fun windowRoot(): InWindowModalHostState {
+        var cur = this
+        while (true) {
+            val p = cur.parent ?: break
+            if (p.windowView !== windowView) break
+            cur = p
+        }
+        return cur
+    }
+
+    fun registerChildDialog(child: ActiveModalChildWindow) {
+        val root = windowRoot()
+        if (root.childDialogs.none { it === child }) root.childDialogs.add(child)
+    }
+
+    fun unregisterChildDialog(child: ActiveModalChildWindow) {
+        windowRoot().childDialogs.remove(child)
+    }
+
+    /**
+     * Resolve the topmost in-window modal host for a modal opened at [modalOrder].
+     * Returns `null` when an unhosted child Dialog opened before [modalOrder] covers this window,
+     * signaling the caller to open a separate Android [Dialog] above it.
+     */
+    fun resolveActiveTargetHostFor(
+        modalOrder: Long,
+        fallbackSameWindowHost: InWindowModalHostState = this,
+    ): InWindowModalHostState? {
+        val root = windowRoot()
+        var activeChild: ActiveModalChildWindow? = null
+        for (candidate in root.childDialogs) {
+            if (candidate.order >= modalOrder) continue
+            if (candidate is ActiveModalChildWindow.Unhosted &&
+                root.childDialogs.any { it is ActiveModalChildWindow.Hosted && it.windowView === candidate.windowView }
+            ) {
+                continue
+            }
+            if (activeChild == null || candidate.order >= activeChild.order) {
+                activeChild = candidate
+            }
+        }
+        return when (activeChild) {
+            null -> fallbackSameWindowHost
+            is ActiveModalChildWindow.Unhosted -> null
+            is ActiveModalChildWindow.Hosted ->
+                activeChild.host.resolveActiveTargetHostFor(modalOrder, activeChild.host)
+        }
+    }
 
     fun upsert(entry: InWindowModalEntry) {
         if (entries.none { it === entry }) entries.add(entry)
@@ -152,11 +244,31 @@ internal val LocalInWindowModalHost = compositionLocalOf<InWindowModalHostState?
 
 /** Give sheets and full-screen editors their own modal layer without changing anchored menu focus. */
 @Composable
-internal fun InWindowModalHost(content: @Composable BoxScope.() -> Unit) {
+internal fun InWindowModalHost(
+    layerOrder: Long = remember { nextModalLayerOrder() },
+    registerAsActiveDialog: Boolean = true,
+    content: @Composable BoxScope.() -> Unit,
+) {
     val view = LocalView.current
-    val host = remember(view) { InWindowModalHostState(view) }
+    val parentHost = LocalInWindowModalHost.current
+    val host = remember(view, parentHost) { InWindowModalHostState(view, parent = parentHost) }
+    if (registerAsActiveDialog && parentHost != null && parentHost.windowView !== view) {
+        val registration = remember(host, layerOrder) { ActiveModalChildWindow.Hosted(host, layerOrder) }
+        DisposableEffect(parentHost, registration) {
+            parentHost.registerChildDialog(registration)
+            onDispose { parentHost.unregisterChildDialog(registration) }
+        }
+    }
+    val anchor = remember { FocusRequester() }
+    val hasOverlay = host.entries.any { !it.exiting }
+    if (hasOverlay) {
+        DisposableEffect(anchor) {
+            val saved = anchor.saveFocusedChild()
+            onDispose { if (saved) anchor.restoreFocusedChild() }
+        }
+    }
     CompositionLocalProvider(LocalInWindowModalHost provides host) {
-        Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().focusRequester(anchor).focusGroup()) {
             content()
             InWindowModalOverlay(host)
         }
@@ -166,19 +278,22 @@ internal fun InWindowModalHost(content: @Composable BoxScope.() -> Unit) {
 @Composable
 internal fun InWindowModalOverlay(host: InWindowModalHostState) {
     if (host.entries.isEmpty()) return
-    val topEntry = host.entries.last()
-    BackHandler(enabled = true) {
-        if (!topEntry.exiting) topEntry.onDismissRequest()
-    }
+    val topEntry = host.entries.lastOrNull { !it.exiting }
     Box(modifier = Modifier.fillMaxSize().zIndex(100f)) {
         host.entries.forEach { entry ->
             key(entry.id) {
-                GaliaisModalLayer(
-                    onDismissRequest = { if (!entry.exiting) entry.onDismissRequest() },
-                    exiting = entry.exiting,
-                    onExited = { host.entries.remove(entry) },
-                    content = { requestDismiss -> entry.content(requestDismiss) },
-                )
+                BackHandler(enabled = entry === topEntry) {
+                    if (!entry.exiting) entry.onDismissRequest()
+                }
+                // The menu owns Back and touch above its card, below any subsequent dialog.
+                InWindowPopoverHost(Modifier.fillMaxSize()) {
+                    GaliaisModalLayer(
+                        onDismissRequest = { if (!entry.exiting) entry.onDismissRequest() },
+                        exiting = entry.exiting,
+                        onExited = { host.entries.remove(entry) },
+                        content = { requestDismiss -> entry.content(requestDismiss) },
+                    )
+                }
             }
         }
     }
@@ -230,10 +345,26 @@ private fun GaliaisModalLayer(
     // Keep a display list of the card only. Do not run deleted rows, effects or actions during exit.
     val card = if (onExited != null && !reducedMotion) rememberGraphicsLayer() else null
     if (exiting && card == null) return
+    val group = remember { FocusRequester() }
+    val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    LaunchedEffect(exiting) {
+        if (!exiting && keyboard) group.requestFocus()
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .solDismissOnEscape(requestAnimatedDismiss)
+            .focusRequester(group)
+            .focusProperties {
+                onExit = {
+                    if (requestedFocusDirection == androidx.compose.ui.focus.FocusDirection.Next ||
+                        requestedFocusDirection == androidx.compose.ui.focus.FocusDirection.Previous) {
+                        cancelFocusChange()
+                    }
+                }
+            }
+            .focusGroup()
             .semantics { isTraversalGroup = true },
         contentAlignment = Alignment.Center,
     ) {
@@ -358,9 +489,14 @@ internal fun GaliaisModalHostDispatch(
 ) {
     val host = LocalInWindowModalHost.current
     val currentView = LocalView.current
-    val useInWindow = host != null && host.windowView === currentView
-    if (useInWindow) {
-        val entry = remember(host) {
+    val modalOrder = remember { nextModalLayerOrder() }
+    val targetHost = if (host != null && host.windowView === currentView) {
+        host.resolveActiveTargetHostFor(modalOrder, host)
+    } else {
+        null
+    }
+    if (targetHost != null) {
+        val entry = remember(targetHost) {
             InWindowModalEntry(
                 id = Any(),
                 onDismissRequest = onDismissRequest,
@@ -371,9 +507,9 @@ internal fun GaliaisModalHostDispatch(
             entry.onDismissRequest = onDismissRequest
             entry.content = content
         }
-        DisposableEffect(host, entry) {
-            host.upsert(entry)
-            onDispose { host.remove(entry) }
+        DisposableEffect(targetHost, entry) {
+            targetHost.upsert(entry)
+            onDispose { targetHost.remove(entry) }
         }
     } else {
         Dialog(
@@ -383,11 +519,13 @@ internal fun GaliaisModalHostDispatch(
                 decorFitsSystemWindows = false,
             ),
         ) {
-            SyncTransparentModalDialogWindow()
-            GaliaisModalLayer(
-                onDismissRequest = onDismissRequest,
-                content = content,
-            )
+            InWindowModalHost(layerOrder = modalOrder) {
+                SyncTransparentModalDialogWindow()
+                GaliaisModalLayer(
+                    onDismissRequest = onDismissRequest,
+                    content = content,
+                )
+            }
         }
     }
 }
@@ -462,7 +600,7 @@ fun GaliaisTopBar(
 /**
  * 轻量交互动作按钮（与主/次按钮同源设计语言，30dp 紧凑高度 + 扁平色阶按压反馈，支持 ghost 轻量文字形态）。
  */
-@Composable
+@Composable @UiComposable
 fun CompactActionButton(
     text: String,
     onClick: () -> Unit,
@@ -505,7 +643,7 @@ private fun guardDangerAction(onClick: () -> Unit): () -> Unit {
 }
 
 /** Keep short headings and actions inline. Wrap actions below a long heading without measuring it twice. */
-@Composable
+@Composable @UiComposable
 fun SectionHeader(
     title: String,
     modifier: Modifier = Modifier,
@@ -544,7 +682,7 @@ fun SectionHeader(
 }
 
 /** 统一底部抽屉脚手架：固定 titleLarge 顶栏 + 单层可滚正文 + Hairline 吸底操作栏 + 单次 ime.union(navigationBars) 避让。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisSheetScaffold(
     title: String,
     onDismiss: () -> Unit,
@@ -613,7 +751,7 @@ fun GaliaisSheetScaffold(
 }
 
 /** 统一主题化对话框（同窗口 120Hz GPU 零卡顿渲染 + 独立窗口零动画回退，自动应用主题圆角、描边与滚动保护）。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisAlertDialog(
     title: String,
     onDismissRequest: () -> Unit,
@@ -653,7 +791,7 @@ fun GaliaisAlertDialog(
 }
 
 /** 统一主题化对话框（兼容自定义 confirmButton / dismissButton / text 插槽，同窗口 120Hz 渲染零卡顿）。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisAlertDialog(
     title: String,
     onDismissRequest: () -> Unit,
@@ -677,7 +815,7 @@ fun GaliaisAlertDialog(
 }
 
 /** 统一二次确认弹窗（区分危险红色与中性强调色，短文案免 ScrollState 开销）。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisConfirmDialog(
     title: String,
     message: String,
@@ -818,8 +956,8 @@ private fun <T : Any> RetainedTabs(
         visited.add(activeTab)
     }
     if (preview != null && previous != null && previous !in pages) pages.add(previous)
-    val change = rememberTabChange(activeTab, index, previewing = preview != null, validTabs = validTabs)
-    PageLayers(pages, activeTab, modifier, previous, preview, change, content)
+    val change = rememberTabChange(activeTab, index, previewing = preview != null, validTabs = validTabs, keepInterrupted = true)
+    PageLayers(pages, activeTab, modifier, previous, preview, change, content = content)
 }
 
 @Composable
@@ -850,8 +988,8 @@ fun <T : Any> AnimatedTabContent(
     label: String = "animatedTabContent",
     content: @Composable (T) -> Unit,
 ) {
-    val change = rememberTabChange(targetState, tabPosition(targetState, tabOrder), label = label)
-    val pages = if (change == null) listOf(targetState) else listOf(change.outgoing, targetState)
+    val change = rememberTabChange(targetState, tabPosition(targetState, tabOrder), keepInterrupted = true, label = label)
+    val pages = if (change == null) listOf(targetState) else listOfNotNull(change.trailing?.tab, change.outgoing, targetState)
     val resized = if (animateSize && !LocalReducedMotion.current) {
         modifier.animateContentSize(tween(SolMotionTokens.TAB_CONTENT_MS, easing = GaliaisMotion.NavEasing))
     } else modifier
@@ -919,9 +1057,3 @@ fun PickerField(
         }
     }
 }
-
-/** 终端暗色语义令牌：避免浅色主题下默认深墨色 G.accent 在 #0B0E14 黑曜石终端底色上隐身（对比度仅 1.1:1）。 */
-internal fun darkTerminalGaliaisColors(): GaliaisColors = galiaisColors(
-    com.galiais.agent.engine.ThemeConfig(darkTone = "obsidian", accent = 0xFF7AA2F7L),
-    dark = true,
-)

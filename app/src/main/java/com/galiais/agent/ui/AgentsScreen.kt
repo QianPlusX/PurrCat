@@ -59,10 +59,14 @@ fun AgentsScreen(
     val cliVersions by remember(cliStates) {
         derivedStateOf { cliStates.value.mapValues { it.value.currentVersion } }
     }
+    val cliInstalledVersions by remember(cliStates) {
+        derivedStateOf { cliStates.value.mapValues { it.value.installedVersion } }
+    }
     val remoteState by app.remoteConnections.state.collectAsState()
     val scope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     var showAcceleration by remember { mutableStateOf(false) }
+    var showWebSearch by remember { mutableStateOf(false) }
 
     LaunchedEffect(runtime.ready) {
         if (runtime.ready && (statuses.isEmpty() || cliVersions.isEmpty())) {
@@ -139,9 +143,9 @@ fun AgentsScreen(
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("连接电脑桌面端", style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
+                            Text("连接桌面 Agent", style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
                             if (activeCnt > 0) {
-                                TagPill("已连 $activeCnt 台", fg = G.success, bg = G.successTint)
+                                TagPill("已选 $activeCnt 项", fg = G.success, bg = G.successTint)
                             }
                         }
                         Text("扫码或同账号直连电脑版 Codex / Claude / Antigravity", style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -152,27 +156,38 @@ fun AgentsScreen(
         }
 
         SectionHeader(
-            title = "Agent · 已安装 ${agents.count { statuses[AgentCatalog.baseEngineOf(it.id)]?.installed == true }}/${agents.size}",
-            trailing = { CompactActionButton("镜像与代理", onClick = { showAcceleration = true }) },
+            title = "Agent · 已安装 ${agents.count { a ->
+                val base = AgentCatalog.baseEngineOf(a.id)
+                statuses[base]?.installed == true || (a.managedCli && !cliInstalledVersions[base].isNullOrBlank())
+            }}/${agents.size}",
+            trailing = {
+                CompactActionButton("网页搜索", onClick = { showWebSearch = true })
+                CompactActionButton("镜像与代理", onClick = { showAcceleration = true })
+            },
         )
         CrispCard(padding = PaddingValues(0.dp)) {
             agents.forEachIndexed { idx, agent ->
-                val status = statuses[AgentCatalog.baseEngineOf(agent.id)]
+                val base = AgentCatalog.baseEngineOf(agent.id)
+                val status = statuses[base]
                 val cliVer = cliVersions[agent.id]?.takeIf { it.isNotBlank() }
+                val cliInstalledVer = cliInstalledVersions[base]?.takeIf { it.isNotBlank() }
                 val provName = settings.provider(settings.defaultProviderIdFor(agent.engineKind))?.name
                 val modelName = settings.defaultModelFor(agent.engineKind)
                 InstalledAgentRow(
                     app = app,
                     manifest = agent,
                     status = status,
-                    versionFallback = cliVer,
+                    versionFallback = cliVer ?: cliInstalledVer,
+                    managedCliInstalled = agent.managedCli && cliInstalledVer != null,
                     runtimeReady = runtime.ready,
                     providerSummary = buildString {
-                        append(provName ?: when (agent.id) {
+                        append(provName ?: when (AgentCatalog.baseEngineOf(agent.id)) {
                             "codex" -> "OpenAI 官方"
                             "claude" -> "Anthropic 官方"
                             "antigravity" -> "Google 官方"
-                            "pi" -> "Pi / 多服务商"
+                            "pi" -> "Pi 官方 / 多服务商"
+                            "opencode2" -> "OpenCode 官方 / 多服务商"
+                            "omp" -> "OMP 官方 / 多服务商"
                             else -> "Agent 自带配置"
                         })
                         if (!modelName.isNullOrBlank()) append(" · $modelName")
@@ -221,6 +236,9 @@ fun AgentsScreen(
     if (showAcceleration) {
         DownloadAccelerationSheet(app = app, onDismiss = { showAcceleration = false })
     }
+    if (showWebSearch) {
+        WebSearchProxySheet(app = app, onDismiss = { showWebSearch = false })
+    }
 }
 
 @Composable
@@ -229,6 +247,7 @@ private fun InstalledAgentRow(
     manifest: AgentManifest,
     status: AgentRuntimeStatus?,
     versionFallback: String?,
+    managedCliInstalled: Boolean = false,
     runtimeReady: Boolean,
     providerSummary: String,
     onOpenDetail: () -> Unit,
@@ -236,23 +255,25 @@ private fun InstalledAgentRow(
     val accent = agentAccent(manifest.engineKind)
     val tint = agentTint(manifest.engineKind)
     val isReady = status?.installed == true
+    val disconnectedManaged = runtimeReady && managedCliInstalled && !isReady && status?.installing != true && status?.error == null
     val stateLabel = when {
         !runtimeReady -> "待启动"
         status?.installing == true -> "安装中"
         status?.error != null -> "启动失败"
+        disconnectedManaged -> "未连接"
         !isReady -> "未安装"
-        manifest.protocol.isNative || manifest.id == "antigravity" -> if (status.running) "运行中" else "已连接"
+        manifest.protocol.isNative || manifest.engineKind.isAntigravityFamily -> if (status.running) "运行中" else "已连接"
         status.running == true -> "运行中"
         else -> "就绪"
     }
     val stateFg = when {
-        status?.error != null -> G.danger
+        status?.error != null || disconnectedManaged -> G.danger
         status?.installing == true -> G.warning
         runtimeReady && isReady -> G.success
         else -> G.inkMuted
     }
     val stateBg = when {
-        status?.error != null -> G.dangerTint
+        status?.error != null || disconnectedManaged -> G.dangerTint
         status?.installing == true -> G.warningTint
         runtimeReady && isReady -> G.successTint
         else -> G.surfaceSubtle
@@ -299,7 +320,7 @@ private fun InstalledAgentRow(
         if (manifest.managedCli && !AgentCatalog.isClonedProfile(manifest.id)) {
             // 内置 CLI 由 APK 提供，用「更新 / 恢复内置版本」管理，不提供卸载。
             CliUpdateControls(app, manifest.id, showCheck = false, showVersionLine = false, onlyWhenActionable = true)
-        } else if (manifest.id == "pi") {
+        } else if (manifest.id in setOf("pi", "opencode2", "omp")) {
             if (status?.installing == true) {
                 if (status.installation?.phase != com.galiais.agent.engine.AgentInstallPhase.CANCELLING) {
                     CompactActionButton("取消", danger = true, enabled = runtimeReady, onClick = {
@@ -340,16 +361,20 @@ private fun AgentUninstallButton(app: GaliaisApplication, manifest: AgentManifes
 
 
 @Composable
-internal fun InstallPiButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) {
+internal fun InstallPiButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) =
+    InstallManagedExternalAgentButton(app, manifest, ready)
+
+@Composable
+internal fun InstallManagedExternalAgentButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) {
     var confirm by remember { mutableStateOf(false) }
-    CompactActionButton("安装 Pi", primary = true, enabled = ready, onClick = { confirm = true })
+    CompactActionButton("安装 ${manifest.name}", primary = true, enabled = ready, onClick = { confirm = true })
     if (confirm) GaliaisConfirmDialog(
-        title = "安装 Pi？",
-        message = "从 npm 下载 Pi 和运行依赖，安装到当前环境。",
+        title = "安装 ${manifest.name}？",
+        message = "将从上游安装 ${manifest.name} CLI 与运行依赖到当前环境。",
         confirmText = "安装",
         onConfirm = {
             confirm = false
-            app.conversations.launchOperation("安装 Pi 失败") { app.conversations.hub.install(manifest) }
+            app.conversations.launchOperation("安装 ${manifest.name} 失败") { app.conversations.hub.install(manifest) }
         },
         onDismiss = { confirm = false },
     )

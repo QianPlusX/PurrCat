@@ -122,7 +122,7 @@ class NativeSshTerminalTest {
             val privOut = ByteArrayOutputStream()
             val pubOut = ByteArrayOutputStream()
             kp.writeOpenSSHv1PrivateKey(privOut, null)
-            kp.writePublicKey(pubOut, "solbraid-test")
+            kp.writePublicKey(pubOut, "galiais-test")
             val privText = privOut.toString("UTF-8")
             val pubText = pubOut.toString("UTF-8")
             assertTrue("Expected OpenSSH v1 private key", privText.contains("BEGIN OPENSSH PRIVATE KEY"))

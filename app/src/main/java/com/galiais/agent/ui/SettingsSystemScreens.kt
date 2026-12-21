@@ -30,7 +30,7 @@ import com.galiais.agent.engine.DEFAULT_WORKSPACE
 import com.galiais.agent.engine.delegationDefaults
 import com.galiais.agent.engine.formatDelegationRouteSummary
 
-/** 工作区与会话设置子页面。 */
+/** 默认目录、文件编辑和 Agent 协作设置。 */
 @Composable
 fun WorkspaceSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBack: () -> Unit) {
     val settings by app.settings.state.collectAsState()
@@ -45,8 +45,8 @@ fun WorkspaceSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         },
     )
 
-    SubPageScaffold(title = "工作区与会话", onBack = onBack, snackbar = snackbar) {
-        SectionLabel("默认工作区")
+    SubPageScaffold(title = "工作区与文件", onBack = onBack, snackbar = snackbar) {
+        SectionLabel("默认工作区", Modifier.settingsAnchor(SettingsTarget.CWD))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 GaliaisTextField(
@@ -79,10 +79,33 @@ fun WorkspaceSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
             }
         }
 
+        SectionLabel("文件编辑")
+        CrispCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.WRAP),
+                    title = "工作区文件自动换行",
+                    subtitle = "预览与编辑代码时自动折行",
+                    checked = settings.fileEditorWordWrap,
+                    onCheckedChange = app.settings::setFileEditorWordWrap,
+                )
+                Hairline()
+                Column(Modifier.settingsAnchor(SettingsTarget.INDENT), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("编辑器缩进宽度", style = SolTheme.typography.titleSmall, color = G.ink)
+                    SegmentedPillBar(
+                        options = listOf(2 to "2 空格", 4 to "4 空格", 0 to "Tab"),
+                        selected = settings.editorTabSize,
+                        onSelect = app.settings::setEditorTabSize,
+                    )
+                }
+            }
+        }
+
         SectionLabel("Agent 协作")
         CrispCard(padding = PaddingValues(0.dp)) {
             androidx.compose.foundation.layout.Box(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.DELEGATE),
                     title = "允许跨 Agent 委派",
                     subtitle = "子任务在独立会话中执行，受会话权限和目录信任设置限制",
                     checked = settings.delegationEnabled,
@@ -91,6 +114,7 @@ fun WorkspaceSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
             }
             Hairline(Modifier.padding(horizontal = 14.dp))
             SettingsNavRow(
+                modifier = Modifier.settingsAnchor(SettingsTarget.SUBAGENT),
                 icon = GaliaisIcons.GitBranch,
                 title = "默认子代理和模型",
                 subtitle = formatDelegationRouteSummary(null, settings),
@@ -98,7 +122,7 @@ fun WorkspaceSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
             )
         }
 
-        SectionLabel("推理摘要")
+        SectionLabel("推理摘要", Modifier.settingsAnchor(SettingsTarget.SUMMARY))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -135,7 +159,7 @@ fun AboutSettingsScreen(
         CrispCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Image(
-                    painter = painterResource(R.drawable.ic_solbraid_brand),
+                    painter = painterResource(R.drawable.ic_galiais_brand),
                     contentDescription = null,
                     modifier = Modifier.size(48.dp).clip(D.shape(12.dp)),
                 )
@@ -153,7 +177,6 @@ fun AboutSettingsScreen(
                 AgentVersionRow("Codex", BuildConfig.BUNDLED_CODEX_VERSION)
                 AgentVersionRow("Claude Code", BuildConfig.BUNDLED_CLAUDE_VERSION)
                 AgentVersionRow("Antigravity CLI", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
-                SecondaryPillButton("管理 Agent", onClick = { onNavigate("settings/agents") })
             }
         }
 
@@ -161,10 +184,10 @@ fun AboutSettingsScreen(
             SettingsNavRow(
                 icon = GaliaisIcons.Globe,
                 title = "GitHub 仓库",
-                subtitle = SOLBRAID_REPO_URL.removePrefix("https://"),
+                subtitle = GALIAIS_REPO_URL.removePrefix("https://"),
                 iconTint = G.accent,
                 iconBg = G.accentContainer,
-                onClick = { openExternalBrowserUrl(context, SOLBRAID_REPO_URL) },
+                onClick = { openExternalBrowserUrl(context, GALIAIS_REPO_URL) },
             )
             Hairline(Modifier.padding(start = 66.dp))
             SettingsNavRow(

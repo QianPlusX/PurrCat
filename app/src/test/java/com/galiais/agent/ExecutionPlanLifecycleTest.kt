@@ -97,4 +97,66 @@ class ExecutionPlanLifecycleTest {
         assertEquals(done, reloaded.output()?.steps)
         assertFalse(reloaded.hasLiveExecutionPlan)
     }
+
+    @Test fun historyReloadWhileRunningNeverStampsStaleCompletedPlanOntoCurrentTurn() {
+        for (engine in engines) {
+            val prevTurn = TimelineItem.UserMessage("u-old", "Old task", executionPlan = ExecutionPlanOutput(done))
+            val curTurn = TimelineItem.UserMessage("u-cur", "Verify script")
+            val beforeReload = ConversationState(
+                ConversationSummary(ConversationKey(engine, "t-stale"), "Title", "", null, 0),
+                items = listOf(prevTurn, curTurn),
+                loaded = false,
+                running = false,
+                plan = emptyList(),
+            )
+            // Backend reload reports session is running on u-cur, carrying an old completed 5/5 plan from u-old.
+            val reloadedRunning = beforeReload.copy(loaded = true, running = true, plan = done)
+                .finalizeExecutionPlan(beforeReload, restoringHistory = true)
+            assertFalse(reloadedRunning.hasLiveExecutionPlan)
+            assertTrue(reloadedRunning.plan.isEmpty())
+            assertEquals(done, (reloadedRunning.items.first() as TimelineItem.UserMessage).executionPlan?.steps)
+            assertNull("Stale completed plan must never attach to current turn", (reloadedRunning.items.last() as TimelineItem.UserMessage).executionPlan)
+
+            // Same protection when idle: reopening an idle session never stamps an old session-level plan onto the last turn.
+            val reloadedIdle = beforeReload.copy(loaded = true, running = false, plan = done)
+                .finalizeExecutionPlan(beforeReload, restoringHistory = true)
+            assertTrue(reloadedIdle.plan.isEmpty())
+            assertNull((reloadedIdle.items.last() as TimelineItem.UserMessage).executionPlan)
+        }
+    }
+
+    @Test fun completedPlanClearsLiveStateAndDoesNotPinAtBottomWhileRunningTools() {
+        val running = state(EngineKind.of("antigravity"))
+        val completed = running.copy(plan = done).finalizeExecutionPlan(running)
+        assertFalse(completed.hasLiveExecutionPlan)
+        assertTrue("Finalized completed plan must clear live state.plan immediately", completed.plan.isEmpty())
+        assertEquals(done, completed.output()?.steps)
+
+        // While the turn is still running tools with no final answer yet, archived output must not pin at the bottom.
+        assertFalse(
+            com.galiais.agent.ui.shouldShowExecutionPlanOutput(
+                isLastTurn = true,
+                showLivePlan = false,
+                inProgress = true,
+                hasFinalMessage = false,
+            ),
+        )
+        // Once the final answer begins streaming or the turn completes, show archived output cleanly before the answer.
+        assertTrue(
+            com.galiais.agent.ui.shouldShowExecutionPlanOutput(
+                isLastTurn = true,
+                showLivePlan = false,
+                inProgress = true,
+                hasFinalMessage = true,
+            ),
+        )
+        assertTrue(
+            com.galiais.agent.ui.shouldShowExecutionPlanOutput(
+                isLastTurn = true,
+                showLivePlan = false,
+                inProgress = false,
+                hasFinalMessage = false,
+            ),
+        )
+    }
 }

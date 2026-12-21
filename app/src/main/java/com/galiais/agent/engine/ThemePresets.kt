@@ -40,14 +40,14 @@ object ThemePresetCatalog {
             ThemeConfig.DEFAULT,
         ),
         ThemePresetSpec(
-            "solbraid_aurora", "艺术典藏", "织光极夜 · Aurora", "织光极光 · 磨砂微光",
+            "galiais_aurora", "艺术典藏", "织光极夜 · Aurora", "织光极光 · 磨砂微光",
             0xFF0A0D18, 0xFF14161D, 0xFF6E7BF2,
             ThemeConfig(
                 mode = "dark", accent = 0xFF6E7BF2, paper = "cool", darkTone = "obsidian",
                 navBarStyle = "floating_glass", cardStyle = "glass_hairline", canvasTexture = "clean",
                 buttonStyle = "pill", approvalStyle = "top_glow", listLayout = "cards", typographyStyle = "editorial",
                 corner = 1.05f, density = "standard", codeTheme = "github-dark",
-                backdropArt = "solbraid_aurora", backdropOpacity = 0.34f,
+                backdropArt = "galiais_aurora", backdropOpacity = 0.34f,
             ),
         ),
         ThemePresetSpec(

@@ -11,24 +11,24 @@ import org.junit.Test
 
 class TimelineAndCodeReadingTest {
     @Test fun shortApprovalPathsKeepTheirContext() {
-        assertEquals("Solbraid", compactApprovalPath("Solbraid"))
+        assertEquals("Galiais", compactApprovalPath("Galiais"))
         assertEquals("/tmp", compactApprovalPath("/tmp"))
-        assertEquals("/workspace/Solbraid", compactApprovalPath("/workspace/Solbraid"))
-        assertEquals("workspace/Solbraid", compactApprovalPath("workspace/Solbraid/"))
+        assertEquals("/workspace/Galiais", compactApprovalPath("/workspace/Galiais"))
+        assertEquals("workspace/Galiais", compactApprovalPath("workspace/Galiais/"))
     }
 
     @Test fun approvalPathsTrimWhitespaceAndRepeatedTrailingSlashes() {
-        assertEquals("Solbraid", compactApprovalPath("  Solbraid///  "))
+        assertEquals("Galiais", compactApprovalPath("  Galiais///  "))
         assertEquals("/tmp", compactApprovalPath("\t/tmp///\n"))
-        assertEquals("/workspace/Solbraid", compactApprovalPath(" /workspace/Solbraid/// "))
-        assertEquals("…/workspace/Solbraid", compactApprovalPath(" /home/agent/workspace/Solbraid/// "))
+        assertEquals("/workspace/Galiais", compactApprovalPath(" /workspace/Galiais/// "))
+        assertEquals("…/workspace/Galiais", compactApprovalPath(" /home/agent/workspace/Galiais/// "))
         assertEquals("/", compactApprovalPath(" /// "))
     }
 
     @Test fun deepApprovalPathsShowTheLastTwoSegments() {
-        assertEquals("…/workspace/Solbraid", compactApprovalPath("/home/agent/workspace/Solbraid"))
-        assertEquals("…/workspace/Solbraid", compactApprovalPath("home/agent/workspace/Solbraid/"))
-        assertEquals("…/My Workspace/Solbraid", compactApprovalPath("/home/agent/My Workspace/Solbraid"))
+        assertEquals("…/workspace/Galiais", compactApprovalPath("/home/agent/workspace/Galiais"))
+        assertEquals("…/workspace/Galiais", compactApprovalPath("home/agent/workspace/Galiais/"))
+        assertEquals("…/My Workspace/Galiais", compactApprovalPath("/home/agent/My Workspace/Galiais"))
     }
 
     @Test fun rootApprovalPathsRemainRecognizable() {

@@ -8,6 +8,7 @@ import {promisify} from "node:util";
 import {createHash, randomUUID} from "node:crypto";
 import {downloadEnvironment, downloadCurlArgs, downloadCandidateUrls, downloadText, aptDownloadArgs, githubDownloadUrl, readDownloadNetwork, saveDownloadNetwork, redactNetworkText} from "./download-network.mjs";
 import {assertSafeVersion, fetchAvailableVersions, resolveVersionDownload, resolveAndroidPackages} from "./toolchain-versions.mjs";
+import {writeJsonAtomicFsync} from "./fs-atomic.mjs";
 
 const execFileAsync = promisify(execFile);
 const BUNDLED_NODE_DIR = "/opt/galiais-codex/usr/lib/chatgpt/resources";
@@ -170,12 +171,7 @@ async function readJsonSafe(file, fallback) {
   try { return JSON.parse(await fs.readFile(file, "utf8")); } catch { return fallback; }
 }
 
-async function writeJsonAtomic(file, obj) {
-  await fs.mkdir(path.dirname(file), {recursive: true, mode: 0o700});
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(obj, null, 2) + "\n", {mode: 0o600});
-  await fs.rename(tmp, file);
-}
+const writeJsonAtomic = (file, obj) => writeJsonAtomicFsync(file, obj, 0o600, {dirMode: 0o700});
 
 function shaFile(file, algo = "sha256") {
   return new Promise((resolve, reject) => {
@@ -1435,7 +1431,7 @@ export async function installToolchain({
           // 切换前冒烟自检：使用隔离的新版本环境变量，确保探测的是刚解包的版本而非旧 current
           emit(88, `正在验证 ${spec.name} ${resolvedVer} 可执行性…`);
           if (id === "node") {
-            const tools = env.SOLBRAID_INSTALL_TOOLS || "/opt/galiais-install-tools/current";
+            const tools = env.GALIAIS_INSTALL_TOOLS || "/opt/galiais-install-tools/current";
             const libs = "'" + (tools + "/node-libs").replace(/'/g, "'\\''") + "'";
             await fs.mkdir(path.join(extractedRoot, "shims"), {recursive: true});
             await fs.writeFile(path.join(extractedRoot, "shims", "node"),
@@ -1445,7 +1441,7 @@ export async function installToolchain({
           if (id === "dotnet") {
             // A pristine Ubuntu base has no ICU. Isolate the bundled runtime libraries
             // to dotnet and its children instead of changing every agent's loader path.
-            const tools = env.SOLBRAID_INSTALL_TOOLS || "/opt/galiais-install-tools/current";
+            const tools = env.GALIAIS_INSTALL_TOOLS || "/opt/galiais-install-tools/current";
             const triplet = process.arch === "arm64" ? "aarch64-linux-gnu" : "x86_64-linux-gnu";
             const quote = text => "'" + text.replace(/'/g, "'\\''") + "'";
             await fs.mkdir(path.join(extractedRoot, "bin"), {recursive: true});

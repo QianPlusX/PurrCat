@@ -25,6 +25,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -97,6 +98,7 @@ fun ProvideTextStyle(value: TextStyle, content: @Composable () -> Unit) {
 }
 
 @Composable
+@UiComposable
 fun Text(
     text: String,
     modifier: Modifier = Modifier,
@@ -143,6 +145,7 @@ fun Text(
 }
 
 @Composable
+@UiComposable
 fun Text(
     text: AnnotatedString,
     modifier: Modifier = Modifier,
@@ -214,6 +217,7 @@ private fun Modifier.surfaceStyle(
     .clip(shape)
 
 @Composable
+@UiComposable
 fun Surface(
     modifier: Modifier = Modifier,
     shape: Shape = RectangleShape,
@@ -235,6 +239,7 @@ fun Surface(
 
 /** 在表面裁切范围内处理点击，复用调用方提供的交互源。 */
 @Composable
+@UiComposable
 fun Surface(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -267,6 +272,7 @@ fun Surface(
 
 /** 图标按钮使用统一触控尺寸和按压反馈。 */
 @Composable
+@UiComposable
 fun IconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -297,6 +303,7 @@ fun IconButton(
 }
 
 @Composable
+@UiComposable
 fun HorizontalDivider(
     modifier: Modifier = Modifier,
     thickness: Dp = D.hairline,
@@ -314,6 +321,7 @@ private enum class SolScaffoldSlot { TopBar, Snackbar, Fab, BottomBar, Body }
 
 /** 自研纯 Compose UI 页面脚手架：支持顶栏、底栏、悬浮按钮、轻提示与精确系统栏内边距传递。 */
 @Composable
+@UiComposable
 fun Scaffold(
     modifier: Modifier = Modifier,
     topBar: @Composable () -> Unit = {},

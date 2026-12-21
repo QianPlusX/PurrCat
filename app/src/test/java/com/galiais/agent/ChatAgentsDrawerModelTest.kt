@@ -11,6 +11,7 @@ import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.ui.NativeSubagentSource
 import com.galiais.agent.ui.buildSessionAgentsDrawerSnapshot
+import com.galiais.agent.ui.countRunningNativeSubagents
 import com.galiais.agent.ui.extractNativeSubagent
 import com.galiais.agent.ui.isHorizontalDrawerDrag
 import com.galiais.agent.ui.isNativeSubagentToolCall
@@ -47,7 +48,7 @@ class ChatAgentsDrawerModelTest {
     )
 
     @Test
-    fun extractsNativeSubagentsAcrossClaudeCodexAndAntigravityAndExcludesSolbraidDelegates() {
+    fun extractsNativeSubagentsAcrossClaudeCodexAndAntigravityAndExcludesGaliaisDelegates() {
         val claudeTool = TimelineItem.ToolCall(
             id = "t1",
             name = "Agent",
@@ -69,7 +70,7 @@ class ChatAgentsDrawerModelTest {
             result = """{"conversationId":"conv_999"}""",
             status = ItemStatus.COMPLETED,
         )
-        val solbraidDelegate = TimelineItem.ToolCall(
+        val galiaisDelegate = TimelineItem.ToolCall(
             id = "t4",
             name = "mcp_galiais_delegate_to_agent",
             input = """{"task":"已由 Delegation 卡片展示"}""",
@@ -103,8 +104,31 @@ class ChatAgentsDrawerModelTest {
         assertEquals("Codebase Researcher", a.title)
         assertEquals("conv_999", a.agentHintId)
 
-        assertFalse(isNativeSubagentToolCall(solbraidDelegate))
-        assertNull(extractNativeSubagent(solbraidDelegate))
+        val ompTask = TimelineItem.ToolCall(
+            id = "t6",
+            name = "task",
+            input = "{}",
+            result = "Spawned agent `AuditJob` (job `AuditJob`).",
+            status = ItemStatus.RUNNING,
+        )
+        val omp = extractNativeSubagent(ompTask, EngineKind.of("omp"))
+        assertEquals(NativeSubagentSource.OMP, omp!!.source)
+        assertEquals("AuditJob", omp.agentHintId)
+
+        val openCodeSubagent = TimelineItem.ToolCall(
+            id = "t7",
+            name = "subagent",
+            input = """{"agent":"general","description":"Audit OpenCode child","prompt":"Review the OpenCode transcript reader."}""",
+            result = "The subagent is working in the background (sessionID: ses_testchild00000000000000).",
+            status = ItemStatus.RUNNING,
+        )
+        val openCode = extractNativeSubagent(openCodeSubagent, EngineKind.of("opencode2"))
+        assertEquals(NativeSubagentSource.OPENCODE, openCode!!.source)
+        assertEquals("ses_testchild00000000000000", openCode.agentHintId)
+        assertEquals("Audit OpenCode child", openCode.title)
+
+        assertFalse(isNativeSubagentToolCall(galiaisDelegate))
+        assertNull(extractNativeSubagent(galiaisDelegate))
         assertFalse(isNativeSubagentToolCall(manageSubagent))
     }
 
@@ -233,5 +257,67 @@ class ChatAgentsDrawerModelTest {
         )
         val snap = buildSessionAgentsDrawerSnapshot(parentKey, all, emptyList(), emptyList())
         assertEquals(listOf(subagentKey), snap.finishedChildren.map { it.summary.key })
+    }
+
+    @Test
+    fun codexRepeatedSubAgentActivitiesCollapsePerAgentAndSettleOnCompletionOrIdle() {
+        val parentKey = ConversationKey(EngineKind.CODEX, "codex-root")
+        val runtimeTid = "0194b1e8-1111-7000-8000-000000000001"
+        val uiTid = "0194b1e8-2222-7000-8000-000000000002"
+        val turn1Items = buildList<TimelineItem> {
+            add(TimelineItem.UserMessage("u1", "审查插件系统"))
+            add(TimelineItem.ToolCall("start-rt", "子代理启动", "/root/plugin_runtime · gpt-5", runtimeTid, ItemStatus.RUNNING))
+            repeat(18) { i ->
+                add(TimelineItem.ToolCall("act-rt-$i", "子代理交互", "/root/plugin_runtime", runtimeTid, ItemStatus.RUNNING))
+            }
+            repeat(12) { i ->
+                add(TimelineItem.ToolCall("act-ui-$i", "子代理交互", "/root/plugin_ui", uiTid, ItemStatus.RUNNING))
+            }
+        }
+
+        // 1. 当前轮运行中：31 条 subAgentActivity 折叠为 2 个唯一子代理，标题使用可读路径名而非“交互”
+        val activeSnap = buildSessionAgentsDrawerSnapshot(
+            parentKey,
+            mapOf(parentKey to convState(parentKey, "主会话", running = true, items = turn1Items)),
+            emptyList(),
+            emptyList(),
+        )
+        assertEquals(2, activeSnap.runningNativeSubagents.size)
+        assertEquals(2, countRunningNativeSubagents(turn1Items, sessionRunning = true))
+        assertEquals(setOf("plugin_runtime", "plugin_ui"), activeSnap.runningNativeSubagents.map { it.title }.toSet())
+        assertTrue(activeSnap.runningNativeSubagents.all { it.summary.contains("次活动") })
+
+        // 2. 其中一个子代理收到完成事件后，运行中立刻降为 1，已完成增为 1
+        val oneDoneItems = turn1Items + TimelineItem.ToolCall("done-rt", "子代理完成", "/root/plugin_runtime", runtimeTid, ItemStatus.COMPLETED)
+        val oneDoneSnap = buildSessionAgentsDrawerSnapshot(
+            parentKey,
+            mapOf(parentKey to convState(parentKey, "主会话", running = true, items = oneDoneItems)),
+            emptyList(),
+            emptyList(),
+        )
+        assertEquals(listOf("plugin_ui"), oneDoneSnap.runningNativeSubagents.map { it.title })
+        assertEquals(listOf("plugin_runtime"), oneDoneSnap.finishedNativeSubagents.map { it.title })
+
+        // 3. 父会话空闲后，未收到显式完成事件的残留活动也自动归档至已完成，运行中归零
+        val idleSnap = buildSessionAgentsDrawerSnapshot(
+            parentKey,
+            mapOf(parentKey to convState(parentKey, "主会话", running = false, items = oneDoneItems)),
+            emptyList(),
+            emptyList(),
+        )
+        assertTrue(idleSnap.runningNativeSubagents.isEmpty())
+        assertEquals(2, idleSnap.finishedNativeSubagents.size)
+
+        // 4. 开启新一轮对话时，上一轮的子代理活动绝不能重新复活成运行中
+        val turn2Items = oneDoneItems + TimelineItem.UserMessage("u2", "继续下一轮")
+        val turn2Snap = buildSessionAgentsDrawerSnapshot(
+            parentKey,
+            mapOf(parentKey to convState(parentKey, "主会话", running = true, items = turn2Items)),
+            emptyList(),
+            emptyList(),
+        )
+        assertTrue(turn2Snap.runningNativeSubagents.isEmpty())
+        assertEquals(0, countRunningNativeSubagents(turn2Items, sessionRunning = true))
+        assertEquals(2, turn2Snap.finishedNativeSubagents.size)
     }
 }

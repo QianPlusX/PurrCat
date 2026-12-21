@@ -852,7 +852,7 @@ const cmd = (s) => `<div class="code"><div class="hd">${I('terminal','sm')} 命�
 $('#anatomy').insertAdjacentHTML('beforeend', apprCard({
   id:'anat', tier:'mid', engine:'codex', icon:'terminal', queue:'2/3', title:'构建 arm64 正式安装包',
   reasons:['写入构建目录','联网下载依赖','约 4 分钟'], short:'构建 arm64 正式安装包',
-  evidence: cmd(`<span class="mark"><span class="tok-c">./gradlew</span> :app:assembleRelease</span> <span class="tok-f">-PsolbraidAbis</span>=arm64-v8a`),
+  evidence: cmd(`<span class="mark"><span class="tok-c">./gradlew</span> :app:assembleRelease</span> <span class="tok-f">-PgaliaisAbis</span>=arm64-v8a`),
   scopes:['once','session','rule'], rule:'以后自动允许以 <code>./gradlew :app:assembleRelease</code> 开头的命令 · Codex · 全局', ruleShort:'前缀 ./gradlew :app:assembleRelease',
 }));
 $('#tiers').insertAdjacentHTML('beforeend', `<div class="stack">

@@ -13,7 +13,7 @@ internal data class OperationRecord(val id: String, val role: String, val starte
 internal data class RunRecord(val at: Long, val source: String, val message: String, val head: String, val version: Long)
 
 /** App-private, single writer. Never stores request bodies, credentials or model reasoning in the operation journal. */
-internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "super-agent.db", null, 2) {
+internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "super-agent.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE tickets(env TEXT,id TEXT,rev INTEGER,stage TEXT,body TEXT,PRIMARY KEY(env,id))")
         db.execSQL("CREATE TABLE goals(env TEXT,id TEXT,rev INTEGER,body TEXT,PRIMARY KEY(env,id))")
@@ -24,6 +24,7 @@ internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "su
         db.execSQL("CREATE INDEX budget ON operations(env,goal,started)")
         db.execSQL("CREATE INDEX journal ON runs(env,goal,created)")
         addProjectLimits(db)
+        addLinkMaintenance(db)
     }
     private fun addProjectLimits(db: SQLiteDatabase) {
         db.execSQL("ALTER TABLE operations ADD COLUMN project TEXT")
@@ -31,9 +32,26 @@ internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "su
         db.execSQL("CREATE TABLE limits(env TEXT,project TEXT,calls INTEGER,micros INTEGER,zone TEXT,PRIMARY KEY(env,project))")
     }
 
+    private fun addLinkMaintenance(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE link_audit(env TEXT,goal TEXT,version INTEGER,body TEXT,sync TEXT,
+            PRIMARY KEY(env,goal))""")
+        db.execSQL("""CREATE TABLE issue_cursor(env TEXT,goal TEXT,version INTEGER,since INTEGER,page INTEGER,
+            PRIMARY KEY(env,goal))""")
+        db.execSQL("""CREATE TABLE link_inbox(env TEXT,goal TEXT,version INTEGER,source TEXT,ref TEXT,
+            revision INTEGER,targets TEXT,PRIMARY KEY(env,goal,version,source,ref))""")
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion == 1 && newVersion == 2)
-        addProjectLimits(db)
+        check(oldVersion in 1..2 && newVersion == 3)
+        if (oldVersion == 1) addProjectLimits(db)
+        addLinkMaintenance(db)
+    }
+
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        for (table in listOf("tickets", "goals", "runs", "operations", "limits", "link_audit", "issue_cursor", "link_inbox")) {
+            db.execSQL("DROP TABLE IF EXISTS $table")
+        }
+        onCreate(db)
     }
 
     private suspend fun <T> transaction(block: SQLiteDatabase.() -> T): T = withContext(Dispatchers.IO) {
@@ -115,13 +133,26 @@ internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "su
         execSQL("INSERT OR REPLACE INTO goals VALUES(?,?,?,?)", arrayOf<Any?>(env, id, state.revision, state.toJson().toString()))
     }
 
-    suspend fun put(env: String, state: MaintenanceState) = transaction { writeGoal(env, state) }
+    suspend fun put(env: String, state: MaintenanceState) = transaction {
+        val previous = goal(env, state.plan.id)
+        if (previous != null && state.enabled && state.plan.version != previous.plan.version) {
+            clearLinks(env, state.plan.id)
+        }
+        writeGoal(env, state)
+    }
+
+    private fun SQLiteDatabase.clearLinks(env: String, id: String) {
+        for (table in listOf("link_audit", "issue_cursor", "link_inbox")) {
+            delete(table, "env=? AND goal=?", arrayOf(env, id))
+        }
+    }
 
     suspend fun erase(env: String, state: MaintenanceState) = transaction {
         val id = state.plan.id
         check(goal(env, id)?.revision == state.revision && !state.enabled) { "请先暂停计划" }
         execSQL("UPDATE goals SET rev=rev+1,body=NULL WHERE env=? AND id=?", arrayOf(env, id))
         execSQL("DELETE FROM runs WHERE env=? AND goal=?", arrayOf(env, id))
+        clearLinks(env, id)
         // Retain anonymous charges so deleting a plan cannot restore today's project budget.
         execSQL("UPDATE operations SET goal='',session='',scope='' WHERE env=? AND goal=? AND status NOT IN ('sent','unknown')",
             arrayOf(env, id))
@@ -137,11 +168,50 @@ internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "su
         true
     }
 
-    suspend fun finish(env: String, state: MaintenanceState, key: String) = transaction {
+    suspend fun finish(env: String, state: MaintenanceState, key: String, repair: WorkTicket? = null,
+        links: LinkAudit? = null, page: IssuePage? = null) = transaction {
         val id = state.plan.id
         check(number("SELECT version FROM runs WHERE env=? AND goal=? AND run=? AND message IS NULL",
             env, id, key) == state.plan.version) { "巡检回执已过期" }
+        val previous = checkNotNull(goal(env, id))
+        check(previous.enabled && previous.plan == state.plan) { "维护计划已变更" }
         writeGoal(env, state)
+        if (links != null) {
+            val plan = state.plan
+            check(plan.kind == CheckKind.LINKS && links.head == state.lastHead && state.active(System.currentTimeMillis()))
+            if (page != null) {
+                check(plan.github.isNotEmpty() && (cursor(env, plan) ?: page.from) == page.from) { "反馈进度已变化" }
+                for (n in page.notices) {
+                    check(n.source == "github")
+                    saveNotice(env, plan, n)
+                }
+                execSQL("INSERT OR REPLACE INTO issue_cursor VALUES(?,?,?,?,?)",
+                    arrayOf<Any>(env, id, plan.version, page.next.since, page.next.page))
+            }
+            val sync = when {
+                plan.github.isEmpty() -> "仅本地反馈"
+                state.githubRetryAt > 0 -> "GitHub 已限流，保留上次进度"
+                page == null -> "GitHub 同步失败，保留上次进度"
+                page.more -> "GitHub 还有反馈，下次继续同步"
+                else -> "GitHub 本次同步完成"
+            }
+            execSQL("INSERT OR REPLACE INTO link_audit VALUES(?,?,?,?,?)",
+                arrayOf<Any>(env, id, plan.version, links.json.toString(), sync))
+        } else check(page == null)
+        if (repair != null) {
+            val grant = checkNotNull(repair.repair)
+            val now = System.currentTimeMillis()
+            check(repair.unstartedRepair && repair.ownerEnv == env && state.repairTicket == repair.id &&
+                grant.goal == id && grant.version == state.plan.version && grant.runId == key &&
+                grant.input.isNotBlank() && state.lastRepairInput == grant.input && grant.input != previous.lastRepairInput &&
+                grant.head == state.lastHead && grant.matchesRule(state.plan) && state.plan.target == repair.repoCwd &&
+                state.active(now) && grant.deadline > now && grant.deadline <= state.plan.expires &&
+                state.plan.repairs > 0 && state.plan.dailyLimitMicros == null) { "修复工单与本次授权不符" }
+            execSQL("INSERT INTO tickets VALUES(?,?,?,?,?)", arrayOf<Any>(env, repair.id, repair.revision,
+                repair.stage.id, repair.toJson().toString()))
+        } else {
+            check(state.lastRepairInput.isEmpty() || state.lastRepairInput == previous.lastRepairInput) { "缺少修复工单" }
+        }
         execSQL("UPDATE runs SET head=?, message=? WHERE env=? AND goal=? AND run=?",
             arrayOf(state.lastHead, state.status, env, id, key))
         execSQL("""DELETE FROM runs WHERE env=? AND goal=? AND rowid NOT IN
@@ -157,6 +227,52 @@ internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "su
         execSQL("UPDATE runs SET message='上次巡检中断' WHERE env=? AND message IS NULL", arrayOf(env))
         execSQL("UPDATE operations SET status='unknown' WHERE env=? AND status='sent'", arrayOf(env))
     }
+
+    private fun SQLiteDatabase.cursor(env: String, p: MaintenancePlan): IssueCursor? =
+        rawQuery("SELECT since,page FROM issue_cursor WHERE env=? AND goal=? AND version=?",
+            arrayOf(env, p.id, p.version.toString())).use { if (it.moveToFirst()) IssueCursor(it.getLong(0), it.getInt(1)) else null }
+
+    suspend fun issueCursor(env: String, p: MaintenancePlan) = transaction { cursor(env, p) }
+
+    private fun SQLiteDatabase.saveNotice(env: String, p: MaintenancePlan, n: LinkNotice) {
+        val targets = JSONArray(n.targets.sorted()).toString()
+        rawQuery("SELECT revision,targets FROM link_inbox WHERE env=? AND goal=? AND version=? AND source=? AND ref=?",
+            arrayOf(env, p.id, p.version.toString(), n.source, n.ref)).use { row ->
+            if (row.moveToFirst()) {
+                if (row.getLong(0) == n.revision) check(row.getString(1) == targets) { "反馈修订冲突，请核对来源" }
+                if (row.getLong(0) >= n.revision) return
+            } else if (n.targets.isEmpty()) return
+        }
+        execSQL("INSERT OR REPLACE INTO link_inbox VALUES(?,?,?,?,?,?,?)",
+            arrayOf<Any>(env, p.id, p.version, n.source, n.ref, n.revision, targets))
+    }
+
+    suspend fun noteLink(env: String, state: MaintenanceState, ref: String, target: String) = transaction {
+        val p = state.plan
+        check(state.active(System.currentTimeMillis()) && goal(env, p.id) == state && p.kind == CheckKind.LINKS)
+        require(ref.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "编号仅支持字母、数字、横线和下划线" }
+        check(target in checkNotNull(readLinks(env, p)).audit.targets) { "目标已变化" }
+        saveNotice(env, p, LinkNotice("local", ref, 1, setOf(target)))
+    }
+
+    private fun SQLiteDatabase.readLinks(env: String, p: MaintenancePlan): LinkResult? {
+        val args = arrayOf(env, p.id, p.version.toString())
+        val (audit, sync) = rawQuery("SELECT body,sync FROM link_audit WHERE env=? AND goal=? AND version=?", args).use {
+            if (!it.moveToFirst()) return null
+            LinkAudit.parse(p, JSONObject(it.getString(0))) to it.getString(1)
+        }
+        val matches = mutableListOf<LinkNotice>()
+        rawQuery("""SELECT source,ref,revision,targets FROM link_inbox WHERE env=? AND goal=? AND version=?
+            AND targets != '[]' ORDER BY source,ref""", args).use {
+            while (it.moveToNext()) {
+                val targets = JSONArray(it.getString(3)).strings().intersect(audit.targets)
+                if (targets.isNotEmpty()) matches.add(LinkNotice(it.getString(0), it.getString(1), it.getLong(2), targets))
+            }
+        }
+        return LinkResult(audit, matches, sync)
+    }
+
+    suspend fun links(env: String, p: MaintenancePlan) = transaction { readLinks(env, p) }
 
     suspend fun history(env: String, id: String): List<RunRecord> = transaction {
         buildList {
@@ -206,7 +322,7 @@ internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "su
             val current = checkNotNull(goal(env, goalId)) { "维护授权已撤销" }
             val plan = current.plan
             check(plan.version == grant.version && current.active(now) && now < grant.deadline &&
-                current.lastRepairInput == grant.input && plan.file == grant.file) { "维护授权已失效" }
+                current.lastRepairInput == grant.input && grant.matchesRule(plan)) { "维护授权已失效" }
             val used = number("SELECT COUNT(*) FROM operations WHERE env=? AND goal=? AND started>=? AND status!='notSent'",
                 env, goalId, plan.midnight(now).toString())
             val outstanding = number("SELECT COUNT(*) FROM operations WHERE env=? AND goal=? AND (status IN ('sent','unknown') OR cost IS NULL)", env, goalId)

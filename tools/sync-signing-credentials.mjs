@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Solbraid 统一应用程序签名凭证同步工具（PC Debug/Release + 手机 Root chroot + 免 Root PRoot 三端统一证书）
+// Galiais 统一应用程序签名凭证同步工具（PC Debug/Release + 手机 Root chroot + 免 Root PRoot 三端统一证书）
 // 用法：
 //   node tools/sync-signing-credentials.mjs [--release] [--keystore <path>] [--alias <alias>] [--store-pass <pwd>] [--key-pass <pwd>] [--device <adb-serial>] [--adb <adb-path>]
 import fs from "node:fs";
@@ -109,7 +109,7 @@ const opts = parseArgs(process.argv.slice(2));
 const userHome = os.homedir();
 const pcGaliaisDir = path.join(userHome, ".galiais");
 const isRelease = opts.release || (opts.alias && opts.alias !== "androiddebugkey");
-const pcUnifiedKs = path.join(pcGaliaisDir, isRelease ? "solbraid-release.keystore" : "solbraid-signing.keystore");
+const pcUnifiedKs = path.join(pcGaliaisDir, isRelease ? "galiais-release.keystore" : "galiais-signing.keystore");
 const pcUserProps = path.join(pcGaliaisDir, isRelease ? "release-signing.properties" : "self-build-signing.properties");
 const repoProps = path.join(repoRoot, isRelease ? "release-signing.properties" : "signing.properties");
 
@@ -125,7 +125,7 @@ if (!srcKeystore || !fs.existsSync(srcKeystore)) {
   process.exit(1);
 }
 const storePassword = opts.storePass || existingProps.storePassword || (isRelease ? "" : "android");
-const keyAlias = opts.alias || existingProps.keyAlias || (isRelease ? "solbraid-release" : "androiddebugkey");
+const keyAlias = opts.alias || existingProps.keyAlias || (isRelease ? "galiais-release" : "androiddebugkey");
 const keyPassword = opts.keyPass || existingProps.keyPassword || storePassword;
 if (!storePassword || !keyPassword || !keyAlias) {
   console.error("ERROR: 缺少签名口令或 alias（Release 模式必须提供强口令）");

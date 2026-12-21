@@ -13,7 +13,6 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.galiais.agent.engine.ThemeConfig
@@ -28,7 +27,7 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class AtomicComponentsAcceptanceTest {
-    @get:Rule val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule val compose = mainScreenComposeRule()
 
     private fun show(reducedMotion: Boolean = true, content: @Composable () -> Unit) {
         compose.setContent {

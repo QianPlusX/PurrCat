@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Sol · 组件与系统界面</title>
+<link rel="stylesheet" href="sol.css">
+<link rel="stylesheet" href="shell.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<svg class="landscape" viewBox="0 0 1440 940" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+ <defs>
+  <linearGradient id="sky" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#b3cdca"/><stop offset=".56" stop-color="#fde0b6"/></linearGradient>
+  <linearGradient id="sand" x1="0" x2=".2" y1="0" y2="1"><stop stop-color="#eb9e6a"/><stop offset="1" stop-color="#ae4e36"/></linearGradient>
+  <pattern id="grain" width="157" height="163" patternUnits="userSpaceOnUse"><filter id="noise"><feTurbulence type="fractalNoise" baseFrequency=".77" numOctaves="2"/></filter><rect width="100%" height="100%" filter="url(#noise)" opacity=".35"/></pattern>
+ </defs>
+ <rect width="1440" height="940" fill="url(#sky)"/>
+ <circle cx="1230" cy="207" r="120" fill="#fff0c7"/>
+ <path fill="#87a49b" d="M0 292Q203 341 370 488T823 495Q1104 334 1440 296V940H0Z"/>
+ <path fill="url(#sand)" d="M0 385C536 419 434 937 1440 436V940H0Z"/>
+ <path fill="#d17c53" d="M0 768Q213 752 560 668T1440 590V940H0Z"/>
+ <path fill="#2e6463" d="M0 521C169 578 223 843 675 795S1137 558 1440 666V940H0Z"/>
+ <path fill="#1f4647" d="M0 694Q189 843 525 865T1440 746V940H0Z"/>
+ <rect width="1440" height="940" fill="url(#grain)" opacity=".56"/>
+</svg>
+<header id="status">
+ <button data-open="launcher" class="brand" aria-label="启动器"><span data-icon="sun"></span>Sol</button>
+ <span class="dim">设计工作台</span><span class="spacer"></span>
+ <button data-open="inbox" aria-label="通知中心"><span data-icon="bell"></span><i id="unread"></i></button>
+ <button data-open="control" aria-label="控制中心"><span data-icon="sliders"></span></button>
+ <time id="clock"></time>
+</header>
+<main class="area" id="area">
+ <article id="window" aria-label="Sol 组件库">
+  <header class="bar" id="bar">
+   <div class="actions"><button data-run="min" aria-label="最小化" data-icon="minus"></button><button data-run="max" aria-label="切换最大化" data-icon="window"></button><button data-run="close" aria-label="关闭窗口" data-icon="close"></button></div>
+   <b>Sol 组件库</b><span class="spacer"></span>
+   <button data-open="commands" class="search"><span data-icon="search"></span>查找命令<kbd id="combo">Ctrl K</kbd></button>
+  </header>
+  <div class="workspace">
+   <aside>
+    <nav aria-label="工作台">
+     <button data-page="overview" aria-current="page"><span data-icon="layers"></span>概览</button>
+     <button data-page="library"><span data-icon="grid"></span>组件目录</button>
+     <button data-page="system"><span data-icon="screen"></span>系统界面</button>
+     <button data-page="settings"><span data-icon="sliders"></span>偏好设置</button>
+    </nav>
+    <div class="spacer"></div>
+    <div class="signature"><span data-icon="sun"></span><div><b>Sol Design</b><small>组件规范 3.0</small></div></div>
+   </aside>
+   <div class="scroll" id="scroll">
+    <section id="overview">
+     <div class="eyebrow">SOL DESIGN SYSTEM</div>
+     <h1>交互与反馈</h1>
+     <div class="hero">
+      <div class="statusLine"><span class="pill" id="phase" role="status"></span><span>运行环境示例</span></div>
+      <h2>本地工作区</h2>
+      <div class="row"><button class="solid" id="toggle"></button><button class="outline" data-run="backup">备份</button></div>
+      <svg viewBox="0 0 272 156" class="cat" aria-hidden="true">
+       <g stroke="#23504b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+        <path fill="none" d="M126 111C54 149 74 45 116 56C178 68 159 123 215 115S247 78 234 87" stroke-width="15"/>
+        <path fill="#fcf2d4" d="M164 43L196 19L198 61C233 119 175 132 131 122C76 109 94 75 105 58L108 21L139 43Z"/>
+        <path fill="#d77951" stroke="none" d="M108 27L136 47Q100 58 106 92C96 86 101 66 110 58Z"/>
+        <path fill="#23504b" d="M126 72l2 1m39-1l2 1m-24 5h6l-3 3z"/>
+        <path fill="none" d="M148 81q-4 9-11 3m11-3q5 9 11 3m-41-4l-20-4m23 11-22 3m79-7 23-7m-23 13 19 2"/>
+        <ellipse cx="129" cy="120" rx="21" ry="10" fill="#fff4d5"/><ellipse cx="173" cy="120" rx="21" ry="10" fill="#fff4d5"/>
+       </g>
+       <g stroke="#a64122" stroke-width="2.6" fill="none">
+        <path d="M8 135q32 5 54-15t51 6q39 20 111 8"/>
+        <circle cx="76" cy="110" r="29" fill="#ee9463"/>
+        <path d="M50 98q29-1 45 33m-48-25q25-1 39 32M57 88q29 4 45 27m-38-32q29 3 40 22m-22-23q18 5 21 19m-55 12q3 19 24 24m-7-38q-13 5-15 19m23-13q-16 7-17 14m24-9q-15 6-18 15m26-8q-14 4-18 14"/>
+       </g>
+      </svg>
+     </div>
+     <div class="row headline"><h2>常用操作</h2><button class="link" data-page="library">全部组件 <span data-icon="right"></span></button></div>
+     <div class="twocol">
+      <div class="card">
+       <span class="mark" data-icon="copy"></span><h3>复制内容</h3>
+       <code id="payload" tabindex="0">sol-button</code>
+       <div class="row"><button class="outline" data-copy="payload" aria-describedby="copyNote">复制标识</button><small role="status" id="copyNote"></small></div>
+      </div>
+      <div class="card">
+       <span class="mark danger" data-icon="trash"></span><h3>清空草稿</h3>
+       <input id="draft" aria-label="示例草稿" placeholder="输入草稿" value="按钮交互示例">
+       <div class="row"><button id="hold" class="danger">按住清空</button><small id="holdHint">轻点后确认</small></div>
+      </div>
+     </div>
+    </section>
+    <section hidden id="library">
+     <h1>组件目录</h1>
+     <div class="row filters"><input id="filter" type="search" placeholder="名称、标识或插件别名" aria-label="搜索组件"><select id="layer" aria-label="层级"><option value="">全部层级</option></select></div>
+     <p class="dim" id="count" role="status"></p><div id="items"></div>
+    </section>
+    <section hidden id="system">
+     <h1>系统界面</h1>
+     <div class="card">
+      <div class="row">
+       <label>平台<select id="platform"><option value="android">Android</option><option value="windows">Windows</option><option value="linux">Linux</option><option value="macos">macOS</option></select></label>
+       <label>系统能力<select id="access"><option value="available">可用</option><option value="denied">权限受限</option><option value="unsupported">不支持</option></select></label>
+       <label>模拟锁屏<input type="checkbox" id="simulateLock"></label>
+      </div>
+      <small role="status" id="policy"></small>
+     </div>
+     <div id="surfaces"></div>
+    </section>
+    <section hidden id="settings"><h1>偏好设置</h1><div id="preferences" class="card">
+     <label>外观<select id="theme"><option value="">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option><option value="contrast">高对比度</option></select></label>
+     <label>文字大小<input type="range" id="scale" min="100" max="175" step="5" value="100"><output for="scale">100%</output></label>
+     <label>触控间距<input type="checkbox" id="touch"></label>
+     <label>减少动态效果<input type="checkbox" id="reduce"></label>
+     <label>不透明背景<input type="checkbox" id="solid"></label>
+     <label>从右向左排列<input type="checkbox" id="rtl"></label>
+     </div></section>
+   </div>
+  </div>
+ </article>
+</main>
+<nav class="dock" aria-label="任务栏">
+ <button data-open="launcher" aria-label="启动器" data-icon="grid"></button>
+ <button data-page="overview" aria-label="组件库" data-icon="layers"></button>
+ <button data-open="commands" aria-label="命令面板" data-icon="search"></button>
+ <button data-open="control" aria-label="控制中心" data-icon="sliders"></button>
+ <button data-run="lock" aria-label="锁定预览" data-icon="lock"></button>
+</nav>
+<dialog id="panel" aria-labelledby="panelTitle">
+ <header><h2 id="panelTitle"></h2><button aria-label="关闭" data-icon="close" data-run="cancel"></button></header>
+ <div id="body"></div>
+</dialog>
+<dialog id="lock"><span data-icon="lock"></span><h2>预览已锁定</h2><button class="solid" data-run="unlock">返回工作台</button></dialog>
+<div id="notice" role="status"></div>
+<script type="module" src="shell.mjs"></script>
+</body>
+</html>

@@ -54,7 +54,7 @@ import com.galiais.agent.ui.rememberAmbientAnimationActive
 import com.galiais.agent.ui.rememberAmbientElapsedMsState
 
 /**
- * Solbraid 内置组件库补全包（Part 2）：
+ * Galiais 内置组件库补全包（Part 2）：
  * 头像与头像组、共享时钟骨架屏、上下文/Token 用量仪、顶部语义横幅，以及抗挤压弹窗/底部抽屉脚手架。
  */
 

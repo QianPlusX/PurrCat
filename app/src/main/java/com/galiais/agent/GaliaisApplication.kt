@@ -7,9 +7,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.UserManager
-import android.system.Os
-import android.system.OsConstants
-import android.util.AtomicFile
 import android.util.Log
 import com.galiais.agent.engine.AgentProfileManager
 import com.galiais.agent.engine.AppSettings
@@ -17,13 +14,16 @@ import com.galiais.agent.engine.ComputerUseRepository
 import com.galiais.agent.engine.ConversationRepository
 import com.galiais.agent.engine.EnvSshRepository
 import com.galiais.agent.engine.ExtensionRepository
+import com.galiais.agent.engine.HostOperationsRepository
 import com.galiais.agent.engine.LinuxEnvManager
+import com.galiais.agent.engine.MemoryRepository
 import com.galiais.agent.engine.RemoteConnectionRepository
 import com.galiais.agent.engine.RuntimeClient
 import com.galiais.agent.engine.SuperAgentCoordinator
 import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.engine.ToolchainRepository
 import com.galiais.agent.engine.UsbPcBridgeReceiver
+import com.galiais.agent.engine.browser.InAppBrowserEngine
 import com.galiais.agent.engine.debug.DebugToolboxRepository
 import com.galiais.agent.engine.magpie.MagpieRepository
 import com.galiais.agent.engine.fs.PasswordVault
@@ -100,15 +100,17 @@ class GaliaisApplication : Application() {
             runtime = runtime,
             settings = settings,
             fileManager = fileManager,
-            agentBusyFlow = conversations.anyAgentRunning,
+            agentBusyFlow = conversations.updateBlockedFlow,
             onNotify = { conversations.notify(it) },
         )
     }
     val computerUse: ComputerUseRepository by nonReentrantLazy("computerUse") { ComputerUseRepository(runtime) { conversations.notify(it) } }
     val toolchains: ToolchainRepository by nonReentrantLazy("toolchains") { ToolchainRepository(runtime, settings) { conversations.notify(it) } }
     val extensions: ExtensionRepository by nonReentrantLazy("extensions") { conversations.extensions }
+    val memory: MemoryRepository by nonReentrantLazy("memory") { extensions.memory }
+    val hostOps: HostOperationsRepository by nonReentrantLazy("hostOps") { HostOperationsRepository(this, runtime) }
     val envSsh: EnvSshRepository by nonReentrantLazy("envSsh") { conversations.envSsh }
-    val remoteConnections: RemoteConnectionRepository by nonReentrantLazy("remoteConnections") { RemoteConnectionRepository(runtime) { conversations.notify(it) } }
+    val remoteConnections: RemoteConnectionRepository get() = conversations.desktops
     val superAgent: SuperAgentCoordinator by nonReentrantLazy("superAgent") { conversations.superAgent }
     val linuxEnvs: LinuxEnvManager by nonReentrantLazy("linuxEnvs") { LinuxEnvManager(this, runtime, settings) { conversations.notify(it) } }
     val agentProfiles: AgentProfileManager by nonReentrantLazy("agentProfiles") { AgentProfileManager(this, runtime, settings, conversations) }
@@ -120,20 +122,32 @@ class GaliaisApplication : Application() {
     val remoteVfs: RemoteVfsClient by nonReentrantLazy("remoteVfs") { RemoteVfsClient(envSsh, File(cacheDir, "remote-vfs")) }
     val passwordVault: PasswordVault by nonReentrantLazy("passwordVault") { PasswordVault(File(filesDir, "archive-passwords.json")) }
     val devFloatingTools: DevFloatingToolsController by nonReentrantLazy("devFloatingTools") { DevFloatingToolsController(this) }
-    var network: VmNetworkBroker? = null
-        private set
-    var networkError: String? = null
-        private set
+    private val _inAppBrowserVisible = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val inAppBrowserVisible: kotlinx.coroutines.flow.StateFlow<Boolean> = _inAppBrowserVisible
+    private val inAppBrowserLazy: Lazy<InAppBrowserEngine> = nonReentrantLazy("inAppBrowser") {
+        InAppBrowserEngine(this) { vis -> _inAppBrowserVisible.value = vis }
+    }
+    val inAppBrowser: InAppBrowserEngine by inAppBrowserLazy
+    internal fun inAppBrowserIfInitialized(): InAppBrowserEngine? =
+        if (inAppBrowserLazy.isInitialized()) inAppBrowser else null
+    fun openInAppBrowser(port: Int? = null, url: String? = null) {
+        when {
+            port != null -> inAppBrowser.openWithPort(port)
+            !url.isNullOrBlank() -> inAppBrowser.openWithUrl(url)
+            else -> inAppBrowser.setVisible(true)
+        }
+    }
     private val ceInitialized = AtomicBoolean(false)
     internal val yarnIconsEnabled: Boolean
         get() {
             val theme = if (ceInitialized.get()) settings.state.value.theme else ThemeConfig.DEFAULT
             return theme.illustrationStyle == ThemeConfig.YARN_CAT
         }
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate() {
         super.onCreate()
+        installLocalCrashAndExitTelemetry()
         fun isUnlocked() = runCatching { getSystemService(UserManager::class.java)?.isUserUnlocked == true }.getOrDefault(false)
         if (isUnlocked()) {
             initializeCredentialEncryptedComponents()
@@ -164,7 +178,7 @@ class GaliaisApplication : Application() {
         if (!ceInitialized.compareAndSet(false, true)) return
         cleanupStaleLeases()
         // 后台异步修剪超额文件预览暂存与过期临时包，避免阻塞冷启动同时根治 cache/file-viewer 失控膨胀
-        kotlin.concurrent.thread(start = true, isDaemon = true, name = "solbraid-cache-prune") {
+        kotlin.concurrent.thread(start = true, isDaemon = true, name = "galiais-cache-prune") {
             runCatching { LinuxRuntime.pruneTransientAppCaches(this@GaliaisApplication) }
             runCatching {
                 com.galiais.agent.ui.SyntaxHighlight.reloadCustomGrammars(
@@ -175,8 +189,14 @@ class GaliaisApplication : Application() {
                 )
             }
         }
-        // 原生 Root / PRoot 模式已脱离旧 QEMU 方案，不再冷启动常驻 VmNetworkBroker 线程与抽象 Socket。
         runtime.bind()
+        if (settings.state.value.runtimeMode == com.galiais.agent.engine.RUNTIME_MODE_ROOT) {
+            runtime.probeRoot()
+        }
+        if (settings.state.value.mobileUse.enabled) {
+            mobileUse.onAppStarted()
+        }
+        if (settings.state.value.linuxEnvs.any { it.backup.enabled }) linuxEnvs.toString()
         conversations.toString() // 立即开始订阅运行服务事件
         dynamicIsland.toString() // 启动灵动岛 / 实时更新协调器
         magpie.ensureProviderConfigured() // 内置 magpie 网关：服务商默认出现且随环境自动启动
@@ -184,6 +204,9 @@ class GaliaisApplication : Application() {
             dynamicIsland.isAppForeground.collect { fg ->
                 runtime.setAppForeground(fg)
                 if (fg) launch {
+                    if (settings.state.value.mobileUse.enabled) {
+                        runCatching { mobileUse.onAppResumed() }
+                    }
                     try {
                         recheckExternalGrants()
                     } catch (cancel: kotlinx.coroutines.CancellationException) {
@@ -222,20 +245,56 @@ class GaliaisApplication : Application() {
         }
     }
 
-    private fun readPersistedNetworkName(file: File): String? {
-        if (!file.isFile) return null
-        val text = try { file.readText(Charsets.UTF_8).trim() } catch (_: Exception) { return null }
-        return text.takeIf { Regex("^galiais\\.network\\.[a-zA-Z0-9.-]{1,64}$").matches(it) }
-    }
-
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
-            com.galiais.agent.ui.ArtifactWebViewPool.clear()
+            val aggressive = level >= TRIM_MEMORY_BACKGROUND
+            runCatching { com.galiais.agent.ui.ArtifactWebViewPool.clear() }
+            runCatching { com.galiais.agent.ui.clearThemeBackdropCache() }
+            runCatching { com.galiais.agent.ui.trimMessageBitmapCache(aggressive) }
+            runCatching { com.galiais.agent.ui.files.trimFileThumbnailCache(aggressive) }
+            runCatching { com.galiais.agent.ui.clearMarkdownDocCache() }
+            runCatching { com.galiais.agent.ui.trimUsageScreenCache() }
+            runCatching { com.galiais.agent.ui.ChatTimelinePrepCache.trimMemory(aggressive) }
         }
         // 系统内存吃紧时自动恢复运行环境；服务进程本身被杀走 START_STICKY 目标状态恢复。
         if (level >= TRIM_MEMORY_COMPLETE) {
             runCatching { runtime.requestLowMemoryRecovery() }
+        }
+    }
+
+    private fun installLocalCrashAndExitTelemetry() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val dir = File(filesDir, "crash-reports").apply { mkdirs() }
+                val ts = System.currentTimeMillis()
+                val report = buildString {
+                    appendLine("ts=$ts thread=${thread.name} pid=${android.os.Process.myPid()} version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})")
+                    appendLine(Log.getStackTraceString(throwable).take(32_768))
+                }
+                File(dir, "crash-$ts.log").writeText(report)
+                dir.listFiles { f -> f.isFile && f.name.startsWith("crash-") }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.drop(10)
+                    ?.forEach { runCatching { it.delete() } }
+            }
+            prev?.uncaughtException(thread, throwable)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            kotlin.concurrent.thread(start = true, isDaemon = true, name = "galiais-exit-info") {
+                runCatching {
+                    val am = getSystemService(android.app.ActivityManager::class.java) ?: return@runCatching
+                    val exits = am.getHistoricalProcessExitReasons(packageName, 0, 8)
+                    if (exits.isNotEmpty()) {
+                        val dir = File(filesDir, "crash-reports").apply { mkdirs() }
+                        val summary = exits.joinToString("\n") { info ->
+                            "ts=${info.timestamp} pid=${info.pid} reason=${info.reason} status=${info.status} pssKb=${info.pss} rssKb=${info.rss} desc=${info.description.orEmpty().take(240)}"
+                        }
+                        File(dir, "exit-reasons.log").writeText(summary)
+                    }
+                }
+            }
         }
     }
 

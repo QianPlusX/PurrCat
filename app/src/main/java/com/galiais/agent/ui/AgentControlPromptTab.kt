@@ -27,10 +27,12 @@ internal fun LazyListScope.promptControlTabItems(
             Text("系统提示词接管模式", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
             Text(
                 when (baseEngine) {
-                    "codex" -> "Codex 通过 app-server 的 baseInstructions 和 developerInstructions 配置提示词。开启请求改写后，可用正则替换文本或移除 XML 块。"
-                    "claude" -> "通过 Claude SDK 自定义、追加或清空系统提示词。可关闭内置产物提示和计费头。"
-                    "antigravity" -> "追加内容通过 ACP _meta 和本地代理传递。替换、前置、清空或移除内置标签需启用本地路由或自定义网关。"
-                    else -> "设置系统提示词和本地网关的改写规则。"
+                    "codex" -> "通过 baseInstructions / developerInstructions 配置；开启请求改写后支持正则替换与移除 XML 块"
+                    "claude" -> "支持自定义、追加或清空系统提示词，可关闭内置产物提示与计费头"
+                    "antigravity" -> "追加直接生效；替换、前置、清空或移除标签需启用本地路由或自定义网关"
+                    "pi", "omp" -> "通过 --append-system-prompt 注入，自定义服务商支持网关级改写"
+                    "opencode2" -> "写入会话级 instructions 规则，自定义服务商支持网关级改写"
+                    else -> "设置系统提示词与本地网关改写规则"
                 },
                 style = SolTheme.typography.bodySmall,
                 color = G.inkMuted,
@@ -124,10 +126,10 @@ internal fun LazyListScope.promptControlTabItems(
                 SettingsToggleRow(
                     title = "添加 Artifact Studio 渲染提示词",
                     subtitle = "关闭后不再自动追加 <antArtifact> 与跨会话读取指令",
-                    checked = draft.includeSolbraidArtifactsPrompt,
-                    onCheckedChange = { onChange(draft.copy(includeSolbraidArtifactsPrompt = it)) },
+                    checked = draft.includeGaliaisArtifactsPrompt,
+                    onCheckedChange = { onChange(draft.copy(includeGaliaisArtifactsPrompt = it)) },
                 )
-                if (draft.includeSolbraidArtifactsPrompt) {
+                if (draft.includeGaliaisArtifactsPrompt) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             "自定义产物提示词，留空使用内置模板",
@@ -140,14 +142,14 @@ internal fun LazyListScope.promptControlTabItems(
                                 text = "载入内置模板",
                                 fg = G.accent,
                                 bg = G.accentContainer,
-                                onClick = { onChange(draft.copy(solbraidArtifactsPromptOverride = defaultArtifactsPrompt)) },
+                                onClick = { onChange(draft.copy(galiaisArtifactsPromptOverride = defaultArtifactsPrompt)) },
                             )
                         }
                     }
                     ControlField(
                         label = "自定义 Artifact 提示词",
-                        value = draft.solbraidArtifactsPromptOverride,
-                        onValueChange = { onChange(draft.copy(solbraidArtifactsPromptOverride = it)) },
+                        value = draft.galiaisArtifactsPromptOverride,
+                        onValueChange = { onChange(draft.copy(galiaisArtifactsPromptOverride = it)) },
                         placeholder = "留空保持默认；填入文本即可完全自定义",
                         minLines = 3,
                         mono = true,

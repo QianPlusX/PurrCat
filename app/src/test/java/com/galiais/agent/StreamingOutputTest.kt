@@ -141,7 +141,7 @@ class StreamingOutputTest {
         // 未闭合本地文件地址链接在闭合 `)` 到达前替换为短哨兵，避免百字符路径展开后再骤缩抖动
         assertEquals(
             "修改了 [ChatScreen.kt]($STREAM_PENDING_FILE_LINK_URL)",
-            repairStreamingMarkdownTail("修改了 [ChatScreen.kt](file:///home/agent/workspace/Solbraid/app/src/main/java/com/galiais/agent/ui/ChatScreen.kt#L1620"),
+            repairStreamingMarkdownTail("修改了 [ChatScreen.kt](file:///home/agent/workspace/Galiais/app/src/main/java/com/galiais/agent/ui/ChatScreen.kt#L1620"),
         )
         assertEquals(
             "修改了 [ChatScreen.kt]($STREAM_PENDING_FILE_LINK_URL)",
@@ -150,7 +150,7 @@ class StreamingOutputTest {
         // 标签内嵌行内代码反引号的链接也能精准识别并同步闭合外层粗体
         assertEquals(
             "重点查看 **[`Markdown.kt`]($STREAM_PENDING_FILE_LINK_URL)**",
-            repairStreamingMarkdownTail("重点查看 **[`Markdown.kt`](file:///home/agent/workspace/Solbraid/Markdown.kt"),
+            repairStreamingMarkdownTail("重点查看 **[`Markdown.kt`](file:///home/agent/workspace/Galiais/Markdown.kt"),
         )
         // 未闭合网页链接（含早期 scheme 前缀与嵌套括号 URL）正确识别为网页哨兵
         assertEquals(
@@ -211,7 +211,7 @@ class StreamingOutputTest {
 
     @Test
     fun incrementalStreamingFileLinkNeverExpandsRawAddressOrCollapsesOnClose() {
-        val full = "已修复 [ChatScreen.kt](file:///home/agent/workspace/Solbraid/app/src/main/java/com/galiais/agent/ui/ChatScreen.kt#L1620-L1636) 中的抖动"
+        val full = "已修复 [ChatScreen.kt](file:///home/agent/workspace/Galiais/app/src/main/java/com/galiais/agent/ui/ChatScreen.kt#L1620-L1636) 中的抖动"
         val parser = org.commonmark.parser.Parser.builder().build()
         fun renderedPlainText(md: String): String {
             val sb = StringBuilder()
@@ -245,7 +245,7 @@ class StreamingOutputTest {
 
     @Test
     fun advancePacedRevealIndexSkipsHiddenLinkDestinationsWithoutStalling() {
-        val line = "查看 [ChatScreen.kt](file:///home/agent/workspace/Solbraid/app/src/main/java/com/galiais/agent/ui/ChatScreen.kt#L1620) 中的改动"
+        val line = "查看 [ChatScreen.kt](file:///home/agent/workspace/Galiais/app/src/main/java/com/galiais/agent/ui/ChatScreen.kt#L1620) 中的改动"
         val destStart = line.indexOf("file:///")
         val afterCloseParen = line.indexOf(')') + 1
 
@@ -254,7 +254,7 @@ class StreamingOutputTest {
         assertEquals(afterCloseParen, advancePacedRevealIndex(line, cur = destStart - 2, step = 3))
 
         // 指针跨入尚未传完的未闭合链接目的地时，立即吸收已缓冲地址字符避免虚高 backlog
-        val partial = "查看 [ChatScreen.kt](file:///home/agent/workspace/Solbraid/app/src/main/java"
+        val partial = "查看 [ChatScreen.kt](file:///home/agent/workspace/Galiais/app/src/main/java"
         val partialDestStart = partial.indexOf("file:///")
         assertEquals(partial.length, advancePacedRevealIndex(partial, cur = partialDestStart - 1, step = 2))
 

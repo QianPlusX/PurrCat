@@ -104,19 +104,25 @@ private fun readStreamBounded(input: java.io.InputStream, maxBytes: Int): ByteAr
     return out.toByteArray()
 }
 
-/** 将系统图库选中的图片在 IO 线程安全有界读入、按 EXIF 纠正方向并缩放到安全尺寸（最长边 ≤1600px JPEG）以便直传 Codex / Claude。 */
-suspend fun loadScaledImageAttachment(context: Context, uri: Uri): ImageAttachment? = withContext(Dispatchers.IO) {
+/** 将系统图库选中的图片在 IO 线程安全有界读入、按 EXIF 纠正方向，并按 Codex 式迭代自适应策略压缩至目标预算（默认 ≤ 4 MiB）。 */
+suspend fun loadScaledImageAttachment(
+    context: Context,
+    uri: Uri,
+    targetBytes: Int = CODEX_IMAGE_TARGET_BYTES,
+): ImageAttachment? = withContext(Dispatchers.IO) {
+    if (targetBytes <= 0) return@withContext null
     val resolver = context.contentResolver
     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
         if (c.moveToFirst()) c.getString(0) else null
     } ?: "image.jpg"
-    val raw = resolver.openInputStream(uri)?.use { readStreamBounded(it, 24 * 1024 * 1024) } ?: return@withContext null
+    val sourceMime = resolver.getType(uri)
+    val raw = resolver.openInputStream(uri)?.use { readStreamBounded(it, MAX_SOURCE_IMAGE_BYTES) } ?: return@withContext null
     if (raw.isEmpty()) return@withContext null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
     var sample = 1
-    while (max(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+    while (max(bounds.outWidth, bounds.outHeight) / sample > INITIAL_DECODE_MAX_EDGE) sample *= 2
     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
     var decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return@withContext null
     val rotationDeg = runCatching {
@@ -134,23 +140,25 @@ suspend fun loadScaledImageAttachment(context: Context, uri: Uri): ImageAttachme
         if (rotated !== decoded) decoded.recycle()
         decoded = rotated
     }
-    val scaled = if (max(decoded.width, decoded.height) > 1600) {
-        val ratio = 1600f / max(decoded.width, decoded.height)
+    val scaled = if (max(decoded.width, decoded.height) > INITIAL_DECODE_MAX_EDGE) {
+        val ratio = INITIAL_DECODE_MAX_EDGE.toFloat() / max(decoded.width, decoded.height)
         Bitmap.createScaledBitmap(decoded, (decoded.width * ratio).toInt().coerceAtLeast(1), (decoded.height * ratio).toInt().coerceAtLeast(1), true)
             .also { if (it !== decoded) decoded.recycle() }
     } else decoded
-    val out = ByteArrayOutputStream()
-    scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
-    scaled.recycle()
-    val bytes = out.toByteArray()
-    if (bytes.size > 3 * 1024 * 1024) return@withContext null
-    ImageAttachment(
+    val encoded = try {
+        compressBitmapIteratively(scaled, sourceMime, targetBytes)
+    } finally {
+        if (!scaled.isRecycled) scaled.recycle()
+    } ?: return@withContext null
+    val attachment = ImageAttachment(
         id = newId(),
         name = name,
-        mimeType = "image/jpeg",
-        base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
-        bytes = bytes.size,
+        mimeType = encoded.mimeType,
+        base64 = Base64.encodeToString(encoded.bytes, Base64.NO_WRAP),
+        bytes = encoded.bytes.size,
     )
+    ImageDimensionMemory.record(attachment.dataUrl, encoded.width, encoded.height)
+    attachment
 }
 
 data class DocumentAttachment(
@@ -195,6 +203,7 @@ fun SessionInfoSheet(
     onExportCopy: () -> Unit,
     onExportSave: () -> Unit,
     onOpenDirectory: (() -> Unit)?,
+    onOpenEnvTerminal: ((String) -> Unit)? = null,
     onDelete: () -> Unit,
     onViewDiffs: (() -> Unit)? = null,
     diffsSubtitle: String? = null,
@@ -214,12 +223,17 @@ fun SessionInfoSheet(
     var claudeMcp by remember(key) { mutableStateOf<List<McpServerSummary>>(emptyList()) }
     val sheetScope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
-    LaunchedEffect(key) {
-        if (key.engine.isClaudeFamily) {
-            val claude = app.conversations.claudeFor(key.engine)
-            claude.refreshContextUsage(key)
-            claudeMcp = try { claude.mcpServers(key) } catch (_: Exception) { emptyList() }
-        }
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads[key.engine.id]
+    LaunchedEffect(key, reload?.phase) {
+        if (!key.engine.isClaudeFamily || reload?.pending == true) return@LaunchedEffect
+        val claude = app.conversations.claudeFor(key.engine)
+        claudeMcp = if (!claude.isConnected(key)) emptyList() else try { claude.mcpServers(key) }
+        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (_: Exception) { emptyList() }
+        try { claude.refreshContextUsage(key) }
+        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (_: Exception) { /* Retain the latest known usage. */ }
     }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
@@ -245,6 +259,7 @@ fun SessionInfoSheet(
             }
 
             CrispCard(padding = PaddingValues(0.dp)) {
+                ChatAgentReloadActions(app, key, state?.summary?.cwd)
                 SheetActionRow(
                     GaliaisIcons.Link,
                     "复制会话链接",
@@ -261,7 +276,7 @@ fun SessionInfoSheet(
                     SheetActionRow(
                         GaliaisIcons.Copy,
                         "复制会话到其他环境",
-                        "复制到其他克隆分身、引擎或发行版",
+                        "复制到其他分身、引擎或 Linux 环境",
                         onClick = { onDismiss(); copy() },
                     )
                 }
@@ -340,10 +355,10 @@ fun SessionInfoSheet(
                             MetaRow("插件异常", pluginErrors.take(3).joinToString("；"))
                         }
                     } else if (key.engine.isCodexFamily) {
-                        MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: settings.approvalPolicy, state?.approvalsReviewer ?: settings.approvalsReviewer))
+                        MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: settings.approvalPolicy, state?.approvalsReviewer ?: settings.approvalsReviewer, state?.codexSandboxMode))
                         state?.collaborationMode?.takeIf { it.isNotBlank() }?.let { MetaRow("协作模式", it) }
                     } else if (key.engine.isAntigravityFamily) {
-                        MetaRow("执行模式", antigravityPermissionModeLabel(state?.permissionMode))
+                        MetaRow("执行模式", antigravityPermissionModeLabel(com.galiais.agent.engine.resolveAntigravityPermissionMode(key.engine, state?.permissionMode, state?.bypassPermissions == true, settings.antigravityPermissionMode)))
                     }
                     if (state != null && state.additionalDirectories.isNotEmpty()) {
                         MetaRow("附加目录", state.additionalDirectories.joinToString(", "))
@@ -423,6 +438,17 @@ fun SessionInfoSheet(
                     Hairline(Modifier.padding(start = 48.dp))
                     SheetActionRow(GaliaisIcons.FilePlus, "导出 Markdown 到工作区", "保存为当前目录下的 .md 文件", onClick = { onDismiss(); onExportSave() })
                 }
+                if (onOpenEnvTerminal != null && settings.linuxEnvs.size > 1) {
+                    val envId = app.settings.conversationLinuxEnvId(key)
+                    val env = settings.linuxEnv(envId)
+                    if (env != null) {
+                        Hairline(Modifier.padding(start = 48.dp))
+                        SheetActionRow(GaliaisIcons.Terminal, "打开环境终端", env.name, onClick = {
+                            onDismiss()
+                            onOpenEnvTerminal(env.id)
+                        })
+                    }
+                }
                 if (onOpenDirectory != null) {
                     Hairline(Modifier.padding(start = 48.dp))
                     SheetActionRow(GaliaisIcons.Folder, "打开工作目录", "浏览、编辑或查看 Git 改动", onClick = { onDismiss(); onOpenDirectory() })
@@ -463,24 +489,13 @@ fun antigravityPermissionModeLabel(mode: String?): String = when (mode) {
     else -> "默认询问"
 }
 
-fun codexPermissionModeLabel(policy: String?, reviewer: String?): String = when {
+fun codexPermissionModeLabel(policy: String?, reviewer: String?, sandbox: String? = null): String = when {
+    policy == "never" && sandbox != null && sandbox != "danger-full-access" -> "仅自动放行"
     policy == "never" -> "完全访问"
     reviewer == "guardian_subagent" -> "Guardian 子代理"
     reviewer == "auto_review" -> "AI 自动审校"
     policy == "untrusted" -> "严格审批"
     else -> "按需审批"
-}
-
-fun compactComposerPermLabel(label: String): String = when (label) {
-    "默认询问" -> "默认"
-    "自动允许编辑" -> "自动编辑"
-    "仅自动放行" -> "自动放行"
-    "AI 自动审校" -> "AI 审校"
-    "Guardian 子代理" -> "Guardian"
-    "计划模式" -> "计划"
-    "按需审批" -> "按需"
-    "严格审批" -> "严格"
-    else -> label
 }
 
 fun reasoningSummaryLabel(summary: String?): String = when (summary) {
@@ -500,6 +515,7 @@ fun effortLabel(value: String?): String = when (value) {
     "xhigh" -> "极高"
     "max" -> "Max"
     "ultra" -> "Ultra"
+    "persistent" -> "持续推理"
     else -> value
 }
 
@@ -651,21 +667,30 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     val builtin = key.engine.isCodexFamily || key.engine.isClaudeFamily
     val isAgy = key.engine.isAntigravityFamily
     val customProvider = settings.provider(state?.providerId)
-    val acpConfigs = if (!builtin) repo.hub.configOptionsOf(key) else emptyList()
+    val acpConfigsMap by repo.hub.configOptionsState.collectAsState()
+    val acpConfigs = if (!builtin) (acpConfigsMap[key] ?: repo.hub.configOptionsOf(key)) else emptyList()
     val thoughtOpt = acpConfigs.firstOrNull { it.id == "thought_level" || it.category == "thought_level" }
     val modelId = state?.model ?: model?.id ?: customProvider?.models?.firstOrNull().orEmpty()
+    val acpEfforts = thoughtOpt?.options?.map { it.value }.orEmpty()
+        .filterNot { it.equals("default", ignoreCase = true) }
+    val providerEfforts = customProvider?.modelOption(
+        modelId,
+        listOfNotNull(model),
+        extraCustomEfforts = settings.customReasoningEfforts,
+        extraCustomTiers = settings.customServiceTiers,
+    )?.reasoningEfforts().orEmpty()
     val baseEfforts = when {
-        customProvider != null -> customProvider.modelOption(
-            modelId,
-            listOfNotNull(model),
-            extraCustomEfforts = settings.customReasoningEfforts,
-            extraCustomTiers = settings.customServiceTiers,
-        ).reasoningEfforts()
+        customProvider != null && !isAgy && customProvider.hasExplicitEfforts(modelId) -> providerEfforts
+        customProvider != null && !isAgy && acpEfforts.isNotEmpty() -> acpEfforts
+        customProvider != null -> providerEfforts
         builtin -> model?.reasoningEfforts().orEmpty()
-        isAgy -> model?.efforts.orEmpty().ifEmpty { thoughtOpt?.options.orEmpty().map { it.value } }
-        else -> (model?.efforts.orEmpty() + thoughtOpt?.options.orEmpty().map { it.value }).distinct()
+        isAgy -> model?.efforts.orEmpty().ifEmpty { acpEfforts }
+        acpEfforts.isNotEmpty() -> acpEfforts
+        else -> model?.efforts.orEmpty()
     }
-    val efforts = if (state?.effort != null && state.effort !in baseEfforts) baseEfforts + state.effort else baseEfforts
+    val stalePersistent = key.engine.isCodexFamily && state?.effort == "persistent" && "persistent" !in baseEfforts
+    val efforts = if (!stalePersistent && state?.effort != null && state.effort !in baseEfforts) baseEfforts + state.effort else baseEfforts
+    val selectedEffort = state?.effort ?: thoughtOpt?.currentValue?.takeUnless { it.equals("default", ignoreCase = true) }
     val baseTiers = if (key.engine.isCodexFamily) {
         if (customProvider != null) {
             customProvider.serviceTiersFor(modelId, model?.serviceTiers, settings.customServiceTiers)
@@ -686,21 +711,26 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
             it.category !in setOf("model", "mode", "thought_level") && it.options.isNotEmpty()
     }
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
-        if (efforts.isNotEmpty() || (customProvider != null && state?.effort != null)) {
-            val effortOptions = if ((isAgy || key.engine.isPiFamily) && customProvider == null) efforts.map { it to effortLabel(it) }
+        if (efforts.isNotEmpty() || stalePersistent || (customProvider != null && state?.effort != null)) {
+            val requiresConcreteEffort = (isAgy || key.engine.isPiFamily || key.engine.isOpenCodeFamily || key.engine.isOmpFamily) && customProvider == null
+            val effortOptions = if (requiresConcreteEffort) efforts.map { it to effortLabel(it) }
             else listOf(null to "默认") + efforts.map { it to effortLabel(it) }
             AgentOptionChips(
                 "推理强度",
                 effortOptions,
-                if (customProvider != null) state?.effort else state?.effort ?: thoughtOpt?.currentValue,
+                selectedEffort,
                 icon = GaliaisIcons.Lightbulb,
                 enabled = true,
                 compact = compact,
                 onManageCustom = if (allowCustomEffortManage) ({ showCustomEffortDialog = true }) else null,
             ) { effort ->
-                if ((!isAgy && !key.engine.isPiFamily) || effort != null || customProvider != null) {
+                if (!requiresConcreteEffort || effort != null) {
                     repo.setEffort(key, effort)
                 }
+            }
+            if (stalePersistent) Text("未获取到持续推理支持，请刷新模型或切换档位", style = SolTheme.typography.bodySmall, color = G.warning)
+            else if (key.engine.isCodexFamily && "persistent" in efforts) {
+                Text("持续推理使用 Codex Persistent，跨轮执行请设置任务目标。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
         }
         if (key.engine.isCodexFamily && tiers.isNotEmpty()) {
@@ -766,7 +796,7 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                     ) {
                         repo.setWebSearch(key, it)
                     }
-                } else if (key.engine.isClaudeFamily && (model?.supportsFastMode == true || !state?.fastModeDisabledReason.isNullOrBlank())) {
+                } else if (key.engine.isClaudeFamily) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (model?.supportsFastMode == true) {
                             AgentOptionChips(
@@ -783,6 +813,14 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                         state?.fastModeDisabledReason?.takeIf { it.isNotBlank() }?.let { reason ->
                             Text("快速模式不可用，$reason", style = SolTheme.typography.labelSmall, color = G.warning)
                         }
+                        AgentOptionChips(
+                            "网页搜索",
+                            listOf(null to "默认", "disabled" to "关闭", "live" to "实时"),
+                            state?.webSearch,
+                            icon = GaliaisIcons.Globe,
+                            enabled = true,
+                            compact = compact,
+                        ) { repo.setWebSearch(key, it) }
                     }
                 } else if (!builtin) {
                     extraConfigs.forEach { opt ->
@@ -921,7 +959,7 @@ private fun MetaRow(label: String, value: String) {
 }
 
 @Composable
-private fun SheetActionRow(
+internal fun SheetActionRow(
     icon: ImageVector,
     title: String,
     subtitle: String? = null,
@@ -974,10 +1012,12 @@ fun FileMentionSheet(files: WorkspaceFiles, cwd: String, onSelect: (String) -> U
         if (query.isBlank()) {
             matches = try {
                 files.list(cwd).map { FuzzyMatch(it.name + if (it.directory) "/" else "", it.name) }
-            } catch (_: Exception) { emptyList() }
+            } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) { emptyList() }
         } else {
             delay(180)
-            matches = try { files.fuzzySearch(query.trim(), cwd) } catch (_: Exception) { emptyList() }
+            matches = try {
+                files.fuzzySearch(query.trim(), cwd)
+            } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) { emptyList() }
         }
         loading = false
     }
@@ -1029,6 +1069,60 @@ fun FileMentionSheet(files: WorkspaceFiles, cwd: String, onSelect: (String) -> U
     }
 }
 
+private val RUNNING_SAFE_SLASH_ACTIONS = setOf(
+    "usage", "context", "queue", "tasks", "agents", "diff", "preview",
+    "export", "goal", "memory", "doctor", "artifact", "plan", "fast",
+)
+
+private val RUNNING_SAFE_SLASH_NAMES = setOf("btw", "goal", "status", "cost", "credits")
+
+internal fun isSlashCommandAvailableWhileRunning(cmd: SlashCommand): Boolean {
+    val action = cmd.localAction
+    return when {
+        action == null -> cmd.name.lowercase() in RUNNING_SAFE_SLASH_NAMES
+        action in RUNNING_SAFE_SLASH_ACTIONS -> true
+        action.startsWith("hostplugin:") || action.startsWith("plugin:") -> true
+        else -> false
+    }
+}
+
+/** 解析输入框开头的 `/`（同时兼容中文输入法全角 `／` 及行首空白）指令查询词；含空格或换行时返回 null。 */
+internal fun parseInlineSlashQuery(draft: String): String? {
+    val trimmedStart = draft.trimStart(' ', '\t')
+    if (trimmedStart.isEmpty()) return null
+    val first = trimmedStart[0]
+    if (first != '/' && first != '／') return null
+    val body = trimmedStart.substring(1)
+    if (body.any { it == ' ' || it == '\t' || it == '\n' || it == '\r' }) return null
+    return body.lowercase()
+}
+
+/** 根据草稿过滤内联 `/` 快捷指令：运行中也保留安全可用指令，前缀命中优先，并允许列表完整滚动浏览。 */
+internal fun filterInlineSlashCommands(
+    draft: String,
+    allCommands: List<SlashCommand>,
+    running: Boolean,
+    limit: Int = 32,
+): List<SlashCommand> {
+    val q = parseInlineSlashQuery(draft) ?: return emptyList()
+    val pool = if (running) allCommands.filter(::isSlashCommandAvailableWhileRunning) else allCommands
+    if (q.isEmpty()) return pool.take(limit)
+    val prefixMatches = mutableListOf<SlashCommand>()
+    val otherMatches = mutableListOf<SlashCommand>()
+    for (cmd in pool) {
+        val nameLower = cmd.name.lowercase()
+        val aliasPrefix = cmd.aliases.any { it.lowercase().startsWith(q) }
+        val aliasContains = cmd.aliases.any { it.lowercase().contains(q) }
+        when {
+            nameLower.startsWith(q) || aliasPrefix -> prefixMatches += cmd
+            nameLower.contains(q) || aliasContains ||
+                cmd.description.lowercase().contains(q) ||
+                cmd.argumentHint.lowercase().contains(q) -> otherMatches += cmd
+        }
+    }
+    return (prefixMatches + otherMatches).take(limit)
+}
+
 fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     val caps = AgentCatalog.capabilitiesOf(engine)
     // 通用会话能力（所有 Agent 体验一致）
@@ -1046,7 +1140,7 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     if (caps.modes || engine.isCodexFamily || engine.isClaudeFamily || engine.isAntigravityFamily) {
         add(SlashCommand("plan", "切换计划与协作模式", localAction = "plan"))
     }
-    if (engine.isCodexFamily || engine.isClaudeFamily || engine.isAntigravityFamily || engine.isPiFamily) {
+    if (engine.isCodexFamily || engine.isClaudeFamily || engine.isAntigravityFamily || engine.isPiFamily || engine.isOpenCodeFamily || engine.isOmpFamily) {
         add(SlashCommand("tui", "在原生 CLI 中打开会话", localAction = "tui"))
     }
     if (caps.archive) {
@@ -1054,15 +1148,19 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     }
     add(SlashCommand("review", "审查代码改动", localAction = "review"))
     add(SlashCommand("diff", "查看本轮文件改动总览", localAction = "diff"))
-    add(SlashCommand("preview", "预览本地 Web 服务", localAction = "preview"))
+    if (!engine.isAntigravityFamily) {
+        add(SlashCommand("browser", "打开内置浏览器（批注 / 样式微调 / WebMCP）", localAction = "preview"))
+    }
+    add(SlashCommand("preview", "内置浏览器与本地 Web 预览", localAction = "preview"))
     add(SlashCommand("export", "复制会话 Markdown", localAction = "export"))
 
     // 仅保留各 Agent 真正独占的原生能力
     if (engine.isCodexFamily) {
         add(SlashCommand("tasks", "管理后台终端进程", localAction = "tasks"))
-        add(SlashCommand("memory", "管理长期记忆与任务目标", localAction = "memory"))
+        add(SlashCommand("memory", "管理长期记忆", localAction = "memory"))
+        add(SlashCommand("reload-tools", "重载 MCP 与技能", localAction = "reload-tools"))
         add(SlashCommand("fast", "切换快速推理服务档位", localAction = "fast"))
-        add(SlashCommand("goal", "管理长期目标与里程碑", localAction = "memory"))
+        add(SlashCommand("goal", "持续模式 · 设置目标与预算", localAction = "goal"))
     }
     if (engine.isClaudeFamily) {
         add(SlashCommand("tasks", "管理后台任务与转入后台", localAction = "tasks"))
@@ -1091,11 +1189,12 @@ fun slashCommandIcon(cmd: SlashCommand): ImageVector = when {
     cmd.localAction == "compact" -> GaliaisIcons.Compress
     cmd.localAction == "fork" -> GaliaisIcons.GitBranch
     cmd.localAction == "queue" || cmd.localAction == "tasks" -> GaliaisIcons.Terminal
-    cmd.localAction == "memory" -> GaliaisIcons.Sparkles
-    cmd.localAction == "agents" -> GaliaisIcons.Layers
-    cmd.localAction == "reload" -> GaliaisIcons.Refresh
+    cmd.localAction == "goal" -> GaliaisIcons.Refresh
+    cmd.localAction == "memory" -> GaliaisIcons.Brain
+    cmd.localAction == "agents" -> GaliaisIcons.Users
+    cmd.localAction == "reload" || cmd.localAction == "reload-tools" -> GaliaisIcons.Refresh
     cmd.localAction == "add-dir" -> GaliaisIcons.Folder
-    cmd.localAction == "doctor" -> GaliaisIcons.ShieldCheck
+    cmd.localAction == "doctor" -> GaliaisIcons.Bug
     cmd.localAction == "tui" -> GaliaisIcons.Terminal
     cmd.localAction == "plan" -> GaliaisIcons.ListCheck
     cmd.localAction == "archive" -> GaliaisIcons.Archive
@@ -1114,6 +1213,7 @@ fun SlashCommandSheet(
     dynamicCommands: List<SlashCommand>,
     onPick: (SlashCommand) -> Unit,
     onDismiss: () -> Unit,
+    running: Boolean = false,
 ) {
     val builtIn = remember(engine) { builtInSlashCommands(engine) }
     val extra = remember(dynamicCommands, builtIn) {
@@ -1121,14 +1221,15 @@ fun SlashCommandSheet(
         dynamicCommands.filter { it.name !in seen || it.argumentHint.isNotBlank() }
     }
     var filter by remember { mutableStateOf("") }
-    val all = remember(builtIn, extra, filter) {
-        val q = filter.trim().lowercase().removePrefix("/")
+    val all = remember(builtIn, extra, filter, running) {
+        val q = filter.trim().lowercase().removePrefix("/").removePrefix("／")
         val merged = buildList {
             val dynamicNamesWithArgs = extra.filter { it.argumentHint.isNotBlank() }.map { it.name }.toSet()
             builtIn.filter { it.name !in dynamicNamesWithArgs }.forEach(::add)
             addAll(extra)
         }.distinctBy { it.name }
-        merged.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
+        val pool = if (running) merged.filter(::isSlashCommandAvailableWhileRunning) else merged
+        pool.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
     }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
@@ -1178,6 +1279,9 @@ internal fun EngineKind.defaultProviderLabel(): String = when (baseEngineId) {
     "codex" -> "OpenAI 官方"
     "claude" -> "Anthropic 官方"
     "antigravity" -> "Google 官方"
+    "pi" -> "Pi 官方"
+    "opencode2" -> "OpenCode 官方"
+    "omp" -> "OMP 官方"
     else -> "Agent 自带配置"
 }
 
@@ -1190,24 +1294,27 @@ fun ModelPickerSheet(
     providers: List<CustomProvider>,
     activeProvider: CustomProvider?,
     currentProviderId: String? = activeProvider?.id,
-    switchingProvider: Boolean = false,
+    providerSwitchBlocked: String? = null,
+    providerSwitchError: String? = null,
     models: List<ModelOption>,
     currentModel: String?,
     supportsAutoMode: Boolean,
     optionsContent: @Composable () -> Unit,
     permissionMode: String,
+    bypassPermissions: Boolean,
     codexApprovalPolicy: String = "on-request",
     codexApprovalsReviewer: String = "user",
+    codexSandboxMode: String? = null,
     onSelectProvider: (String?, String?) -> Unit,
     onSelectModel: (String?) -> Unit,
     onManualModel: () -> Unit,
     onSelectPermissionMode: (String) -> Unit,
+    onSelectBypassPermissions: (Boolean) -> Unit,
     onSelectCodexApproval: (policy: String, reviewer: String) -> Unit = { _, _ -> },
     onDismiss: () -> Unit,
 ) {
-    var filter by remember { mutableStateOf("") }
-    var targetProvider by remember(currentProviderId) { mutableStateOf<CustomProvider?>(null) }
-    var targetModel by remember(targetProvider) { mutableStateOf("") }
+    var filter by remember(currentProviderId) { mutableStateOf("") }
+    var targetId by remember(currentProviderId, providerSwitchBlocked) { mutableStateOf<String?>(null) }
     val uniqueModels = remember(models) { deduplicateModelOptions(models) }
     val filtered = remember(uniqueModels, filter) {
         val q = filter.trim().lowercase()
@@ -1265,15 +1372,19 @@ fun ModelPickerSheet(
                             title = "服务商", icon = GaliaisIcons.Server,
                             options = listOf(null to engine.defaultProviderLabel()) +
                                 providers.map { it.id to (it.name + " · " + it.displayTypeBadge()) },
-                            selected = currentProviderId, enabled = !switchingProvider,
+                            selected = currentProviderId, enabled = providerSwitchBlocked == null,
                         ) { id ->
-                            if (!switchingProvider && id != currentProviderId) {
+                            if (providerSwitchBlocked == null && id != currentProviderId) {
                                 if (id == null) onSelectProvider(null, null)
                                 else providers.firstOrNull { it.id == id }?.let { provider ->
-                                    val only = provider.models.singleOrNull()
-                                    if (only == null) targetProvider = provider else onSelectProvider(provider.id, only)
+                                    val only = provider.models.singleOrNull()?.takeIf(String::isNotBlank)
+                                    if (only == null) targetId = provider.id else onSelectProvider(provider.id, only)
                                 }
                             }
+                        }
+                        (providerSwitchBlocked ?: providerSwitchError)?.let { message ->
+                            Text(message, style = SolTheme.typography.bodySmall,
+                                color = if (providerSwitchBlocked != null) G.inkMuted else G.danger)
                         }
                     } else if (canSwitchProvider) {
                         Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.surfaceSubtle, border = BorderStroke(D.borderWidth, G.border)) {
@@ -1297,6 +1408,23 @@ fun ModelPickerSheet(
 
                     optionsContent()
 
+                    if (!engine.isCodexFamily && !engine.isClaudeFamily && !engine.isAntigravityFamily &&
+                        AgentCatalog.capabilitiesOf(engine).approval) {
+                        SectionLabel("执行权限")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SelectableChip(
+                                text = "Agent 默认",
+                                selected = !bypassPermissions,
+                                onClick = { onSelectBypassPermissions(false) },
+                            )
+                            SelectableChip(
+                                text = "完全访问",
+                                selected = bypassPermissions,
+                                onClick = { onSelectBypassPermissions(true) },
+                            )
+                        }
+                    }
+
                     if (engine.isCodexFamily) {
                         val activeKey = when {
                             codexApprovalPolicy == "never" -> "never"
@@ -1310,7 +1438,7 @@ fun ModelPickerSheet(
                             Triple("untrusted", "严格审批", "untrusted" to "user"),
                             Triple("auto_review", "AI 自动审校", "on-request" to "auto_review"),
                             Triple("guardian_subagent", "Guardian 子代理", "on-request" to "guardian_subagent"),
-                            Triple("never", "完全访问", "never" to "user"),
+                            Triple("never", codexPermissionModeLabel("never", "user", codexSandboxMode), "never" to "user"),
                         )
                         ModelOptionGroup("操作审批", GaliaisIcons.ShieldCheck) {
                             SolChoiceGrid(choices.map { it.first to it.second }, isSelected = { it == activeKey }) { id ->
@@ -1335,7 +1463,7 @@ fun ModelPickerSheet(
                                 "auto" to "自动审批",
                                 "plan" to "计划模式",
                                 "bypass" to "完全访问",
-                            )
+                            ).filter { (id, _) -> id != "auto" || supportsAutoMode || permissionMode == "auto" }
                         }
                         ModelOptionGroup(if (engine.isClaudeFamily) "权限模式" else "执行权限模式", GaliaisIcons.ShieldCheck) {
                             SolChoiceGrid(modes, isSelected = { it == permissionMode }, onSelect = onSelectPermissionMode)
@@ -1425,33 +1553,36 @@ fun ModelPickerSheet(
                 }
             }
         }
+        // The sheet owns a separate Android window. A sibling dialog would sit behind it.
+        providers.firstOrNull { it.id == targetId }?.let { target ->
+            ProviderModelDialog(target, onDismiss = { targetId = null }) { model ->
+                targetId = null
+                onSelectProvider(target.id, model)
+            }
+        }
+    }
+}
 
-        targetProvider?.let { target ->
-            val validModel = targetModel.isNotBlank()
-            GaliaisAlertDialog(title = "切换到${target.name}", confirmText = "切换", confirmEnabled = validModel,
-                onDismissRequest = { targetProvider = null }, onConfirm = {
-                    onSelectProvider(target.id, targetModel.trim())
-                    targetProvider = null
-                }) {
-                GaliaisTextField(
-                    value = targetModel,
-                    onValueChange = { targetModel = it },
-                    label = { Text("模型 ID") },
-                    singleLine = true,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                val matches = remember(target, targetModel) {
-                    target.models.filter { it.contains(targetModel.trim(), ignoreCase = true) }
-                }
-                if (matches.isNotEmpty()) {
-                    androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxWidth().heightIn(max = 240.dp)) {
-                        items(matches.size, key = { matches[it] }, contentType = { "model" }) { index ->
-                            val id = matches[index]
-                            ModelOptionRow(id, "", id == targetModel, null) { targetModel = id }
-                        }
-                    }
+@Composable
+private fun ProviderModelDialog(target: CustomProvider, onDismiss: () -> Unit, onSelect: (String) -> Unit) {
+    var model by remember(target.id) { mutableStateOf("") }
+    val query = model.trim()
+    GaliaisAlertDialog(
+        title = "切换到${target.name}", confirmText = "切换", confirmEnabled = query.isNotEmpty(),
+        onDismissRequest = onDismiss, onConfirm = { onSelect(query) },
+    ) {
+        GaliaisTextField(
+            value = model, onValueChange = { model = it }, label = { Text("模型 ID") },
+            singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        val matches = remember(target.models, query) {
+            target.models.filter { it.isNotBlank() && it.contains(query, ignoreCase = true) }.distinct()
+        }
+        if (matches.isNotEmpty()) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 240.dp)) {
+                items(matches, key = { it }, contentType = { "model" }) { id ->
+                    ModelOptionRow(id, "", id == query, null) { model = id }
                 }
             }
         }

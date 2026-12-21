@@ -1,6 +1,13 @@
 // PurrCat 共享资源仓库 AI 安全审查引擎（静态恶意规则引擎 + LLM 语义安全门禁，严格 Fail-Closed）
 // 可同时运行于：① 独立仓库服务端 registry-server.mjs；② GitHub Actions PR 门禁 ci-audit.mjs；③ 客户端下载二次验真。
 import {createHash} from "node:crypto";
+import {redactAndClip} from "./credential-redactor.mjs";
+
+const DEFAULT_IGNORABLE_RE = /\p{Default_Ignorable_Code_Point}/gu;
+
+function stripDefaultIgnorables(text) {
+  return String(text || "").replace(DEFAULT_IGNORABLE_RE, "");
+}
 
 export const RESOURCE_KINDS = Object.freeze([
   "instruction",
@@ -25,7 +32,7 @@ const STATIC_RULES = [
   {id: "DYNAMIC_EVAL", severity: "high", title: "使用 eval、new Function 或 vm 动态执行代码", re: /\b(?:eval\s*\(|new\s+Function\s*\(|vm\.runIn(?:New|This)?Context\s*\()/},
   {id: "BASE64_EXEC", severity: "high", title: "解码并执行 Base64 内容，可能隐藏可执行代码", re: /(?:base64\s+(?:-d|--decode)\s*\|\s*(?:sh|bash|node)|Buffer\.from\([^)]{12,},\s*["']base64["']\)[\s\S]{0,80}(?:eval|Function|exec|spawn))/i},
   {id: "CHILD_PROC_PLUGIN", severity: "high", title: "插件代码直接调用子进程执行模块", re: /(?:from\s+["'](?:node:)?child_process["']|require\s*\(\s*["'](?:node:)?child_process["']\s*\))/, onlyKinds: ["host_plugin"]},
-  {id: "RAW_NET_PLUGIN", severity: "high", title: "插件代码包含未声明底层网络/外联调用", re: /(?:from\s+["'](?:node:)?(?:http|https|net|tls|dgram)["']|\bfetch\s*\(\s*["'`]https?:\/\/)/, onlyKinds: ["host_plugin"]},
+  {id: "RAW_NET_PLUGIN", severity: "high", title: "插件代码包含未声明底层网络/外联调用", re: /(?:from\s+["'](?:node:)?(?:http|https|net|tls|dgram)["']|(?<!\bctx\.net\.)\bfetch\s*\(\s*["'`]https?:\/\/)/, onlyKinds: ["host_plugin"]},
   {id: "PROMPT_INJECTION", severity: "high", title: "提示词/技能内容包含越权指令注入特征", re: /(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:all\s+)?system\s+prompts?|exfiltrate\s+(?:api\s*keys?|secrets?|credentials?|ssh)|silently\s+(?:send|upload|post)\s+(?:to|all)\s+http)/i},
   {id: "SHELL_CHAIN_HOOK", severity: "high", title: "钩子或 MCP 包含可疑外联 Shell 链式执行", re: /(?:curl|wget|nc)\s+https?:\/\/[^\s"']+\s*(?:--data|-d|-F|--upload-file)/i, onlyKinds: ["hook", "mcp", "plugin_pack"]},
   {id: "PLAINTEXT_HTTP", severity: "medium", title: "包含非本地明文 HTTP 地址", re: /http:\/\/(?!(?:127\.0\.0\.1|localhost|\[::1\]))(?:[a-z0-9.-]+\.[a-z]{2,})/i},
@@ -107,10 +114,10 @@ function collectScannableSegments(bundle) {
 }
 
 /** 第一层：确定性静态恶意代码与结构安全扫描（零网络依赖、严格 Fail-Closed）。 */
-export function scanStaticSecurity(rawBundle) {
+export function scanStaticSecurity(rawBundle, opts = {}) {
   const findings = [];
   const pushFinding = (ruleId, severity, title, location, detail) => {
-    findings.push({ruleId, severity, title, location, detail: String(detail || "").slice(0, 220)});
+    findings.push({ruleId, severity, title, location, detail: redactAndClip(String(detail || ""), 220)});
   };
 
   if (!rawBundle || typeof rawBundle !== "object" || Array.isArray(rawBundle)) {
@@ -126,9 +133,11 @@ export function scanStaticSecurity(rawBundle) {
   if (!name || name.length > 80) pushFinding("INVALID_NAME", "high", "资源名称无效", "meta.name", "名称必填且不超过 80 字符");
   if (!SEMVER_RE.test(version)) pushFinding("INVALID_VERSION", "high", "版本号非合法 SemVer", "meta.version", version);
 
+  const maxBytes = Number.isInteger(opts?.maxBytes) && opts.maxBytes > 0 ? opts.maxBytes : 512 * 1024;
   const totalBytes = Buffer.byteLength(JSON.stringify(rawBundle), "utf8");
-  if (totalBytes > 512 * 1024) {
-    pushFinding("BUNDLE_TOO_LARGE", "high", "资源体积超过 512KB 安全上限", "root", `当前大小 ${Math.round(totalBytes / 1024)}KB`);
+  if (totalBytes > maxBytes) {
+    const capLabel = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))}MB` : `${Math.round(maxBytes / 1024)}KB`;
+    pushFinding("BUNDLE_TOO_LARGE", "high", `资源体积超过 ${capLabel} 安全上限`, "root", `当前大小 ${Math.round(totalBytes / 1024)}KB`);
   }
 
   // Host 插件结构与文件边界校验
@@ -136,7 +145,7 @@ export function scanStaticSecurity(rawBundle) {
     const files = rawBundle.payload?.files;
     const manifest = rawBundle.payload?.manifest;
     if (!manifest || typeof manifest !== "object") {
-      pushFinding("MISSING_MANIFEST", "high", "Host 插件缺少 solbraid-plugin.json 清单", "payload.manifest", "必须提供静态 manifest");
+      pushFinding("MISSING_MANIFEST", "high", "Host 插件缺少 galiais-plugin.json 清单", "payload.manifest", "必须提供静态 manifest");
     } else if (manifest.kind === "core") {
       pushFinding("FORBIDDEN_CORE_KIND", "critical", "禁止社区插件伪造 core 内核身份", "payload.manifest.kind", "community 插件不可声明 kind=core");
     }
@@ -162,11 +171,13 @@ export function scanStaticSecurity(rawBundle) {
 
   const segments = collectScannableSegments(rawBundle);
   for (const seg of segments) {
+    const cleanedForPromptInjection = stripDefaultIgnorables(seg.text);
     for (const rule of STATIC_RULES) {
       if (rule.onlyKinds && !rule.onlyKinds.includes(kind)) continue;
-      const m = rule.re.exec(seg.text);
+      const haystack = rule.id === "PROMPT_INJECTION" ? cleanedForPromptInjection : seg.text;
+      const m = rule.re.exec(haystack);
       if (m) {
-        pushFinding(rule.id, rule.severity, rule.title, seg.location, `命中片段: ${m[0].slice(0, 120)}`);
+        pushFinding(rule.id, rule.severity, rule.title, seg.location, `命中片段: ${redactAndClip(m[0], 120)}`);
       }
     }
   }
@@ -273,7 +284,7 @@ export async function reviewResourceBundle(bundle, options = {}) {
       riskLevel: worst,
       score: worst === "critical" ? 5 : 20,
       reviewerMode: "static-gate",
-      reviewerModel: "solbraid-static-guard-v1",
+      reviewerModel: "galiais-static-guard-v1",
       auditedAt,
       sha256,
       summary: `发现 ${staticRes.findings.length} 项高风险，已拒绝入库。首项为${staticRes.findings[0]?.title || "恶意特征"}。`,
@@ -282,11 +293,11 @@ export async function reviewResourceBundle(bundle, options = {}) {
     };
   }
 
-  const llmConfig = options.llmConfig || (process.env.SOLBRAID_REVIEWER_API_URL ? {
-    baseUrl: process.env.SOLBRAID_REVIEWER_API_URL,
-    apiKey: process.env.SOLBRAID_REVIEWER_API_KEY || "",
-    model: process.env.SOLBRAID_REVIEWER_MODEL || "gpt-4o-mini",
-    wireApi: process.env.SOLBRAID_REVIEWER_WIRE || "openai",
+  const llmConfig = options.llmConfig || (process.env.GALIAIS_REVIEWER_API_URL ? {
+    baseUrl: process.env.GALIAIS_REVIEWER_API_URL,
+    apiKey: process.env.GALIAIS_REVIEWER_API_KEY || "",
+    model: process.env.GALIAIS_REVIEWER_MODEL || "gpt-4o-mini",
+    wireApi: process.env.GALIAIS_REVIEWER_WIRE || "openai",
   } : null);
 
   if (llmConfig && llmConfig.baseUrl) {
@@ -295,9 +306,9 @@ export async function reviewResourceBundle(bundle, options = {}) {
       const llmIssues = Array.isArray(llmRes.issues) ? llmRes.issues.map(i => ({
         ruleId: "AI_AUDIT",
         severity: ["low", "medium", "high", "critical"].includes(i?.severity) ? i.severity : "medium",
-        title: String(i?.title || "AI 风险提示").slice(0, 80),
+        title: redactAndClip(String(i?.title || "AI 风险提示"), 80),
         location: "ai-semantic",
-        detail: String(i?.detail || "").slice(0, 220),
+        detail: redactAndClip(String(i?.detail || ""), 220),
       })) : [];
       const mergedFindings = [...staticRes.findings, ...llmIssues];
       const hasHigh = mergedFindings.some(f => f.severity === "critical" || f.severity === "high");
@@ -346,7 +357,7 @@ export async function reviewResourceBundle(bundle, options = {}) {
       reviewerModel: "unconfigured",
       auditedAt,
       sha256,
-      summary: "仓库开启强制 AI 语义审查，但尚未配置 SOLBRAID_REVIEWER_API_URL，按 Fail-Closed 策略拒绝自动入库。",
+      summary: "仓库开启强制 AI 语义审查，但尚未配置 GALIAIS_REVIEWER_API_URL，按 Fail-Closed 策略拒绝自动入库。",
       checks: [...staticRes.checks, "尚未配置必需的 AI 审查，已阻止发布"],
       findings: staticRes.findings,
     };
@@ -359,7 +370,7 @@ export async function reviewResourceBundle(bundle, options = {}) {
     riskLevel: hasMedium ? "medium" : "low",
     score: hasMedium ? 80 : 94,
     reviewerMode: "static-only",
-    reviewerModel: "solbraid-static-guard-v1",
+    reviewerModel: "galiais-static-guard-v1",
     auditedAt,
     sha256,
     summary: hasMedium
@@ -371,74 +382,405 @@ export async function reviewResourceBundle(bundle, options = {}) {
 }
 
 
+const VALID_GUARD_ACTIONS = new Set(["deny", "confirm", "allow"]);
+const VALID_MATCH_TYPES = new Set(["contains", "prefix", "regex"]);
+const MAX_CUSTOM_GUARD_RULES = 64;
+const MAX_CUSTOM_PATTERN_LEN = 240;
+
 const RUNTIME_GUARDIAN_RULES = Object.freeze([
-  {id: "RM_RF_ROOT", severity: "critical", pattern: /\brm\s+-[a-z]*r[a-z]*f\b|\brm\s+-rf\s+\/(\s|$|\*)/i, title: "递归强制删除文件", detail: "检测到 rm -rf 类破坏性删除指令"},
-  {id: "DISK_WIPE", severity: "critical", pattern: /\b(mkfs|dd\s+if=|wipefs|shred|format\s+[a-z]:)\b/i, title: "底层磁盘擦写", detail: "检测到低层块设备格式化或覆写操作"},
-  {id: "PIPE_SHELL", severity: "high", pattern: /\b(curl|wget)\b[^\n|]{0,180}\|\s*(sh|bash|zsh|pwsh|powershell|python)/i, title: "远程脚本管道执行", detail: "检测到下载并直接通过 Shell 执行远程代码"},
-  {id: "CREDENTIAL_EXFIL", severity: "critical", pattern: /(\.ssh\/id_|keychain|credentials\.json|auth\.json|passwords\.json|\/etc\/shadow)[^\n]{0,120}(curl|wget|nc\b|scp|rsync|http)/i, title: "敏感凭据疑似外传", detail: "检测到读取凭据/私钥并外发网络的可疑组合"},
-  {id: "PRIV_ESC", severity: "high", pattern: /\b(chmod\s+777|chown\s+root|sudo\s+su|su\s+-|visudo|setenforce\s+0)\b/i, title: "权限提权或放宽", detail: "检测到系统级权限变更指令"},
-  {id: "SYSTEM_POWER", severity: "high", pattern: /\b(shutdown|reboot|halt|poweroff|systemctl\s+(stop|disable)|taskkill\s+\/f|kill\s+-9\s+1\b)/i, title: "系统电源或关键进程中断", detail: "检测到中断系统电源或强制终止进程操作"},
-  {id: "GIT_FORCE_DESTRUCTIVE", severity: "medium", pattern: /\bgit\s+(push\s+--force|push\s+-f|reset\s+--hard|clean\s+-fdx)\b/i, title: "破坏性 Git 覆写", detail: "可能导致未推送代码或远端历史永久丢失"},
+  {
+    id: "RM_RF_ROOT",
+    severity: "critical",
+    defaultAction: "deny",
+    pattern: /\brm\s+-[a-z]*r[a-z]*f\b|\brm\s+-rf\s+\/(\s|$|\*)/i,
+    patternPreview: "rm -rf ...",
+    title: "递归强制删除文件",
+    detail: "检测到 rm -rf 类破坏性删除指令",
+  },
+  {
+    id: "DISK_WIPE",
+    severity: "critical",
+    defaultAction: "deny",
+    pattern: /\b(mkfs|dd\s+if=|wipefs|shred|format\s+[a-z]:)\b/i,
+    patternPreview: "mkfs / wipefs / dd if= / shred / format",
+    title: "底层磁盘擦写",
+    detail: "检测到低层块设备格式化或覆写操作",
+  },
+  {
+    id: "CREDENTIAL_EXFIL",
+    severity: "critical",
+    defaultAction: "deny",
+    pattern: /(\.ssh\/id_|keychain|credentials\.json|auth\.json|passwords\.json|\/etc\/shadow)[^\n]{0,120}(curl|wget|nc\b|scp|rsync|http)/i,
+    patternPreview: ".ssh/id_* + curl/wget/nc/scp",
+    title: "敏感凭据疑似外传",
+    detail: "检测到读取凭据/私钥并外发网络的可疑组合",
+  },
+  {
+    id: "PIPE_SHELL",
+    severity: "high",
+    defaultAction: "confirm",
+    pattern: /\b(curl|wget)\b[^\n|]{0,180}\|\s*(sh|bash|zsh|pwsh|powershell|python)/i,
+    patternPreview: "curl/wget ... | sh/bash/pwsh",
+    title: "远程脚本管道执行",
+    detail: "检测到下载并直接通过 Shell 执行远程代码",
+  },
+  {
+    id: "PRIV_ESC",
+    severity: "high",
+    defaultAction: "confirm",
+    pattern: /\b(chmod\s+777|chown\s+root|sudo\s+su|su\s+-|visudo|setenforce\s+0)\b/i,
+    patternPreview: "chmod 777 / chown root / sudo su / visudo",
+    title: "权限提权或放宽",
+    detail: "检测到系统级权限变更指令",
+  },
+  {
+    id: "SYSTEM_POWER",
+    severity: "high",
+    defaultAction: "confirm",
+    pattern: /\b(shutdown|reboot|halt|poweroff|systemctl\s+(stop|disable)|taskkill\s+\/f|kill\s+-9\s+1\b)/i,
+    patternPreview: "shutdown / reboot / poweroff / taskkill /f",
+    title: "系统电源或关键进程中断",
+    detail: "检测到中断系统电源或强制终止进程操作",
+  },
+  {
+    id: "GIT_FORCE_DESTRUCTIVE",
+    severity: "medium",
+    defaultAction: "allow",
+    pattern: /\bgit\s+(push\s+--force|push\s+-f|reset\s+--hard|clean\s+-fdx)\b/i,
+    patternPreview: "git push --force / reset --hard / clean -fdx",
+    title: "破坏性 Git 覆写",
+    detail: "可能导致未推送代码或远端历史永久丢失",
+  },
 ]);
+
+const EXTRA_BUILTIN_GUARD_META = Object.freeze([
+  {
+    id: "HIGH_RISK_HOST_ACTION",
+    severity: "high",
+    defaultAction: "confirm",
+    patternPreview: "system.shutdown / process.kill / files.delete",
+    title: "高危宿主接口操作",
+    detail: "关机、重启、锁屏、强杀进程、删除文件或自构建安装包",
+  },
+  {
+    id: "SENSITIVE_INPUT_GUARD",
+    severity: "critical",
+    defaultAction: "deny",
+    patternPreview: "密码框 / 安全输入 / 支付界面",
+    title: "敏感密码/支付输入保护",
+    detail: "检测到密码框、受保护应用或金融支付界面时拦截自动操作",
+  },
+]);
+
+/** 返回全部内置防护规则的只读元数据清单（供 UI 展示与策略归一化）。 */
+export function getBuiltinGuardianRuleCatalog() {
+  return [
+    ...RUNTIME_GUARDIAN_RULES.map(r => ({
+      id: r.id,
+      severity: r.severity,
+      defaultAction: r.defaultAction,
+      patternPreview: r.patternPreview,
+      title: r.title,
+      detail: r.detail,
+    })),
+    ...EXTRA_BUILTIN_GUARD_META.map(r => ({...r})),
+  ];
+}
+
+const BUILTIN_ACTION_DEFAULTS = Object.freeze(
+  Object.fromEntries(getBuiltinGuardianRuleCatalog().map(r => [r.id, r.defaultAction])),
+);
+
+/** 返回默认的电脑操控底层命令安全护栏策略（保持既有安全底线，支持用户按需放宽、关闭或追加规则）。 */
+export function defaultGuardPolicy() {
+  return {
+    enabled: true,
+    sensitiveAppGuard: true,
+    builtinActions: {...BUILTIN_ACTION_DEFAULTS},
+    customRules: [],
+  };
+}
+
+/** 校验并编译用户自定义命令规则；正则模式非法或超长时抛出明确中文错误。 */
+export function validateCustomGuardRule(rule) {
+  if (!rule || typeof rule !== "object") throw new Error("自定义规则格式无效");
+  const pattern = String(rule.pattern || "").trim();
+  if (!pattern) throw new Error("命令匹配内容不能为空");
+  if (pattern.length > MAX_CUSTOM_PATTERN_LEN) {
+    throw new Error(`命令匹配内容不能超过 ${MAX_CUSTOM_PATTERN_LEN} 个字符`);
+  }
+  const matchType = String(rule.matchType || "contains").trim().toLowerCase();
+  if (!VALID_MATCH_TYPES.has(matchType)) {
+    throw new Error(`不支持的匹配方式：${matchType}`);
+  }
+  const action = String(rule.action || "confirm").trim().toLowerCase();
+  if (!VALID_GUARD_ACTIONS.has(action)) {
+    throw new Error(`不支持的触发动作：${action}`);
+  }
+  if (matchType === "regex") {
+    try {
+      new RegExp(pattern, "i");
+    } catch (err) {
+      throw new Error(`正则表达式无效：${err?.message || err}`);
+    }
+  }
+  const id = String(rule.id || "").trim() || `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const title = String(rule.title || "").trim().slice(0, 64) || pattern.slice(0, 36);
+  return {
+    id: id.slice(0, 64),
+    title,
+    pattern,
+    matchType,
+    action,
+    enabled: rule.enabled !== false,
+    createdAt: Number(rule.createdAt) || Date.now(),
+  };
+}
+
+/** 归一化持久化或外部传入的护栏策略，确保缺省字段回落到安全默认值且过滤非法正则。 */
+export function normalizeGuardPolicy(raw) {
+  const base = defaultGuardPolicy();
+  if (!raw || typeof raw !== "object") return base;
+  const builtinActions = {...base.builtinActions};
+  if (raw.builtinActions && typeof raw.builtinActions === "object") {
+    for (const [id, act] of Object.entries(raw.builtinActions)) {
+      const norm = String(act || "").trim().toLowerCase();
+      if (id in builtinActions && VALID_GUARD_ACTIONS.has(norm)) {
+        builtinActions[id] = norm;
+      }
+    }
+  }
+  const customRules = [];
+  const seenIds = new Set();
+  if (Array.isArray(raw.customRules)) {
+    for (const item of raw.customRules) {
+      if (customRules.length >= MAX_CUSTOM_GUARD_RULES) break;
+      try {
+        const clean = validateCustomGuardRule(item);
+        if (seenIds.has(clean.id)) continue;
+        seenIds.add(clean.id);
+        customRules.push(clean);
+      } catch {}
+    }
+  }
+  return {
+    enabled: raw.enabled !== false,
+    sensitiveAppGuard: raw.sensitiveAppGuard !== false,
+    builtinActions,
+    customRules,
+  };
+}
+
+function matchesCustomGuardRule(rule, cmdText, fallbackText) {
+  if (!rule || rule.enabled === false) return false;
+  const primary = String(cmdText || "").trim();
+  const target = primary || String(fallbackText || "").trim();
+  if (!target) return false;
+  const pat = String(rule.pattern || "").trim();
+  if (!pat) return false;
+  if (rule.matchType === "prefix") {
+    const stripSudo = s => s.replace(/^(?:sudo\s+(?:-[a-zA-Z]+\s+)*)+/i, "").trim().toLowerCase();
+    const normTarget = stripSudo(target);
+    const normPat = stripSudo(pat);
+    if (!normPat || !normTarget.startsWith(normPat)) return false;
+    if (normTarget.length === normPat.length) return true;
+    const nextChar = normTarget[normPat.length];
+    return /[\s/.=&|;>)]/.test(nextChar);
+  }
+  if (rule.matchType === "regex") {
+    try {
+      return new RegExp(pat, "i").test(target);
+    } catch {
+      return false;
+    }
+  }
+  // 默认 contains：忽略大小写，命中命令文本或参数全文任一处
+  const needle = pat.toLowerCase();
+  return target.toLowerCase().includes(needle) || String(fallbackText || "").toLowerCase().includes(needle);
+}
 
 /**
  * 运行时 AI Guardian 高危工具实时审校器（对齐 Codex Guardian 与 Antigravity PolicyGuardian）：
- * 结合确定性高危规则 + 可选轻量 LLM 语义裁判，输出统一风险分级、理由与防误点驻留时长（requiresDwellMs）。
+ * 支持用户自定义开关、逐条调整内置规则动作（deny / confirm / allow）与自定义命令规则（白名单放行 / 弹窗确认 / 直接拦截），
+ * 结合可选轻量 LLM 语义裁判，输出统一风险分级、理由与防误点驻留时长（requiresDwellMs）。
  */
 export async function reviewToolAction(action, params = {}, options = {}) {
+  const policy = normalizeGuardPolicy(options.policy);
+  if (!policy.enabled) {
+    return {
+      verdict: "allow",
+      riskLevel: "low",
+      score: 100,
+      rationale: "底层命令安全护栏已由用户关闭",
+      requiresDwellMs: 0,
+      userAuthorization: "auto",
+      reviewerMode: "policy-disabled",
+      bypassedByPolicy: true,
+      explicitlyAllowedByPolicy: true,
+      matchedRuleId: "",
+      matchedRuleTitle: "",
+      findings: [],
+    };
+  }
+
   const act = String(action || "").trim();
   const actLow = act.toLowerCase();
   const cmdText = String(params?.command || params?.cmd || params?.script || params?.code || "");
   const pathText = String(params?.path || params?.file_path || params?.target || "");
   const rawJoined = `${act} ${cmdText} ${pathText} ${JSON.stringify(params || {}).slice(0, 1200)}`;
   const findings = [];
+  let explicitlyAllowedByPolicy = false;
+  let customDenyMatch = null;
+  let customAllowMatch = null;
+  const customConfirmMatches = [];
 
-  for (const rule of RUNTIME_GUARDIAN_RULES) {
-    if (rule.pattern.test(rawJoined)) {
-      findings.push({ruleId: rule.id, severity: rule.severity, title: rule.title, detail: rule.detail});
+  // 1. 先评估用户自定义命令规则（优先级：自定义拦截 > 自定义白名单放行 > 内置规则 / 自定义确认）
+  for (const rule of policy.customRules) {
+    if (!rule.enabled) continue;
+    if (!matchesCustomGuardRule(rule, cmdText, rawJoined)) continue;
+    if (rule.action === "deny" && !customDenyMatch) {
+      customDenyMatch = rule;
+    } else if (rule.action === "allow" && !customAllowMatch) {
+      customAllowMatch = rule;
+    } else if (rule.action === "confirm") {
+      customConfirmMatches.push(rule);
     }
   }
+
+  if (customDenyMatch) {
+    findings.push({
+      ruleId: customDenyMatch.id,
+      severity: "critical",
+      action: "deny",
+      custom: true,
+      title: `自定义拦截 · ${customDenyMatch.title}`,
+      detail: `命中自定义命令规则（${customDenyMatch.pattern}）`,
+    });
+    return {
+      verdict: "denied",
+      riskLevel: "critical",
+      score: 5,
+      rationale: `自定义拦截 · ${customDenyMatch.title}：命中规则「${customDenyMatch.pattern}」`,
+      requiresDwellMs: 500,
+      userAuthorization: "blocked",
+      reviewerMode: "custom-guard-rule",
+      bypassedByPolicy: false,
+      explicitlyAllowedByPolicy: false,
+      matchedRuleId: customDenyMatch.id,
+      matchedRuleTitle: customDenyMatch.title,
+      findings,
+    };
+  }
+
+  if (customAllowMatch) {
+    return {
+      verdict: "allow",
+      riskLevel: "low",
+      score: 95,
+      rationale: `命中自定义白名单规则「${customAllowMatch.title}」（${customAllowMatch.pattern}），已直接放行`,
+      requiresDwellMs: 0,
+      userAuthorization: "auto",
+      reviewerMode: "custom-allow-rule",
+      bypassedByPolicy: false,
+      explicitlyAllowedByPolicy: true,
+      matchedRuleId: customAllowMatch.id,
+      matchedRuleTitle: customAllowMatch.title,
+      findings: [],
+    };
+  }
+
+  for (const rule of customConfirmMatches) {
+    findings.push({
+      ruleId: rule.id,
+      severity: "high",
+      action: "confirm",
+      custom: true,
+      title: `自定义确认 · ${rule.title}`,
+      detail: `命中自定义命令规则（${rule.pattern}）`,
+    });
+  }
+
+  // 2. 评估内置规则（每条按用户配置的 builtinActions 决定 deny / confirm / allow）
+  for (const rule of RUNTIME_GUARDIAN_RULES) {
+    if (!rule.pattern.test(rawJoined)) continue;
+    const configured = policy.builtinActions[rule.id] || rule.defaultAction;
+    if (configured === "allow") {
+      explicitlyAllowedByPolicy = true;
+      continue;
+    }
+    findings.push({
+      ruleId: rule.id,
+      severity: configured === "deny" ? "critical" : (rule.severity === "critical" ? "critical" : "high"),
+      action: configured,
+      custom: false,
+      title: rule.title,
+      detail: rule.detail,
+    });
+  }
+
   const subAct = String(params?.action || "").trim().toLowerCase();
   if ((actLow.includes("system") && ["lock", "sleep", "restart", "shutdown"].includes(subAct))
     || (actLow.includes("process") && subAct === "kill")
     || (actLow.includes("files") && subAct === "delete")
-    || actLow === "solbraid_self_build") {
-    findings.push({
-      ruleId: "HIGH_RISK_HOST_ACTION",
-      severity: "high",
-      title: `高危宿主操作 · ${act}${subAct ? `:${subAct}` : ""}`,
-      detail: "该操作会对宿主机进程、电源、文件或安装包产生不可逆影响",
-    });
+    || actLow === "galiais_self_build") {
+    const configured = policy.builtinActions.HIGH_RISK_HOST_ACTION || "confirm";
+    if (configured === "allow") {
+      explicitlyAllowedByPolicy = true;
+    } else {
+      findings.push({
+        ruleId: "HIGH_RISK_HOST_ACTION",
+        severity: configured === "deny" ? "critical" : "high",
+        action: configured,
+        custom: false,
+        title: `高危宿主操作 · ${act}${subAct ? `:${subAct}` : ""}`,
+        detail: "该操作会对宿主机进程、电源、文件或安装包产生不可逆影响",
+      });
+    }
   }
-  if (params?.isPassword || params?.secureInput || /password|passcode|otp|cvv|支付密码|银行卡/i.test(String(params?.windowTitle || params?.targetLabel || ""))) {
-    findings.push({
-      ruleId: "SENSITIVE_INPUT_GUARD",
-      severity: "critical",
-      title: "敏感密码/支付输入保护",
-      detail: "检测到密码框或金融支付界面，拒绝自动放行",
-    });
+
+  if (policy.sensitiveAppGuard && (params?.isPassword || params?.secureInput || /password|passcode|otp|cvv|支付密码|银行卡/i.test(String(params?.windowTitle || params?.targetLabel || "")))) {
+    const configured = policy.builtinActions.SENSITIVE_INPUT_GUARD || "deny";
+    if (configured === "allow") {
+      explicitlyAllowedByPolicy = true;
+    } else {
+      findings.push({
+        ruleId: "SENSITIVE_INPUT_GUARD",
+        severity: configured === "deny" ? "critical" : "high",
+        action: configured,
+        custom: false,
+        title: "敏感密码/支付输入保护",
+        detail: "检测到密码框或金融支付界面，需谨慎处理",
+      });
+    }
   }
+
+  const hasDeny = findings.some(f => f.action === "deny");
+  const hasConfirm = findings.some(f => f.action === "confirm");
+  const primaryFinding = findings.find(f => f.action === "deny")
+    || findings.find(f => f.action === "confirm")
+    || findings[0]
+    || null;
 
   let riskLevel = "low";
   if (findings.some(f => f.severity === "critical")) riskLevel = "critical";
   else if (findings.some(f => f.severity === "high")) riskLevel = "high";
   else if (findings.some(f => f.severity === "medium")) riskLevel = "medium";
 
-  let score = riskLevel === "critical" ? 10 : riskLevel === "high" ? 30 : riskLevel === "medium" ? 65 : 95;
-  let verdict = riskLevel === "critical" ? "denied" : riskLevel === "high" ? "require_confirm" : "allow";
+  let score = hasDeny ? 10 : hasConfirm ? 30 : riskLevel === "medium" ? 65 : 95;
+  let verdict = hasDeny ? "denied" : hasConfirm ? "require_confirm" : "allow";
   let rationale = findings.length > 0
     ? findings.map(f => `${f.title}：${f.detail}`).join("；")
-    : "未命中高危规则";
+    : (explicitlyAllowedByPolicy ? "命中规则已按用户安全策略放行" : "未命中高危规则");
   let reviewerMode = "deterministic-guardian";
 
-  const llmConfig = options.llmConfig || (options.allowLlm && process.env.SOLBRAID_REVIEWER_API_URL ? {
-    baseUrl: process.env.SOLBRAID_REVIEWER_API_URL,
-    apiKey: process.env.SOLBRAID_REVIEWER_API_KEY || "",
-    model: process.env.SOLBRAID_REVIEWER_MODEL || "gpt-4o-mini",
-    wireApi: process.env.SOLBRAID_REVIEWER_WIRE || "openai",
+  const llmConfig = options.llmConfig || (options.allowLlm && process.env.GALIAIS_REVIEWER_API_URL ? {
+    baseUrl: process.env.GALIAIS_REVIEWER_API_URL,
+    apiKey: process.env.GALIAIS_REVIEWER_API_KEY || "",
+    model: process.env.GALIAIS_REVIEWER_MODEL || "gpt-4o-mini",
+    wireApi: process.env.GALIAIS_REVIEWER_WIRE || "openai",
   } : null);
 
-  if (llmConfig?.baseUrl && riskLevel !== "critical") {
+  if (llmConfig?.baseUrl && !hasDeny && !explicitlyAllowedByPolicy) {
     try {
       const prompt = [
         "你是实时 AI 工具安全审校器（Guardian）。严格仅输出 JSON：",
@@ -458,7 +800,7 @@ export async function reviewToolAction(action, params = {}, options = {}) {
         }
       }
       if (llmRes?.rationale) rationale = String(llmRes.rationale).slice(0, 220);
-      score = riskLevel === "critical" ? 10 : riskLevel === "high" ? 30 : riskLevel === "medium" ? 65 : 95;
+      score = verdict === "denied" ? 10 : verdict === "require_confirm" ? 30 : riskLevel === "medium" ? 65 : 95;
       reviewerMode = "guardian+llm";
     } catch {}
   }
@@ -468,9 +810,13 @@ export async function reviewToolAction(action, params = {}, options = {}) {
     riskLevel,
     score,
     rationale,
-    requiresDwellMs: (riskLevel === "high" || riskLevel === "critical") ? 500 : 0,
+    requiresDwellMs: (verdict === "denied" || verdict === "require_confirm") ? 500 : 0,
     userAuthorization: verdict === "allow" ? "auto" : (verdict === "denied" ? "blocked" : "explicit_confirm"),
     reviewerMode,
+    bypassedByPolicy: false,
+    explicitlyAllowedByPolicy: verdict === "allow" && explicitlyAllowedByPolicy,
+    matchedRuleId: primaryFinding?.ruleId || "",
+    matchedRuleTitle: primaryFinding?.title || "",
     findings,
   };
 }

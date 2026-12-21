@@ -229,10 +229,12 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
 
     LaunchedEffect(host.id, path) { read() }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = ::dismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(G.canvas)
         Column(
             modifier = Modifier
@@ -362,6 +364,7 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
                     )
                 }
             }
+        }
         }
     }
 

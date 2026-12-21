@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import vm from "node:vm";
 import {fileURLToPath} from "node:url";
-import {agyFailureMessage, agyToolDetails, toolInputObject, toolOutputText} from "../runtime/tool-details.mjs";
+import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolInputEchoTexts, toolOutputText, toolOutputTextWithoutEchoTexts, toolOutputTextWithoutInputEcho} from "../runtime/tool-details.mjs";
 import {normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff} from "../runtime/acp-driver.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "../runtime/plan-progress.mjs";
 
@@ -12,7 +12,7 @@ export async function testToolDetails() {
   const start = source.indexOf("function upsertTurnPlan(");
   const end = source.indexOf("\nfunction buildContextBridgedPrompt(", start);
   const record = vm.runInNewContext(source.slice(start, end) + "\nrecordTurnToolUpdate", {
-    path, toolInputObject, toolOutputText, normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff,
+    path, toolInputObject, toolInputEchoTexts, toolOutputText, toolOutputTextWithoutEchoTexts, derivedToolDiffBlocks, normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff,
     normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus, extractHubPlanTitle: () => "Plan",
   });
   const turn = {toolMap: new Map(), timelineOrder: []};
@@ -60,6 +60,147 @@ export async function testToolDetails() {
   });
   assert.equal(toolOutputText(null, [{type: "content", content: {type: "resource", resource: {uri: "file:///sample", text: "EMBEDDED_CONTENT"}}}]), "EMBEDDED_CONTENT");
   assert.equal(toolOutputText("same", [{type: "text", text: "same"}]), "same");
+  // OpenCode ACP sends only transport bookkeeping in rawOutput; the real
+  // output is in content blocks and must be the only text shown.
+  const openCodeContent = [{type: "content", content: {type: "text", text: "TOOL_STDOUT_OK\n"}}];
+  assert.equal(toolOutputText({metadata: {status: "completed", truncated: false, exit: 0}}, openCodeContent), "TOOL_STDOUT_OK\n");
+  assert.equal(toolOutputText({metadata: {matches: 2, truncated: false}}, [{type: "content", content: {type: "text", text: "Found 2 matches"}}]), "Found 2 matches");
+  assert.equal(toolOutputText({metadata: {truncated: true}}, [{type: "content", content: {type: "text", text: "Read file"}}]), "Read file");
+  assert.equal(toolOutputText('{"metadata":{"status":"completed"}}', openCodeContent), "TOOL_STDOUT_OK\n");
+  // A command that prints real JSON with a metadata field is content, not transport.
+  assert.equal(toolOutputText('{"metadata":{"owner":"app"},"value":42}'), '{"metadata":{"owner":"app"},"value":42}');
+  assert.equal(toolOutputText({metadata: {status: "completed"}, output: "real output"}), "real output");
+  assert.equal(toolOutputText({metadata: {status: "completed"}, stdout: "OUT", stderr: "ERR", exitCode: 0}), "OUT\nstderr:\nERR");
+
+  // Pi and OMP wrap the real output as {content, details}. Details are client
+  // bookkeeping; they must not turn every tool result into raw JSON.
+  const ompEnvelope = {
+    content: [{type: "text", text: "authheader.go\nbundled.go"}],
+    details: {wallTimeNoticeEmitted: false, timeoutSeconds: 300, wallTimeMs: 210, cwd: "/home/agent/workspace"},
+  };
+  const ompBlocks = [{type: "content", content: {type: "text", text: "authheader.go\nbundled.go"}}];
+  assert.equal(toolOutputText(ompEnvelope, ompBlocks), "authheader.go\nbundled.go");
+  assert.equal(toolOutputText(ompEnvelope), "authheader.go\nbundled.go");
+  assert.equal(toolOutputText(JSON.stringify(ompEnvelope)), "authheader.go\nbundled.go");
+  assert.equal(toolOutputText({content: [{type: "text", text: "Noted"}], details: {}, isError: true}), "Noted");
+  // Real JSON that merely shares these keys is output, not an envelope.
+  assert.equal(toolOutputText('{"content":"literal","details":{},"extra":1}'), '{"content":"literal","details":{},"extra":1}');
+  record(turn, "omp", {sessionUpdate: "tool_call", title: "grep", kind: "search", status: "in_progress", rawInput: {pattern: "auth"}}, 15);
+  record(turn, "omp", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: ompEnvelope, content: ompBlocks}, 16);
+  assert.equal(turn.toolMap.get("omp").result, "authheader.go\nbundled.go");
+
+  // OMP's eval ACP adapter sends the script as start content and repeats it
+  // on the completed update. The timeline already renders rawInput.code, so
+  // the echoed block must not become part of the result.
+  const ompEvalCode = "const files = await $`rg -l retry src`.text();\nreturn files;";
+  const ompEvalEnvelope = {
+    content: [{type: "text", text: "src/retry.ts\n"}],
+    details: {cells: [{language: "js", code: ompEvalCode}]},
+  };
+  const ompEvalEcho = {type: "content", content: {type: "text", text: `[js]\n${ompEvalCode}`}};
+  const ompEvalResult = {type: "content", content: {type: "text", text: "src/retry.ts\n"}};
+  assert.equal(toolOutputTextWithoutInputEcho(ompEvalEnvelope, [ompEvalEcho, ompEvalResult], {language: "js", code: ompEvalCode}), "src/retry.ts\n");
+  assert.equal(toolOutputTextWithoutInputEcho(ompEvalEnvelope, [ompEvalEcho, ompEvalResult], JSON.stringify({language: "js", code: ompEvalCode})), "src/retry.ts\n");
+  const titledEcho = {type: "content", content: {type: "text", text: `[js] Find retry\n${ompEvalCode}`}};
+  assert.equal(toolOutputTextWithoutInputEcho(ompEvalEnvelope, [titledEcho, ompEvalResult], {cells: [{language: "js", title: "Find retry", code: ompEvalCode}]}), "src/retry.ts\n");
+  // Multiple eval cells are joined into one start block by OMP.
+  const multiCellEcho = {type: "content", content: {type: "text", text: "[js]\nreturn 1\n[py]\nprint(2)"}};
+  assert.equal(toolOutputTextWithoutInputEcho(
+    {content: [{type: "text", text: "1\n2"}], details: {}},
+    [multiCellEcho, {type: "content", content: {type: "text", text: "1\n2"}}],
+    {cells: [{language: "js", code: "return 1"}, {language: "py", code: "print(2)"}]},
+  ), "1\n2");
+  record(turn, "omp-eval", {sessionUpdate: "tool_call", title: "eval", kind: "execute", status: "in_progress", rawInput: {language: "js", code: ompEvalCode}}, 23);
+  record(turn, "omp-eval", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: ompEvalEnvelope, content: [ompEvalEcho, ompEvalResult]}, 24);
+  assert.equal(turn.toolMap.get("omp-eval").result, "src/retry.ts\n");
+  // Adapters that only send result text keep it untouched.
+  const noEchoResult = {content: [{type: "text", text: "done"}], details: {}};
+  const noEchoBlock = {type: "content", content: {type: "text", text: "done"}};
+  assert.equal(toolOutputTextWithoutInputEcho(noEchoResult, [noEchoBlock], {language: "js", code: "return 1"}), "done");
+  // OMP truncates long start text with an ellipsis; the truncated echo is still dropped.
+  const longEvalCode = "x".repeat(5000);
+  const truncatedEcho = {type: "content", content: {type: "text", text: `${longEvalCode.slice(0, 3999)}…`}};
+  assert.equal(toolOutputTextWithoutInputEcho({content: [{type: "text", text: "ok"}], details: {}}, [truncatedEcho], {language: "js", code: longEvalCode}), "ok");
+  // Runtime input caching truncates input at 12k; long scripts must still drop
+  // the echoed start block through the cached echo text.
+  const archivedCode = "y".repeat(13_000);
+  const archivedEcho = {type: "content", content: {type: "text", text: `${`[js]\n${archivedCode}`.slice(0, 3999)}…`}};
+  record(turn, "omp-eval-long", {sessionUpdate: "tool_call", title: "eval", kind: "execute", status: "in_progress", rawInput: {language: "js", code: archivedCode}}, 25);
+  record(turn, "omp-eval-long", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: {content: [{type: "text", text: "ok"}], details: {}}, content: [archivedEcho, {type: "content", content: {type: "text", text: "ok"}}]}, 26);
+  assert.equal(turn.toolMap.get("omp-eval-long").result, "ok");
+  // Multi-cell eval uses the `cells` rawInput shape; the runtime still filters it.
+  record(turn, "omp-eval-cells", {sessionUpdate: "tool_call", title: "eval", kind: "execute", status: "in_progress", rawInput: {cells: [{language: "js", code: "return 1"}, {language: "py", code: "print(2)"}]}}, 27);
+  record(turn, "omp-eval-cells", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: {content: [{type: "text", text: "1\n2"}], details: {}}, content: [multiCellEcho, {type: "content", content: {type: "text", text: "1\n2"}}]}, 28);
+  assert.equal(turn.toolMap.get("omp-eval-cells").result, "1\n2");
+
+  // Pi native tools attach structuredContent next to content. The envelope must
+  // collapse to the model-visible text instead of the raw JSON payload.
+  const piBashEnvelope = {
+    content: [{type: "text", text: "---BRANCH---\n* main"}],
+    details: {truncated: false},
+    structuredContent: {output: "---BRANCH---\n* main", truncated: false, exit_code: 0, wall_time_seconds: 1.9},
+  };
+  assert.equal(toolOutputText(piBashEnvelope), "---BRANCH---\n* main");
+  assert.equal(toolOutputText(JSON.stringify(piBashEnvelope)), "---BRANCH---\n* main");
+  assert.equal(toolOutputText({content: [], structuredContent: {output: "FALLBACK_OUTPUT", exit_code: 0}}), "FALLBACK_OUTPUT");
+  assert.equal(toolOutputText({content: [], details: {}, structuredContent: "READ_TEXT"}), "READ_TEXT");
+  assert.equal(toolOutputText({content: [{type: "text", text: "OUT"}], details: {}, structuredContent: {output: "OUT"}, isError: true}), "OUT");
+  record(turn, "pi-structured", {sessionUpdate: "tool_call", title: "bash", kind: "execute", status: "in_progress", rawInput: {command: "git branch -vv"}}, 17);
+  record(turn, "pi-structured", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: piBashEnvelope}, 18);
+  assert.equal(turn.toolMap.get("pi-structured").result, "---BRANCH---\n* main");
+
+  // Pi's tool_execution_end omits args: the file path must come from the cached
+  // start input while the unified patch comes from result.details.
+  record(turn, "pi-edit", {sessionUpdate: "tool_call", title: "edit", kind: "edit", status: "in_progress",
+    rawInput: {path: "target.txt", edits: [{oldText: "old line", newText: "new line"}]}}, 19);
+  record(turn, "pi-edit", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: {
+    content: [{type: "text", text: "Successfully replaced 1 block(s) in target.txt."}],
+    details: {
+      diff: " 1 alpha\n-2 old line\n+2 new line\n 3 omega",
+      patch: "--- target.txt\n+++ target.txt\n@@ -1,3 +1,3 @@\n alpha\n-old line\n+new line\n omega\n",
+      firstChangedLine: 2,
+    },
+  }}, 20);
+  const piEdit = JSON.parse(JSON.stringify(turn.toolMap.get("pi-edit")));
+  assert.equal(piEdit.diffs.length, 1);
+  assert.equal(piEdit.diffs[0].path, "target.txt");
+  assert.ok(piEdit.diffs[0].diff.includes("-old line") && piEdit.diffs[0].diff.includes("+new line"));
+
+  // OMP edit details expose whole-file oldText/newText even when no content diff
+  // block is forwarded; the hub must still synthesize a compact diff.
+  record(turn, "omp-edit", {sessionUpdate: "tool_call", title: "edit: sample.kt", kind: "edit", status: "pending",
+    rawInput: {path: "sample.kt", old_string: "old", new_string: "new"}}, 21);
+  record(turn, "omp-edit", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: {details: {
+    path: "/workspace/sample.kt", op: "update", diff: " 1|old\n-1|old\n+1|new",
+    oldText: "old\n", newText: "new\n",
+  }}}, 22);
+  const ompEdit = JSON.parse(JSON.stringify(turn.toolMap.get("omp-edit")));
+  assert.equal(ompEdit.diffs.length, 1);
+  assert.equal(ompEdit.diffs[0].path, "/workspace/sample.kt");
+  assert.equal(ompEdit.diffs[0].kind, "update");
+  assert.ok(ompEdit.diffs[0].diff.includes("@@ -1,1 +1,1 @@"));
+  assert.ok(ompEdit.diffs[0].diff.includes("-old") && ompEdit.diffs[0].diff.includes("+new"));
+
+  // Legacy pi-acp 0.0.36 streams bash through ACP terminal metadata: the actual command
+  // arrives in `title`, output deltas in `_meta.terminal_output.data`, and the
+  // exit code in `_meta.terminal_exit`.
+  record(turn, "pi-bash", {sessionUpdate: "tool_call", title: "bash", kind: "execute", status: "in_progress",
+    content: [{type: "terminal", terminalId: "pi-bash"}],
+    _meta: {terminal_info: {terminal_id: "pi-bash", cwd: "/workspace"}}}, 11);
+  record(turn, "pi-bash", {sessionUpdate: "tool_call_update", title: "printf HELLO", kind: "execute", status: "pending"}, 12);
+  record(turn, "pi-bash", {sessionUpdate: "tool_call_update", status: "in_progress",
+    _meta: {terminal_output: {terminal_id: "pi-bash", data: "HEL"}}}, 13);
+  record(turn, "pi-bash", {sessionUpdate: "tool_call_update", status: "in_progress",
+    _meta: {terminal_output: {terminal_id: "pi-bash", data: "LO\n"}}}, 14);
+  record(turn, "pi-bash", {sessionUpdate: "tool_call_update", status: "completed",
+    _meta: {terminal_exit: {terminal_id: "pi-bash", exit_code: 0, signal: null}}}, 15);
+  const piBash = JSON.parse(JSON.stringify(turn.toolMap.get("pi-bash")));
+  assert.equal(piBash.command, "printf HELLO");
+  assert.equal(piBash.cwd, "/workspace");
+  assert.equal(piBash.result, "HELLO\n");
+  assert.equal(piBash.exitCode, 0);
+  assert.equal(piBash.status, "completed");
+  assert.equal(toolOutputText(null, [{type: "terminal", terminalId: "pi-bash"}]), "");
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

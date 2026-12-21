@@ -1,226 +1,23 @@
 package com.galiais.agent.ui
 
 import android.graphics.Paint
-import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.os.Build
-import androidx.annotation.RequiresApi
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.CompositingStrategy as LayerCompositingStrategy
-import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.rememberGraphicsLayer
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
-
-/** 输入区的两遍高斯模糊从上向下增强。用 float 累加采样，避免半精度溢出产生色带。 */
-internal object ProgressiveBlurShaders {
-    // Pass 1：水平方向双线性成对高斯模糊（借鉴 Haze 2.0：相邻奇偶采样合并权重，纹理读取次数减半同时获得 17-tap 等效柔顺度）
-    const val HORIZONTAL_AGSL = """
-uniform shader content;
-uniform float2 size;
-uniform float maxRadius;
-
-float gaussian(float x, float sigma) {
-    return exp(-(x * x) / (2.0 * sigma * sigma));
-}
-
-half4 main(float2 coord) {
-    float h = max(size.y, 1.0);
-    float t = clamp(coord.y / h, 0.0, 1.0);
-    float ramp = t * t * (3.0 - 2.0 * t);
-    float r = maxRadius * ramp;
-    if (r < 0.35) {
-        return content.eval(coord);
-    }
-    float maxX = max(size.x - 1.0, 0.0);
-    float sigma = max(r * 0.5, 1.0);
-    float4 acc = float4(content.eval(coord));
-    float wSum = 1.0;
-    float stepPx = max(r / 8.0, 1.0);
-    for (int p = 0; p < 4; p++) {
-        float i = float(p) * 2.0 + 1.0;
-        float wL = gaussian(i * stepPx, sigma);
-        float wH = gaussian((i + 1.0) * stepPx, sigma);
-        float w = wL + wH;
-        float off = (i + wH / max(w, 0.0001)) * stepPx;
-        acc += float4(content.eval(float2(clamp(coord.x - off, 0.0, maxX), coord.y))) * w;
-        acc += float4(content.eval(float2(clamp(coord.x + off, 0.0, maxX), coord.y))) * w;
-        wSum += 2.0 * w;
-    }
-    return half4(acc / max(wSum, 0.0001));
-}
-"""
-
-    // Pass 2：垂直方向双线性成对高斯模糊 + 极细磨砂胶片噪点 + 预乘画布底色柔和融合
-    const val VERTICAL_TINT_AGSL = """
-uniform shader content;
-uniform float2 size;
-uniform float maxRadius;
-uniform float4 tintColor;
-uniform float tintStrength;
-uniform float grainStrength;
-
-float gaussian(float x, float sigma) {
-    return exp(-(x * x) / (2.0 * sigma * sigma));
-}
-
-half4 main(float2 coord) {
-    float h = max(size.y, 1.0);
-    float t = clamp(coord.y / h, 0.0, 1.0);
-    float ramp = t * t * (3.0 - 2.0 * t);
-    float r = maxRadius * ramp;
-    float maxY = max(size.y - 1.0, 0.0);
-    float4 blurred;
-    if (r < 0.35) {
-        blurred = float4(content.eval(coord));
-    } else {
-        float sigma = max(r * 0.5, 1.0);
-        float4 acc = float4(content.eval(coord));
-        float wSum = 1.0;
-        float stepPx = max(r / 8.0, 1.0);
-        for (int p = 0; p < 4; p++) {
-            float i = float(p) * 2.0 + 1.0;
-            float wL = gaussian(i * stepPx, sigma);
-            float wH = gaussian((i + 1.0) * stepPx, sigma);
-            float w = wL + wH;
-            float off = (i + wH / max(w, 0.0001)) * stepPx;
-            acc += float4(content.eval(float2(coord.x, clamp(coord.y - off, 0.0, maxY)))) * w;
-            acc += float4(content.eval(float2(coord.x, clamp(coord.y + off, 0.0, maxY)))) * w;
-            wSum += 2.0 * w;
-        }
-        blurred = acc / max(wSum, 0.0001);
-    }
-    float grain = (fract(sin(dot(coord, float2(12.9898, 78.233))) * 43758.5453) - 0.5) * grainStrength * ramp;
-    float tintMix = clamp(tintStrength * ramp, 0.0, 0.96);
-    // captureLayer 空白区域为透明 (0,0,0,0)；先将预乘模糊结果正确合成到画布底色上，避免浅色主题出现深灰脏带
-    float3 composited = blurred.rgb + tintColor.rgb * (1.0 - clamp(blurred.a, 0.0, 1.0));
-    float3 rgb = mix(composited, tintColor.rgb, tintMix) + float3(grain);
-    float alpha = smoothstep(0.0, 0.28, ramp);
-    return half4(clamp(rgb, 0.0, 1.0) * alpha, alpha);
-}
-"""
-
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    fun buildProgressiveBlurEffect(
-        widthPx: Float,
-        heightPx: Float,
-        maxRadiusPx: Float,
-        tint: Color,
-        tintStrength: Float,
-        grainStrength: Float,
-    ): androidx.compose.ui.graphics.RenderEffect? {
-        if (widthPx < 2f || heightPx < 2f) return null
-        return runCatching {
-            val hShader = RuntimeShader(HORIZONTAL_AGSL).apply {
-                setFloatUniform("size", widthPx, heightPx)
-                setFloatUniform("maxRadius", maxRadiusPx)
-            }
-            val vShader = RuntimeShader(VERTICAL_TINT_AGSL).apply {
-                setFloatUniform("size", widthPx, heightPx)
-                setFloatUniform("maxRadius", maxRadiusPx)
-                setFloatUniform("tintColor", tint.red, tint.green, tint.blue, tint.alpha)
-                setFloatUniform("tintStrength", tintStrength)
-                setFloatUniform("grainStrength", grainStrength)
-            }
-            val hEffect = RenderEffect.createRuntimeShaderEffect(hShader, "content")
-            val vEffect = RenderEffect.createRuntimeShaderEffect(vShader, "content")
-            RenderEffect.createChainEffect(vEffect, hEffect).asComposeRenderEffect()
-        }.getOrNull()
-    }
-}
-
-/** 只在悬浮输入区后方绘制列表底部的内容。 */
-@Composable
-internal fun ChatComposerGlassOverlay(
-    captureLayer: GraphicsLayer,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    val tintColor = G.canvas
-    if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        val fallbackBrush = remember(tintColor) {
-            Brush.verticalGradient(
-                0.0f to Color.Transparent,
-                0.45f to tintColor.copy(alpha = 0.62f),
-                1.0f to tintColor.copy(alpha = 0.94f),
-            )
-        }
-        Spacer(modifier.background(fallbackBrush))
-        return
-    }
-
-    val maxRadiusPx = with(LocalDensity.current) { 16.dp.toPx() }
-    val tintStrength = if (G.dark) 0.74f else 0.80f
-    val grainStrength = if (G.dark) 0.022f else 0.014f
-    val effectCache = remember {
-        object {
-            var w = -1f
-            var h = -1f
-            var r = -1f
-            var tint = Color.Unspecified
-            var ts = -1f
-            var gs = -1f
-            var effect: androidx.compose.ui.graphics.RenderEffect? = null
-        }
-    }
-    Box(
-        modifier = modifier
-            .clipToBounds()
-            .graphicsLayer {
-                if (effectCache.w != size.width ||
-                    effectCache.h != size.height ||
-                    effectCache.r != maxRadiusPx ||
-                    effectCache.tint != tintColor ||
-                    effectCache.ts != tintStrength ||
-                    effectCache.gs != grainStrength
-                ) {
-                    effectCache.w = size.width
-                    effectCache.h = size.height
-                    effectCache.r = maxRadiusPx
-                    effectCache.tint = tintColor
-                    effectCache.ts = tintStrength
-                    effectCache.gs = grainStrength
-                    effectCache.effect = ProgressiveBlurShaders.buildProgressiveBlurEffect(
-                        widthPx = size.width,
-                        heightPx = size.height,
-                        maxRadiusPx = maxRadiusPx,
-                        tint = tintColor,
-                        tintStrength = tintStrength,
-                        grainStrength = grainStrength,
-                    )
-                }
-                renderEffect = effectCache.effect
-            }
-            .drawWithContent {
-                val layerSize = captureLayer.size
-                if (layerSize.width > 0 && layerSize.height > 0) {
-                    val dy = -(layerSize.height - size.height).coerceAtLeast(0f)
-                    translate(left = 0f, top = dy) {
-                        drawLayer(captureLayer)
-                    }
-                }
-            },
-    )
-}
 
 /**
  * 解析高斯 SDF 外阴影引擎（借鉴 ChatGPT `Lj370` AGSL 方案）：

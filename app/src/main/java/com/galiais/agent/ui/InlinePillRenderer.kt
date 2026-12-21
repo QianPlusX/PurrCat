@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
 
-internal const val INLINE_PILL_TAG = "solbraid_inline_pill"
+internal const val INLINE_PILL_TAG = "galiais_inline_pill"
 internal const val INLINE_PILL_CODE = "code"
 internal const val INLINE_PILL_KBD = "kbd"
 internal const val INLINE_PILL_MATH = "math"

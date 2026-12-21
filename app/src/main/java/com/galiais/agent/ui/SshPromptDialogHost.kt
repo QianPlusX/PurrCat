@@ -165,23 +165,25 @@ fun QuickConnectSshDialog(
                     selected = authType,
                     onSelect = { authType = it },
                 )
-                if (authType == "key" && availableKeys.isNotEmpty()) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        availableKeys.forEach { k ->
-                            SelectableChip(text = k.name, selected = keyName == k.name, onClick = { keyName = k.name })
+                AnimatedTabContent(authType, Modifier.fillMaxWidth(), tabOrder = listOf("key", "password"), label = "quickSshAuth") { method ->
+                    if (method == "key" && availableKeys.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            availableKeys.forEach { k ->
+                                SelectableChip(text = k.name, selected = keyName == k.name, onClick = { keyName = k.name })
+                            }
                         }
+                    } else if (method == "password") {
+                        GaliaisTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("密码，留空时连接后输入") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
-                } else if (authType == "password") {
-                    GaliaisTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("密码，留空时连接后输入") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        shape = D.fieldShape,
-                        colors = galiaisTextFieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable { saveToBook = !saveToBook },

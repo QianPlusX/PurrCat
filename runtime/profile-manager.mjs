@@ -1,17 +1,27 @@
+import {legacyName, currentProfilePath} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import toml from "./vendor-smol-toml.cjs";
 import {persistSessionImages, readSessionImage, sessionImagePath, profileSessionDirectory} from "./session-images.mjs";
 import {randomUUID} from "node:crypto";
+import {resolveSafeHomePath} from "./safe-file-io.mjs";
 
-const BASE_IDS = new Set(["codex", "claude", "antigravity", "pi"]);
+const BASE_IDS = new Set(["codex", "claude", "antigravity", "pi", "opencode2", "omp"]);
+const PREFIXES = {codex: "cx_", claude: "cc_", antigravity: "ag_", pi: "pi_", opencode2: "oc_", omp: "omp_"};
+const IMAGE_PLACEHOLDER = new RegExp(String.raw`\[\[(?:galiais|${legacyName})-image:[^\]]+\]\]|\[(?:图片|Image #\d+)\]`, "gi");
+const CLONE_ID = /^(cx|cc|cl|ag|pi|oc|omp)_[a-z0-9_-]{1,29}$/;
+export function checkProfileEngine(profile, base) {
+  if (!BASE_IDS.has(base) || (profile.isBase ? profile.id !== base :
+      !CLONE_ID.test(profile.id) || !(profile.id.startsWith(PREFIXES[base]) || base === "claude" && profile.id.startsWith("cl_")))) throw new Error("分身与基础引擎不匹配");
+}
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 
 /**
  * 克隆 Agent 分身隔离管理与策略 1 跨环境会话复制引擎。
- * 物理隔离目录：/opt/solbraid-profiles/<profileId>（映射到 Android filesDir/ap/<profileId>），
+ * 物理隔离目录：/opt/galiais-profiles/<profileId>（映射到 Android filesDir/ap/<profileId>），
  * 严禁反向写入默认基准三 Agent（codex / claude / antigravity）的任何配置文件或会话。
  */
-export function resolveProfilePaths(profileId, {baseHome = process.env.HOME || "/home/agent", profilesRoot = process.env.SOLBRAID_PROFILES_ROOT || "/opt/solbraid-profiles"} = {}) {
+export function resolveProfilePaths(profileId, {baseHome = process.env.HOME || "/home/agent", profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles"} = {}) {
   const id = String(profileId || "").trim().toLowerCase();
   if (!id || BASE_IDS.has(id)) {
     return {
@@ -24,6 +34,8 @@ export function resolveProfilePaths(profileId, {baseHome = process.env.HOME || "
       claudeJsonFile: path.join(baseHome, ".claude.json"),
       geminiDir: path.join(baseHome, ".gemini"),
       piAgentDir: path.join(baseHome, ".pi", "agent"),
+      openCodeConfigDir: path.join(baseHome, ".config", "opencode"),
+      ompAgentDir: path.join(baseHome, ".omp", "agent"),
       xdgConfigHome: path.join(baseHome, ".config"),
       extensionsDir: path.join(baseHome, ".galiais", "extensions"),
       sessionsDir: path.join(baseHome, ".galiais", "agent-sessions"),
@@ -41,6 +53,8 @@ export function resolveProfilePaths(profileId, {baseHome = process.env.HOME || "
     claudeJsonFile: path.join(root, "claude", ".claude.json"),
     geminiDir: path.join(root, "gemini"),
     piAgentDir: path.join(root, "pi"),
+    openCodeConfigDir: path.join(root, "xdg-config", "opencode"),
+    ompAgentDir: path.join(root, "home", ".omp", "agent"),
     xdgConfigHome: path.join(root, "xdg-config"),
     extensionsDir: path.join(root, "extensions"),
     sessionsDir: path.join(root, "sessions"),
@@ -51,8 +65,8 @@ export function buildProfileEnv(baseEngineId, profileId, extraEnv = {}, opts = {
   const paths = resolveProfilePaths(profileId, opts);
   const env = {...extraEnv};
   if (paths.isBase) return env;
-  env.SOLBRAID_PROFILE_ID = paths.id;
-  env.SOLBRAID_PROFILE_ROOT = paths.root;
+  env.GALIAIS_PROFILE_ID = paths.id;
+  env.GALIAIS_PROFILE_ROOT = paths.root;
   if (baseEngineId === "codex") {
     env.CODEX_HOME = paths.codexHome;
     env.HOME = paths.home;
@@ -61,6 +75,14 @@ export function buildProfileEnv(baseEngineId, profileId, extraEnv = {}, opts = {
   } else if (baseEngineId === "pi") {
     env.PI_CODING_AGENT_DIR = paths.piAgentDir;
     env.HOME = paths.home;
+  } else if (baseEngineId === "opencode2") {
+    env.XDG_CONFIG_HOME = paths.xdgConfigHome;
+    env.XDG_DATA_HOME = path.join(paths.home, ".local", "share");
+    env.HOME = paths.home;
+  } else if (baseEngineId === "omp") {
+    env.HOME = paths.home;
+    env.PI_CONFIG_DIR = path.join(paths.home, ".omp");
+    env.XDG_CONFIG_HOME = paths.xdgConfigHome;
   } else {
     env.XDG_CONFIG_HOME = paths.xdgConfigHome;
     env.HOME = paths.home;
@@ -68,19 +90,38 @@ export function buildProfileEnv(baseEngineId, profileId, extraEnv = {}, opts = {
   return env;
 }
 
-async function copyEntryDereference(src, dst) {
-  let st;
-  try { st = await fs.stat(src); } catch { return false; }
-  if (st.isDirectory()) {
-    await fs.mkdir(dst, {recursive: true});
-    const entries = await fs.readdir(src, {withFileTypes: true});
-    for (const ent of entries) {
-      await copyEntryDereference(path.join(src, ent.name), path.join(dst, ent.name));
-    }
-    return true;
+async function optionalStat(file) {
+  try { return await fs.lstat(file); }
+  catch (err) { if (err.code !== "ENOENT") throw err; }
+}
+
+async function checkPlainPath(root, file) {
+  if (await fs.realpath(root) !== root ||
+      await resolveSafeHomePath(file, {allowedRoot:root, allowMissing:true}) !== file) {
+    throw new Error("分身路径包含符号链接");
   }
-  await fs.mkdir(path.dirname(dst), {recursive: true});
-  await fs.copyFile(src, dst);
+}
+
+async function copyEntryDereference(src, dst, extensionsDir) {
+  const st = await optionalStat(src);
+  if (!st) return false;
+  if (st.isSymbolicLink() && extensionsDir && ["galiais-", legacyName + "-"].some(prefix => path.basename(src).startsWith(prefix))
+      && path.basename(path.dirname(src)) === "skills") {
+    const target = await fs.realpath(src);
+    if (["skills", "plugins", "builtin-skills"].some(dir => target.startsWith(path.join(extensionsDir, dir) + path.sep))) {
+      return copyEntryDereference(target, dst);
+    }
+  }
+  if (st.isDirectory()) {
+    await fs.mkdir(dst, {recursive:true, mode:0o700});
+    for (const name of await fs.readdir(src)) {
+      await copyEntryDereference(path.join(src, name), path.join(dst, name), extensionsDir);
+    }
+  } else {
+    if (!st.isFile()) throw new Error("复制内容包含未托管的链接或特殊文件");
+    await fs.mkdir(path.dirname(dst), {recursive:true, mode:0o700});
+    await fs.copyFile(src, dst, fs.constants.COPYFILE_EXCL);
+  }
   return true;
 }
 
@@ -89,6 +130,8 @@ export async function ensureProfileLayout(profileId, opts = {}) {
   if (p.isBase) return p;
   for (const dir of [
     p.root, p.home, p.codexHome, p.claudeConfigDir, p.geminiDir, p.piAgentDir,
+    p.openCodeConfigDir, p.ompAgentDir,
+    path.join(p.home, ".local", "share", "opencode"),
     path.join(p.geminiDir, "antigravity-cli"),
     path.join(p.geminiDir, "config"),
     p.xdgConfigHome, p.extensionsDir, p.sessionsDir,
@@ -102,8 +145,8 @@ export async function ensureProfileLayout(profileId, opts = {}) {
     await fs.lstat(homeGeminiLink);
   } catch (err) {
     if (err?.code === "ENOENT") {
-      await fs.symlink(p.geminiDir, homeGeminiLink).catch(() => {});
-    }
+      await fs.symlink(p.geminiDir, homeGeminiLink);
+    } else throw err;
   }
   return p;
 }
@@ -115,14 +158,23 @@ export async function cloneAgentProfile({
   sourceProfileId = baseEngineId,
   options = {},
   baseHome = process.env.HOME || "/home/agent",
-  profilesRoot = process.env.SOLBRAID_PROFILES_ROOT || "/opt/solbraid-profiles",
+  profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles",
 }) {
   const base = String(baseEngineId || "").toLowerCase();
   if (!BASE_IDS.has(base)) throw new Error(`不支持的基础引擎: ${baseEngineId}`);
   const dst = resolveProfilePaths(profileId, {baseHome, profilesRoot});
   if (dst.isBase) throw new Error("禁止覆盖默认基准三 Agent");
   const src = resolveProfilePaths(sourceProfileId || base, {baseHome, profilesRoot});
+  checkProfileEngine(dst, base);
+  checkProfileEngine(src, base);
+  if (!src.isBase) {
+    const meta = path.join(src.root, "profile.meta.json");
+    await checkPlainPath(src.root, meta);
+    const record = JSON.parse(await fs.readFile(meta, "utf8"));
+    if (record.id !== src.id || record.baseEngineId !== base) throw new Error("来源分身信息不匹配");
+  }
   await fs.mkdir(profilesRoot, {recursive: true, mode: 0o700});
+  if (await fs.realpath(profilesRoot) !== profilesRoot) throw new Error("分身存储路径无效");
   // Only a caller that created the directory may roll it back.
   await fs.mkdir(dst.root, {mode: 0o700});
   try {
@@ -135,77 +187,131 @@ export async function cloneAgentProfile({
 }
 
 async function populateProfile(base, dst, src, options) {
-  const copyConfig = options.copyConfig !== false;
-  const copyExtensions = options.copyExtensions !== false;
-  const copyAuth = Boolean(options.copyAuth);
+  const config = options.copyConfig !== false;
+  const extensions = options.copyExtensions !== false;
+  const auth = options.copyAuth === true;
+  const prompt = options.copySystemPrompt === undefined ? config : options.copySystemPrompt === true;
+  const env = options.copyEnvVars === undefined ? config : options.copyEnvVars === true;
+  const routing = options.copyProviderRouting === undefined ? config : options.copyProviderRouting === true;
   const copied = [];
-
+  const dirs = {
+    codex: "codexHome",
+    claude: "claudeConfigDir",
+    pi: "piAgentDir",
+    opencode2: "openCodeConfigDir",
+    omp: "ompAgentDir",
+    antigravity: "geminiDir",
+  };
+  const copy = async (files, dir = dirs[base]) => {
+    for (const f of files) {
+      const file = path.join(src[dir], f);
+      await checkPlainPath(src.root, file);
+      if (await copyEntryDereference(file, path.join(dst[dir], f), src.extensionsDir)) copied.push(f);
+    }
+  };
+  const select = async (fileName, special = false) => {
+    const from = special ? src.claudeJsonFile : path.join(src[dirs[base]], fileName);
+    const to = special ? dst.claudeJsonFile : path.join(dst[dirs[base]], fileName);
+    await checkPlainPath(src.root, from);
+    const st = await optionalStat(from);
+    if (!st) return;
+    if (!st.isFile()) throw new Error("来源配置文件无效");
+    const raw = await fs.readFile(from, "utf8");
+    const isToml = fileName.endsWith(".toml");
+    const data = isToml ? toml.parse(raw) : JSON.parse(raw);
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("配置格式无效");
+    let changed = false;
+    const allow = key => {
+      if (key === "mcpServers" || key === "mcp_servers") return extensions;
+      if (base === "pi" && fileName === "models.json" && key === "providers") return routing;
+      if (special) return auth && ["oauthAccount","primaryApiKey","userID","hasCompletedOnboarding"].includes(key);
+      if (["hooks","plugins","enabledPlugins","extraKnownMarketplaces","skills","packages","extensions","agents","prompts","themes"].includes(key)) return extensions;
+      if (["env","shell_environment_policy"].includes(key)) return env;
+      if (["developer_instructions","instructions","model_instructions_file","systemPrompt","notify_instructions"].includes(key)) return prompt;
+      if (["model","model_provider","model_providers","model_reasoning_effort","defaultProvider","defaultModel","defaultThinkingLevel"].includes(key)) return routing;
+      return config;
+    };
+    for (const k of Object.keys(data)) {
+      if (!allow(k)) { delete data[k]; changed = true; }
+    }
+    const strip = obj => {
+      if (!obj || typeof obj !== "object") return;
+      for (const [key, value] of Object.entries(obj)) {
+        if ((!auth && /^(api_?key|access_?token|refresh_?token|bearer_?token|experimental_bearer_token|authorization|x-api-key|.*_(api_key|auth_token))$/i.test(key)) ||
+            (!env && key === "env")) {
+          delete obj[key];
+          changed = true;
+        } else strip(value);
+      }
+    };
+    strip(data);
+    if ((changed || special) && !Object.keys(data).length) return;
+    const body = !changed ? raw : isToml ? toml.stringify(data) : JSON.stringify(data, null, 2) + "\n";
+    await fs.writeFile(to, body, {mode:0o600, flag:"wx"});
+    copied.push(fileName);
+  };
+  if (config || extensions || prompt || env || routing) {
+    if (base === "codex") await select("config.toml");
+    else if (base === "opencode2") {
+      await select("opencode.json").catch(() => {});
+      if (config) await copy(["opencode.jsonc"]);
+    } else if (base === "omp") {
+      if (config) await copy(["config.yml", "settings.json"]);
+      if (routing) await copy(["models.yml"]);
+    } else {
+      await select("settings.json");
+      if (base === "antigravity") await select("antigravity-cli/settings.json");
+    }
+  }
   if (base === "codex") {
-    if (copyConfig) {
-      for (const f of ["config.toml", "AGENTS.md"]) {
-        if (await copyEntryDereference(path.join(src.codexHome, f), path.join(dst.codexHome, f))) copied.push(f);
-      }
-      if (await copyEntryDereference(path.join(src.codexHome, "rules"), path.join(dst.codexHome, "rules"))) copied.push("rules/");
+    if (prompt) await copy(["AGENTS.md", "AGENTS.override.md"]);
+    if (extensions) {
+      await copy(["rules", "skills", "agents", "prompts", "hooks.json"]);
+      await copy([".agents/skills"], "home");
     }
-    if (copyExtensions) {
-      for (const d of ["skills", "agents", "prompts"]) {
-        if (await copyEntryDereference(path.join(src.codexHome, d), path.join(dst.codexHome, d))) copied.push(`${d}/`);
-      }
-      if (await copyEntryDereference(path.join(src.codexHome, "hooks.json"), path.join(dst.codexHome, "hooks.json"))) copied.push("hooks.json");
-      if (await copyEntryDereference(path.join(src.home, ".agents", "skills"), path.join(dst.home, ".agents", "skills"))) copied.push(".agents/skills/");
-    }
-    if (copyAuth) {
-      if (await copyEntryDereference(path.join(src.codexHome, "auth.json"), path.join(dst.codexHome, "auth.json"))) copied.push("auth.json");
-    }
+    if (auth) await copy(["auth.json"]);
   } else if (base === "claude") {
-    if (copyConfig) {
-      for (const f of ["settings.json", "CLAUDE.md"]) {
-        if (await copyEntryDereference(path.join(src.claudeConfigDir, f), path.join(dst.claudeConfigDir, f))) copied.push(f);
-      }
-      if (await copyEntryDereference(path.join(src.claudeConfigDir, "rules"), path.join(dst.claudeConfigDir, "rules"))) copied.push("rules/");
-    }
-    if (copyExtensions) {
-      for (const d of ["skills", "agents", "commands", "hooks"]) {
-        if (await copyEntryDereference(path.join(src.claudeConfigDir, d), path.join(dst.claudeConfigDir, d))) copied.push(`${d}/`);
-      }
-    }
-    if (copyAuth) {
-      if (await copyEntryDereference(path.join(src.claudeConfigDir, ".credentials.json"), path.join(dst.claudeConfigDir, ".credentials.json"))) copied.push(".credentials.json");
-      if (await copyEntryDereference(src.claudeJsonFile, dst.claudeJsonFile)) copied.push(".claude.json");
-    }
+    if (prompt) await copy(["CLAUDE.md"]);
+    if (extensions) await copy(["rules","skills","agents","commands","hooks"]);
+    if (auth) await copy([".credentials.json"]);
+    if (auth || extensions) await select(".claude.json", true);
   } else if (base === "pi") {
-    if (copyConfig) {
-      for (const f of ["settings.json", "models.json", "mcp.json", "keybindings.json", "AGENTS.md", "AGENTS.override.md", "SYSTEM.md", "APPEND_SYSTEM.md"]) {
-        if (await copyEntryDereference(path.join(src.piAgentDir, f), path.join(dst.piAgentDir, f))) copied.push(f);
-      }
+    if (prompt) await copy(["AGENTS.md","AGENTS.override.md","SYSTEM.md","APPEND_SYSTEM.md"]);
+    if (config) await copy(["keybindings.json"]);
+    if (routing) await select("models.json");
+    if (extensions) {
+      await select("mcp.json");
+      await copy(["extensions","skills","prompts","themes"]);
+      await copy([".agents/skills"], "home");
     }
-    if (copyExtensions) {
-      for (const d of ["extensions", "skills", "prompts", "themes"]) {
-        if (await copyEntryDereference(path.join(src.piAgentDir, d), path.join(dst.piAgentDir, d))) copied.push(`${d}/`);
-      }
+    if (auth) await copy(["auth.json"]);
+  } else if (base === "opencode2") {
+    if (prompt) await copy(["AGENTS.md"]);
+    if (extensions) {
+      await copy(["skills", "agents", "commands", "plugins", "themes"]);
+      await copy([".agents/skills"], "home");
     }
-    if (copyAuth) {
-      if (await copyEntryDereference(path.join(src.piAgentDir, "auth.json"), path.join(dst.piAgentDir, "auth.json"))) copied.push("auth.json");
+    if (auth) {
+      await copy([".local/share/opencode/opencode.db", ".local/share/opencode/auth.json"], "home");
     }
+  } else if (base === "omp") {
+    if (prompt) await copy(["AGENTS.md", "SYSTEM.md"]);
+    if (extensions) {
+      await select("mcp.json").catch(() => {});
+      await copy(["extensions", "hooks", "skills", "agents", "commands", "prompts", "themes"]);
+      await copy([".agents/skills"], "home");
+    }
+    if (auth) await copy(["agent.db"]);
   } else {
-    if (copyConfig) {
-      for (const rel of ["antigravity-cli/settings.json", "config/mcp_config.json", "config/GEMINI.md", "settings.json", "GEMINI.md"]) {
-        if (await copyEntryDereference(path.join(src.geminiDir, rel), path.join(dst.geminiDir, rel))) copied.push(rel);
-      }
+    if (prompt) await copy(["config/GEMINI.md","GEMINI.md"]);
+    if (extensions) {
+      await select("config/mcp_config.json");
+      await copy(["config/skills","antigravity/skills","antigravity-cli/agents","agents","commands","skills"]);
+      await copy([".agents/rules",".agents/workflows",".agents/skills",".agents/agents",".agents/hooks.json"], "home");
     }
-    if (copyExtensions) {
-      for (const rel of ["antigravity/skills", "antigravity-cli/agents", "agents", "commands", "skills"]) {
-        if (await copyEntryDereference(path.join(src.geminiDir, rel), path.join(dst.geminiDir, rel))) copied.push(rel);
-      }
-      for (const rel of ["rules", "workflows", "skills", "agents", "hooks.json"]) {
-        if (await copyEntryDereference(path.join(src.home, ".agents", rel), path.join(dst.home, ".agents", rel))) copied.push(`.agents/${rel}`);
-      }
-    }
-    if (copyAuth) {
-      for (const rel of ["antigravity-cli/antigravity-oauth-token", "jetski-standalone-oauth-token", "antigravity/oauth_creds.json", "oauth_creds.json"]) {
-        if (await copyEntryDereference(path.join(src.geminiDir, rel), path.join(dst.geminiDir, rel))) copied.push(rel);
-      }
-      if (await copyEntryDereference(path.join(src.xdgConfigHome, "antigravity"), path.join(dst.xdgConfigHome, "antigravity"))) copied.push("xdg/antigravity/");
+    if (auth) {
+      await copy(["antigravity-cli/antigravity-oauth-token","jetski-standalone-oauth-token","antigravity/oauth_creds.json","oauth_creds.json"]);
+      await copy(["antigravity"], "xdgConfigHome");
     }
   }
 
@@ -216,10 +322,11 @@ async function populateProfile(base, dst, src, options) {
 }
 
 /** 彻底删除克隆分身全部目录与数据（严禁删除默认三 Agent）。 */
-export async function deleteAgentProfile({profileId, profilesRoot = process.env.SOLBRAID_PROFILES_ROOT || "/opt/solbraid-profiles"}) {
+export async function deleteAgentProfile({profileId, profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles"}) {
   const id = String(profileId || "").trim().toLowerCase();
-  if (!id || BASE_IDS.has(id) || !SAFE_ID_RE.test(id)) throw new Error(`拒绝删除受保护或非法分身: ${profileId}`);
+  if (!CLONE_ID.test(id) || profileId !== id) throw new Error(`拒绝删除受保护或非法分身: ${profileId}`);
   const target = path.join(profilesRoot, id);
+  if (await optionalStat(profilesRoot) && await fs.realpath(profilesRoot) !== profilesRoot) throw new Error("分身存储路径无效");
   await fs.rm(target, {recursive: true, force: true});
   return {ok: true, profileId: id, deleted: target};
 }
@@ -231,11 +338,32 @@ export function resolveProfileEditableFile(baseEngineId, profileId, relFile, opt
   let cleanRel = String(relFile || "").replace(/^\/+/, "");
   if (!cleanRel || cleanRel.includes("..")) throw new Error("非法配置文件路径");
   const base = String(baseEngineId || "").toLowerCase();
-  const prefix = base === "codex" ? "codex/" : base === "claude" ? "claude/" : base === "pi" ? "pi/" : "gemini/";
+  checkProfileEngine(p, base);
+  const prefix = base === "codex" ? "codex/"
+    : base === "claude" ? "claude/"
+      : base === "pi" ? "pi/"
+        : base === "opencode2" ? "opencode/"
+          : base === "omp" ? "omp/"
+            : "gemini/";
   if (cleanRel.startsWith(prefix)) cleanRel = cleanRel.slice(prefix.length);
-  const anchor = base === "codex" ? p.codexHome : base === "claude" ? p.claudeConfigDir : base === "pi" ? p.piAgentDir : p.geminiDir;
+  const anchor = base === "codex" ? p.codexHome
+    : base === "claude" ? p.claudeConfigDir
+      : base === "pi" ? p.piAgentDir
+        : base === "opencode2" ? p.openCodeConfigDir
+          : base === "omp" ? p.ompAgentDir
+            : p.geminiDir;
   const full = path.resolve(anchor, cleanRel);
   if (!full.startsWith(path.resolve(p.root) + path.sep)) throw new Error("越界路径已被拒绝");
+  return full;
+}
+
+async function safeProfileConfigFile(base, id, relative, options) {
+  const full = resolveProfileEditableFile(base, id, relative, options);
+  const {root} = resolveProfilePaths(id, options);
+  if (await fs.realpath(root) !== root ||
+      await resolveSafeHomePath(full, {allowedRoot: root, allowMissing: true}) !== full) {
+    throw new Error("分身配置路径包含符号链接");
+  }
   return full;
 }
 
@@ -245,9 +373,12 @@ export async function readProfileConfigFile(arg1, profileId, relFile, opts = {})
   const pid = isObj ? arg1.profileId : profileId;
   const rel = isObj ? (arg1.relFile || arg1.relPath) : relFile;
   const o = isObj ? arg1 : opts;
-  const full = resolveProfileEditableFile(baseEngineId, pid, rel, o);
+  const full = await safeProfileConfigFile(baseEngineId, pid, rel, o);
   try { return {exists: true, path: full, content: await fs.readFile(full, "utf8")}; }
-  catch { return {exists: false, path: full, content: ""}; }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return {exists: false, path: full, content: ""};
+  }
 }
 
 export async function writeProfileConfigFile(arg1, profileId, relFile, content, opts = {}) {
@@ -257,9 +388,13 @@ export async function writeProfileConfigFile(arg1, profileId, relFile, content, 
   const rel = isObj ? (arg1.relFile || arg1.relPath) : relFile;
   const body = isObj ? arg1.content : content;
   const o = isObj ? arg1 : opts;
-  const full = resolveProfileEditableFile(baseEngineId, pid, rel, o);
+  const full = await safeProfileConfigFile(baseEngineId, pid, rel, o);
   await fs.mkdir(path.dirname(full), {recursive: true, mode: 0o700});
-  await fs.writeFile(full, String(body ?? ""), {mode: 0o600});
+  const pending = full + "." + randomUUID() + ".tmp";
+  try {
+    await fs.writeFile(pending, String(body ?? ""), {mode: 0o600, flag: "wx"});
+    await fs.rename(pending, full);
+  } finally { await fs.rm(pending, {force:true}); }
   return {ok: true, path: full};
 }
 
@@ -285,6 +420,7 @@ async function findFileRecursive(dir, predicate, maxDepth = 4) {
 async function readMirrorSession(profile, sessionId) {
   if (typeof sessionId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) throw new Error("会话标识无效");
   const file = path.join(profileSessionDirectory(profile), sessionId + ".json");
+  await checkPlainPath(profile.root, file);
   const rec = JSON.parse(await fs.readFile(file, "utf8"));
   if (!Array.isArray(rec.messages)) throw new Error("会话记录缺少 messages: " + file);
   return rec;
@@ -315,7 +451,7 @@ async function copyImageFields(value, context, attachment = false) {
     delete value.images;
     if (Object.hasOwn(value, "imageCount")) value.imageCount = 0;
     for (const key of ["text", "content", "preview", "firstPromptPreview"]) {
-      if (typeof value[key] === "string") value[key] = value[key].replace(/\[\[solbraid-image:[^\]]+\]\]|\[(?:图片|Image #\d+)\]/gi, "");
+      if (typeof value[key] === "string") value[key] = value[key].replace(IMAGE_PLACEHOLDER, "");
     }
   } else if (attachment || imageBlock(value)) {
     const ref = value.path ? value : value.source;
@@ -326,9 +462,9 @@ async function copyImageFields(value, context, attachment = false) {
         const inheritedRoot = context.inheritedRoot;
         const inheritedFile = inheritedRoot && sessionImagePath(inheritedRoot, hash);
         data = await readSessionImage(profileSessionDirectory(src), hash, legacyRoot,
-          ref.path === inheritedFile ? inheritedRoot : null);
+          currentProfilePath(ref.path) === inheritedFile ? inheritedRoot : null);
       } else {
-        const file = await fs.realpath(path.resolve(profileSessionDirectory(src), ref.path));
+        const file = await fs.realpath(path.resolve(profileSessionDirectory(src), currentProfilePath(ref.path)));
         const owner = await fs.realpath(src.root);
         if (!file.startsWith(owner + path.sep)) throw new Error("图片路径超出源 profile");
         const stat = await fs.stat(file);
@@ -442,14 +578,28 @@ export async function copySessionAcrossProfiles({
   includeImages = true,
   stripThinkingSignatures = true,
   baseHome = process.env.HOME || "/home/agent",
-  profilesRoot = process.env.SOLBRAID_PROFILES_ROOT || "/opt/solbraid-profiles",
+  profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles",
 }) {
   if (typeof sourceSessionId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(sourceSessionId)) throw new Error("源会话标识无效");
   const srcBase = String(sourceBaseEngineId || "").toLowerCase();
   const dstBase = String(targetBaseEngineId || "").toLowerCase();
   const resolvedTitle = targetTitle || titlePrefix || "";
   const src = resolveProfilePaths(sourceProfileId || sourceEngineId || srcBase, {baseHome, profilesRoot});
-  const dst = await ensureProfileLayout(targetProfileId || targetEngineId || dstBase, {baseHome, profilesRoot});
+  const dst = resolveProfilePaths(targetProfileId || targetEngineId || dstBase, {baseHome, profilesRoot});
+  checkProfileEngine(src, srcBase);
+  checkProfileEngine(dst, dstBase);
+  for (const [p, engine] of [[src, srcBase], [dst, dstBase]]) {
+    if (!await optionalStat(p.root)) continue;
+    const dirs = [profileSessionDirectory(p), path.join(profileSessionDirectory(p), ".images")];
+    if (p === dst) dirs.push(path.join(p.root, "session-bridges"));
+    if (engine === "codex") dirs.push(path.join(p.codexHome, "sessions"));
+    if (engine === "claude") dirs.push(path.join(p.claudeConfigDir, "projects"));
+    if (engine === "antigravity") {
+      dirs.push(path.join(p.geminiDir, "antigravity-cli", "conversations"),
+          path.join(p.geminiDir, "antigravity-cli", "brain"));
+    }
+    for (const dir of dirs) await checkPlainPath(p.root, dir);
+  }
   const newSessionId = randomUUID();
   const imageContext = {includeImages, src, dst, legacyRoot: resolveProfilePaths("antigravity", {baseHome}).sessionsDir};
   const sameEngine = srcBase === dstBase;
@@ -471,6 +621,7 @@ export async function copySessionAcrossProfiles({
         }
         if (!rewritten.length) throw new Error("源 Claude 会话文件为空");
         const dstDir = path.join(dst.claudeConfigDir, "projects", encodeClaudeProjectDir(targetCwd));
+        if (await optionalStat(dst.root)) await checkPlainPath(dst.root, dstDir);
         await fs.mkdir(dstDir, {recursive: true, mode: 0o700});
         const dstFile = path.join(dstDir, `${newSessionId}.jsonl`);
         await writeVerifiedCopy(dstFile, rewritten.join("\n") + "\n");
@@ -505,6 +656,7 @@ export async function copySessionAcrossProfiles({
         const d = String(now.getUTCDate()).padStart(2, "0");
         const stamp = now.toISOString().replace(/[:.]/g, "-").slice(0, 19);
         const dstDir = path.join(dst.codexHome, "sessions", y, m, d);
+        if (await optionalStat(dst.root)) await checkPlainPath(dst.root, dstDir);
         await fs.mkdir(dstDir, {recursive: true, mode: 0o700});
         const dstFile = path.join(dstDir, `rollout-${stamp}-${newSessionId}.jsonl`);
         await writeVerifiedCopy(dstFile, rewritten.join("\n") + "\n");
@@ -520,7 +672,7 @@ export async function copySessionAcrossProfiles({
       const dstAgentDir = profileSessionDirectory(dst);
       await fs.mkdir(dstAgentDir, {recursive: true, mode: 0o700});
       let copiedRemoteId = null;
-      if (includeImages && rec.remoteSessionId) {
+      if (includeImages && typeof rec.remoteSessionId === "string" && /^[a-zA-Z0-9_-]+$/.test(rec.remoteSessionId)) {
         const srcDb = path.join(src.geminiDir, "antigravity-cli", "conversations", `${rec.remoteSessionId}.db`);
         const newRemoteId = randomUUID();
         const dstDb = path.join(dst.geminiDir, "antigravity-cli", "conversations", `${newRemoteId}.db`);
@@ -576,7 +728,7 @@ export async function copySessionAcrossProfiles({
   const bridgePrompt = portable.summaryText
     ? `会话来源 · ${src.id}/${sourceSessionId}\n请根据以下对话记录继续处理。\n\n${portable.summaryText}`
     : "";
-  if (!bridgePrompt && dstBase !== "antigravity") throw new Error("源会话没有可迁移的对话上下文");
+  if (!bridgePrompt) throw new Error("源会话没有可迁移的对话上下文");
   const bridgeDir = path.join(dst.root, "session-bridges");
   await fs.mkdir(bridgeDir, {recursive: true, mode: 0o700});
   const bridgeFile = path.join(bridgeDir, `${newSessionId}.json`);
@@ -594,13 +746,14 @@ export async function copySessionAcrossProfiles({
     createdAt: Date.now(),
   }, null, 2) + "\n", {mode: 0o600});
 
-  // 若目标为 Antigravity 或其克隆分身，直接物化为 hub 会话记录以便立即在列表可见
-  if (dstBase === "antigravity") {
+  // 若目标为 Hub 托管引擎（Antigravity / Pi / OpenCode / OMP 及分身），直接物化为 hub 会话记录以便立即在列表可见
+  const hubStoredTarget = ["antigravity", "pi", "opencode2", "omp"].includes(dstBase);
+  if (hubStoredTarget) {
     const dstAgentDir = profileSessionDirectory(dst);
     await fs.mkdir(dstAgentDir, {recursive: true, mode: 0o700});
     await writeVerifiedCopy(path.join(dstAgentDir, `${newSessionId}.json`), JSON.stringify({
       id: newSessionId,
-      agentId: dst.isBase ? "antigravity" : dst.id,
+      agentId: dst.isBase ? dstBase : dst.id,
       cwd: targetCwd,
       title: resolvedTitle || `来自 ${src.id} 的会话`,
       messages: portable.turns.map((t, i) => ({id: `m_${i}`, role: t.role === "assistant" ? "agent" : t.role, text: t.text, ts: Date.now()})),
@@ -612,10 +765,10 @@ export async function copySessionAcrossProfiles({
   }
 
   return {
-    ok: dstBase === "antigravity",
+    ok: hubStoredTarget,
     modeUsed: "bridge",
     actualMode: "context_bridge",
-    ...(dstBase === "antigravity" ? {targetSessionId: newSessionId, newSessionId} : {requiresCreation: true}),
+    ...(hubStoredTarget ? {targetSessionId: newSessionId, newSessionId} : {requiresCreation: true}),
     bridgeFile,
     bridgePrompt,
     turnCount: portable.turns.length,

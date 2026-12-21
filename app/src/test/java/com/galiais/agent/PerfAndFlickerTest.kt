@@ -256,7 +256,7 @@ class PerfAndFlickerTest {
 
     @Test
     fun snapshotCacheAlignsToTurnBoundariesAndPreservesDurationsAndCursor() {
-        val dir = Files.createTempDirectory("solbraid-snap-align").toFile()
+        val dir = Files.createTempDirectory("galiais-snap-align").toFile()
         try {
             val cache = ConversationSnapshotCache(dir, maxItemsPerSnapshot = 6)
             val key = ConversationKey(EngineKind.of("antigravity"), "sess-align-1")

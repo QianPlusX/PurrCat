@@ -7,17 +7,17 @@
 ### 原生单文件版（推荐，可在手机「电脑操控 → 构建部署」离线编译或 SSH 一键部署）
 ```powershell
 # Windows：安装登录自启并立即后台驻留到系统托盘（双击 exe 同样自动最小化到托盘）
-.\solbraid-desktop.exe --host 0.0.0.0 --port 29840 --auto-tls --permission operate --install
+.\galiais-desktop.exe --host 0.0.0.0 --port 29840 --auto-tls --permission operate --install
 
 # 常用管理命令
-.\solbraid-desktop.exe --status             # 查看后台驻留状态、开机自启状态与日志路径
-.\solbraid-desktop.exe --stop               # 停止后台进程
-.\solbraid-desktop.exe --uninstall-service  # 停止并卸载开机自启
+.\galiais-desktop.exe --status             # 查看后台驻留状态、开机自启状态与日志路径
+.\galiais-desktop.exe --stop               # 停止后台进程
+.\galiais-desktop.exe --uninstall-service  # 停止并卸载开机自启
 ```
 
 ```bash
 # macOS / Linux：注册 LaunchAgent 或 systemd/XDG 登录自启并后台驻留
-./solbraid-desktop --host 0.0.0.0 --port 29840 --auto-tls --permission operate --install
+./galiais-desktop --host 0.0.0.0 --port 29840 --auto-tls --permission operate --install
 ```
 
 ### Windows 脚本一键安装（自动优先选用原生 exe，否则为 Node 代理启用系统托盘）
@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File pc-agent/start-windows.ps1
 
 ```bash
 # macOS / Linux 前台启动
-node pc-agent/solbraid-pc-agent.mjs --host 0.0.0.0 --port 29840 --permission operate
+node pc-agent/galiais-pc-agent.mjs --host 0.0.0.0 --port 29840 --permission operate
 ```
 
 - **macOS 首次权限**：在 `系统设置 → 隐私与安全性` 中开启「屏幕录制」与「辅助功能」。
@@ -52,10 +52,10 @@ node pc-agent/solbraid-pc-agent.mjs --host 0.0.0.0 --port 29840 --permission ope
 | **USB 直连 (`usb`)** | 手机通过 USB 连接电脑 | 电脑代理插线自动建立 `adb reverse`，手机自动识别（或配对 `127.0.0.1:29840`） |
 | **局域网直连 (`lan`)** | 同 Wi-Fi 无线控制 | 电脑启动 `--host 0.0.0.0 --auto-tls`，手机「扫局域网」或粘贴配对 JSON |
 | **SSH 隧道 (`ssh`)** | 通过已配置的 SSH 主机连接 | 电脑仅监听 `127.0.0.1:29840`，手机配对 `transport="ssh", sshAlias="<SSH 主机>"` |
-| **公网中继 (`relay`)** | 电脑位于 NAT 后 | 中继设置 `SOLBRAID_RELAY_SECRET` 并经 HTTPS 暴露；电脑与手机使用相同的 `--relay`、`--pair-id` 与 `--relay-secret` |
+| **公网中继 (`relay`)** | 电脑位于 NAT 后 | 中继设置 `GALIAIS_RELAY_SECRET` 并经 HTTPS 暴露；电脑与手机使用相同的 `--relay`、`--pair-id` 与 `--relay-secret` |
 
 ## 3. 安全护栏与双端急停
 
-- **密钥隔离**：配对令牌与中继密钥仅持久化于 `0600` 权限的 `~/.solbraid-pc-agent/config.json`，绝不写入自启命令行或 `/usb-hello` 环回发现接口。
+- **密钥隔离**：配对令牌与中继密钥仅持久化于 `0600` 权限的 `~/.galiais-pc-agent/config.json`，绝不写入自启命令行或 `/usb-hello` 环回发现接口。
 - **三档权限**：`observe`（只读观察） / `operate`（常规键鼠与命令） / `admin`（电源/强杀/删除，且需显式 `confirmHighRisk: true`）。
-- **双端急停**：手机端一键急停，或在电脑系统托盘勾选「急停保护」（等价创建 `~/.solbraid-pc-agent/STOP`）。
+- **双端急停**：手机端一键急停，或在电脑系统托盘勾选「急停保护」（等价创建 `~/.galiais-pc-agent/STOP`）。

@@ -4,7 +4,7 @@ import {Readable} from "node:stream";
 // Relay routing suffixes are part of the opaque signature: never strip them.
 // Carry the entire string in Gemini's bytes-compatible, reversible Base64 wire
 // envelope. The checksum detects corruption, not authenticity (upstream's job).
-const MAGIC = "Solbraid/Gemini/thoughtSignature/v1/6f276e90-0571-4a19-b348-fdb8c932a571\n";
+const MAGIC = "Galiais/Gemini/thoughtSignature/v1/6f276e90-0571-4a19-b348-fdb8c932a571\n";
 const MAGIC_BASE64_PREFIX = Buffer.from(MAGIC).toString("base64").slice(0, 64);
 const FRAME_LIMIT = 8 * 1024 * 1024;
 const JSON_LIMIT = 32 * 1024 * 1024;

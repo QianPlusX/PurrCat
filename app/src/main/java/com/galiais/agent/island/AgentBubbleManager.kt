@@ -25,9 +25,9 @@ import com.galiais.agent.engine.ConversationKey
  * - 将正在运行的 Agent 任务或待确认审批以系统悬浮气泡展示在屏幕边缘，任意 App 切换时随时点开审批或追问。
  */
 internal object AgentBubbleManager {
-    private const val BUBBLE_CHANNEL_ID = "solbraid_agent_bubbles"
+    private const val BUBBLE_CHANNEL_ID = "galiais_agent_bubbles"
     private const val BUBBLE_NOTIFICATION_ID = 44019
-    private const val BUBBLE_SHORTCUT_ID = "solbraid_active_agent_bubble"
+    private const val BUBBLE_SHORTCUT_ID = "galiais_active_agent_bubble"
 
     const val EXTRA_BUBBLE_ENGINE = "bubble_engine"
     const val EXTRA_BUBBLE_CONV_ID = "bubble_conv_id"
@@ -90,7 +90,7 @@ internal object AgentBubbleManager {
 
         val avatar = if (context.usesYarnIcons) {
             yarnBadge(state.conversationKey?.engine?.baseEngineId) ?: R.drawable.sol_yarn_mark
-        } else R.drawable.ic_solbraid_brand
+        } else R.drawable.ic_galiais_brand
         val personIcon = IconCompat.createWithResource(context, avatar)
         val agentPerson = Person.Builder()
             .setName(state.engineLabel.ifBlank { "$APP_NAME Agent" })

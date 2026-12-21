@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <strong>在 Android 上用 Codex、Claude Code、Antigravity 和 Pi 写代码</strong><br>
+  <strong>在 Android 上用 Codex、Claude Code、Antigravity、OpenCode、Pi 和 OMP 写代码</strong><br>
   本地 Ubuntu 24.04 &nbsp;·&nbsp; Android 9 及以上 &nbsp;·&nbsp; ARM64 &nbsp;·&nbsp; 支持免 Root
 </p>
 
@@ -26,11 +26,9 @@
 
 ## 快速开始
 
-PurrCat 原名 Solbraid。下载页中以 `Solbraid` 开头的安装包来自更名前的版本，Android 包名仍为 `com.galiais.agent`。
-
 1. **安装应用**　从[发布页](https://github.com/GALIAIS/PurrCat/releases/latest)下载 `arm64-v8a.apk` 结尾的文件。同名的 `.sha256` 文件用于校验下载内容。
 2. **启动 Ubuntu**　首次打开选「免 Root 模式」即可。应用会从安装包中解压并启动本地环境。
-3. **选装 Agent**　在会话首页点「选择安装」，或打开「设置 → Agent 管理」。只安装需要的 Agent，Pi 通过 npm 安装。
+3. **选装 Agent**　在会话首页点「选择安装」，或打开「设置 → Agent 管理」。只安装需要的 Agent，Pi、OpenCode 与 OMP 通过 npm 安装。
 4. **连接模型**　打开「设置 → Agent 管理」完成账号授权。使用 API 密钥时，在「设置 → 服务商」填写服务地址、密钥和模型。
 5. **打开项目**　新建会话，选定项目目录、Agent 和模型。可以先让它读一遍项目。
 
@@ -69,7 +67,7 @@ APK 包含 Ubuntu、Node.js 和基础工具，首次安装不含任何 Agent。�
 <details>
 <summary><strong>直接使用外部工作区会修改原文件吗？</strong></summary>
 
-会。直接使用会把所选目录设为默认项目。默认 Linux 环境的终端、Agent 和编辑器共用原文件。首次连接会启动或重启本地环境，请先保存终端工作。再次进入该目录或其子目录，点「打开工作区」即可。
+会。直接使用会把所选目录设为默认项目。主环境的终端、Agent 和编辑器共用原文件。首次连接会启动或重启本地环境，请先保存终端工作。再次进入该目录或其子目录，点「打开工作区」即可。
 
 「同步副本」会把整个挂载目录复制到 Linux 中，修改副本后需主动写回。卸载会清除关联项目和信任记录，保留原文件及副本。系统收回授权后，请重新选择目录。
 
@@ -85,9 +83,28 @@ v1.0.6 发布包只使用 V2 签名。若安装器无法识别，请使用包含
 </details>
 
 <details>
-<summary><strong>如何保留 Solbraid 的项目和设置？</strong></summary>
+<summary><strong>升级时如何保留项目和设置？</strong></summary>
 
-使用与原安装包签名一致、版本号不低于当前版本的 APK 覆盖安装。已单独安装的 Agent 会继续使用。此前只用随包版本的用户，升级后需选装要继续使用的 Agent。遇到签名冲突时，请先备份项目和会话，再核对安装包来源。直接卸载会清除应用私有数据。
+PurrCat 的 Android 包名仍为 `com.galiais.agent`。使用与原安装包签名一致、版本号不低于当前版本的 APK 覆盖安装。已单独安装的 Agent 会继续使用。此前只用随包版本的用户，升级后需选装要继续使用的 Agent。遇到签名冲突时，请先备份项目和会话，再核对安装包来源。直接卸载会清除应用私有数据。
+
+内置命令现为 `galiais`，控制工具为 `galiais_ctl`。升级后，旧会话保留的工具名仍可使用。旧会话链接和 `sb://s/` 短链仍可在应用内打开。使用电脑操控时，请同步更新电脑端。若无障碍服务或通知监听失效，请在 Android 设置中重新授权。
+
+</details>
+
+<details>
+<summary><strong>如何检查 Android 系统命令权限？</strong></summary>
+
+运行 `galiais mobile status`，查看 `hostShell.ready` 和 `hostShell.reason`。Linux 环境与 Android 宿主权限独立。手机能点击或截屏，也可能没有系统命令权限。
+
+用户需在「设置 → 手机操控」将作用屏幕设为主屏，并在「能力与策略」中开启「执行系统命令」。Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权身份，通常为 UID 2000。只有 UID 0 代表 Root。
+
+获得授权后，可用以下命令查看 Android 身份，按提示确认。
+
+```sh
+galiais mobile host --json '{"operation":"shell","command":"id"}'
+```
+
+工具入口为 `galiais_ctl` 的 `mobileHost`，将上述 JSON 作为 `params`。运行 `galiais actions` 查看所有动作。
 
 </details>
 
@@ -96,7 +113,7 @@ v1.0.6 发布包只使用 V2 签名。若安装器无法识别，请使用包含
 PurrCat 使用 Kotlin 和 Jetpack Compose 开发。构建需要 JDK 17、Android SDK 36 和 Node.js 24。请先按[构建指南](docs/building.md)准备[运行时组件](runtime/components.json)，再在仓库根目录执行以下命令。
 
 ```sh
-bash gradlew :app:assembleDebug -PsolbraidAbis=arm64-v8a
+bash gradlew :app:assembleDebug -PgaliaisAbis=arm64-v8a
 ```
 
 提交改动前请阅读[贡献指南](CONTRIBUTING.md)和[设备验收说明](docs/device-testing.md)。涉及密钥、权限或数据泄露的问题，请按[安全政策](SECURITY.md)私下报告。

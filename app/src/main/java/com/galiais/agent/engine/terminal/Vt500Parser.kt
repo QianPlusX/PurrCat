@@ -294,7 +294,7 @@ class Vt500Parser(
         if (csiPrivate == '>') {
             when (cmd) {
                 'c' -> onSendResponse("\u001b[>0;279;0c".toByteArray(Charsets.US_ASCII))
-                'q' -> onSendResponse("\u001bP>|SolbraidTerminal 2.0\u001b\\".toByteArray(Charsets.US_ASCII))
+                'q' -> onSendResponse("\u001bP>|GaliaisTerminal 2.0\u001b\\".toByteArray(Charsets.US_ASCII))
                 'u' -> buffer.pushKittyKeyboardMode(params.getOrNull(0) ?: 0)
             }
             return
@@ -739,7 +739,7 @@ class Vt500Parser(
                 }
             }
             1338 -> {
-                // Solbraid 终端富媒体与视频直播协议：OSC 1338;play=<path_or_url> / OSC 1338;render=<kind>;<source>
+                // Galiais 终端富媒体与视频直播协议：OSC 1338;play=<path_or_url> / OSC 1338;render=<kind>;<source>
                 when {
                     payload.startsWith("play=") -> {
                         val src = payload.substring(5).trim()

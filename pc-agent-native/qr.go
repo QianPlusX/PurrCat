@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// buildPairingJSON returns the exact paste-ready pairing JSON for Solbraid mobile app,
+// buildPairingJSON returns the exact paste-ready pairing JSON for Galiais mobile app,
 // automatically adapting to relay / public / lan / usb + TLS fingerprint modes.
 func buildPairingJSON(cfg *AgentConfig, tlsFP string) string {
 	host, _ := os.Hostname()

@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// handleDebugAction 为 Solbraid 跨平台调试工具箱提供只读结构化诊断（支持 Windows / macOS / Linux）。
+// handleDebugAction 为 Galiais 跨平台调试工具箱提供只读结构化诊断（支持 Windows / macOS / Linux）。
 func handleDebugAction(params map[string]any) (map[string]any, error) {
 	act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "os_info")))
 	switch act {

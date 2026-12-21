@@ -501,9 +501,9 @@ internal fun TerminalAppearanceSheet(
             )
             Text(
                 text = when (layoutMode) {
-                    TerminalLayoutMode.AUTO_FIT -> "竖屏自动微调浮点字号以完整容纳 80 列，消除系统信息与表格断词折行；横屏自动恢复偏好字号。"
-                    TerminalLayoutMode.WIDE_PAN -> "保持舒适大字号并维持 ≥100 列宽屏缓冲，可左右平滑拖览 docker ps / df -h 等宽表。"
-                    TerminalLayoutMode.MANUAL -> "按设定字号显示，双指缩放时自动调整换行。"
+                    TerminalLayoutMode.AUTO_FIT -> "竖屏自动缩放字号以容纳 80 列，横屏恢复原字号"
+                    TerminalLayoutMode.WIDE_PAN -> "保持大字号与 ≥100 列宽屏缓冲，支持左右滑动"
+                    TerminalLayoutMode.MANUAL -> "按设定字号显示，双指缩放自动换行"
                 },
                 style = SolTheme.typography.bodySmall,
                 color = G.inkMuted,
@@ -576,25 +576,25 @@ internal fun TerminalAppearanceSheet(
 
             SettingsToggleRow(
                 title = "纯文本语义高亮",
-                subtitle = "为无 ANSI 着色的提示符、IP、URL、系统指标与告警自动分色，不覆盖远端显式颜色与 TUI",
+                subtitle = "为无色提示符、IP、URL 与告警自动分色，不覆盖远端配色",
                 checked = semanticHighlightEnabled,
                 onCheckedChange = onToggleSemanticHighlight,
             )
             SettingsToggleRow(
                 title = "最小对比度护眼增强",
-                subtitle = "调整低对比度的 ANSI 文本颜色，目标对比度为 4.2:1",
+                subtitle = "提升低对比度 ANSI 文本对比度至 4.2:1",
                 checked = minContrastEnabled,
                 onCheckedChange = onToggleMinContrast,
             )
             SettingsToggleRow(
                 title = "绘制终端线框字符",
-                subtitle = "使用几何矢量绘制制表符、块元素与 Powerline 符号，避免对齐断缝",
+                subtitle = "矢量绘制制表符、块元素与 Powerline 符号",
                 checked = boxDrawingEnabled,
                 onCheckedChange = onToggleBoxDrawing,
             )
             SettingsToggleRow(
                 title = "高危命令二次确认拦截",
-                subtitle = "提交 rm -rf /、dd、mkfs、chmod -R 777 / 等破坏指令前弹窗确认",
+                subtitle = "提交 rm -rf /、dd、mkfs 等破坏命令前弹窗确认",
                 checked = safeGuardEnabled,
                 onCheckedChange = onToggleSafeGuard,
             )

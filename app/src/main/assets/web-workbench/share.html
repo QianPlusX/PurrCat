@@ -1,0 +1,880 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>PurrCat 分享</title>
+<style>
+:root {
+  --bg: #faf7f2;
+  --bg-glow: radial-gradient(900px 460px at 14% -8%, rgba(217,107,39,0.11), transparent 62%), radial-gradient(760px 420px at 92% 4%, rgba(37,99,235,0.07), transparent 60%);
+  --surface: #ffffff;
+  --surface-sub: #f3eee6;
+  --surface-hover: #ece5da;
+  --ink: #1e1a16;
+  --muted: #6e655b;
+  --subtle: #968c80;
+  --border: #e6dfd3;
+  --accent: #d96b27;
+  --accent-hover: #c35b1c;
+  --accent-soft: #fdf1e8;
+  --ok: #15803d;
+  --ok-soft: #ecfdf3;
+  --danger: #dc2626;
+  --danger-soft: #fef2f2;
+  --warn: #b45309;
+  --warn-soft: #fffbeb;
+  --code-bg: #f6f2eb;
+  --shadow: 0 12px 34px rgba(30,26,22,0.07), 0 1px 2px rgba(30,26,22,0.04);
+  --radius: 18px;
+  --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+}
+html.dark {
+  --bg: #13110f;
+  --bg-glow: radial-gradient(900px 460px at 14% -8%, rgba(240,138,75,0.14), transparent 62%), radial-gradient(760px 420px at 92% 4%, rgba(96,165,250,0.09), transparent 60%);
+  --surface: #1c1916;
+  --surface-sub: #26221d;
+  --surface-hover: #2f2a24;
+  --ink: #f4efe8;
+  --muted: #a99f93;
+  --subtle: #7e756b;
+  --border: #322c26;
+  --accent: #f08a4b;
+  --accent-hover: #f59c64;
+  --accent-soft: rgba(240,138,75,0.15);
+  --ok: #34d399;
+  --ok-soft: rgba(52,211,153,0.13);
+  --danger: #f87171;
+  --danger-soft: rgba(248,113,113,0.13);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251,191,36,0.14);
+  --code-bg: #171411;
+  --shadow: 0 16px 40px rgba(0,0,0,0.45);
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; min-height: 100%;
+  background: var(--bg); background-image: var(--bg-glow); background-attachment: fixed;
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  font-size: 14px; line-height: 1.55; -webkit-font-smoothing: antialiased;
+}
+button, input, textarea { font: inherit; color: inherit; }
+button {
+  cursor: pointer; border: 1px solid var(--border); background: var(--surface);
+  border-radius: 999px; padding: 8px 15px; display: inline-flex; align-items: center; justify-content: center;
+  gap: 7px; font-weight: 500; transition: background .14s, border-color .14s, transform .08s, opacity .14s;
+}
+button:hover { background: var(--surface-sub); }
+button:active { transform: scale(0.985); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+button.tonal { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
+button.tonal:hover { opacity: 0.9; }
+button.ghost { background: transparent; border-color: transparent; padding: 7px 10px; }
+button.ghost:hover { background: var(--surface-sub); }
+button:disabled { opacity: 0.48; cursor: not-allowed; transform: none; }
+input[type="text"], input[type="password"], textarea {
+  width: 100%; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 10px 13px; outline: none; transition: border-color .14s, box-shadow .14s;
+}
+input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
+
+.shell { max-width: 920px; margin: 0 auto; padding: 18px 16px 48px; display: flex; flex-direction: column; gap: 16px; }
+.topbar {
+  display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+  background: color-mix(in srgb, var(--surface) 86%, transparent); backdrop-filter: blur(14px);
+  border: 1px solid var(--border); border-radius: 999px; box-shadow: var(--shadow);
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14.5px; letter-spacing: -0.01em; }
+.brand-mark {
+  width: 30px; height: 30px; border-radius: 50%; background: var(--accent-soft); color: var(--accent);
+  display: grid; place-items: center; flex-shrink: 0;
+}
+.topbar-meta { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 500; background: var(--surface-sub); color: var(--muted); white-space: nowrap;
+}
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.accent { background: var(--accent-soft); color: var(--accent); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.danger { background: var(--danger-soft); color: var(--danger); }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 20px 22px; box-shadow: var(--shadow);
+}
+.hero { display: flex; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.hero-icon {
+  width: 54px; height: 54px; border-radius: 16px; background: var(--accent-soft); color: var(--accent);
+  display: grid; place-items: center; flex-shrink: 0;
+}
+.hero-info { flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 6px; }
+.hero-title { margin: 0; font-size: 20px; font-weight: 700; line-height: 1.3; word-break: break-word; }
+.meta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; }
+.hero-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.note-box {
+  margin-top: 14px; padding: 11px 14px; border-radius: 12px; background: var(--surface-sub);
+  border-left: 3px solid var(--accent); font-size: 13px; color: var(--ink); white-space: pre-wrap; word-break: break-word;
+}
+
+.stage-card { padding: 0; overflow: hidden; }
+.stage-head {
+  display: flex; align-items: center; gap: 8px; padding: 12px 18px;
+  border-bottom: 1px solid var(--border); background: var(--surface-sub); flex-wrap: wrap;
+}
+.stage-head-title { font-weight: 600; font-size: 13px; color: var(--muted); flex: 1; }
+.stage-body { padding: 18px; }
+.media-stage {
+  display: flex; align-items: center; justify-content: center; min-height: 220px;
+  background: repeating-conic-gradient(var(--surface-sub) 0% 25%, transparent 0% 50%) 50% / 18px 18px;
+  border-radius: 12px; overflow: hidden; padding: 12px;
+}
+.media-stage img { max-width: 100%; max-height: 68vh; border-radius: 10px; cursor: zoom-in; object-fit: contain; }
+.media-stage video { max-width: 100%; max-height: 68vh; border-radius: 10px; background: #000; }
+.audio-wrap { padding: 26px 18px; display: flex; flex-direction: column; align-items: center; gap: 14px; background: var(--surface-sub); border-radius: 14px; }
+.audio-wrap audio { width: 100%; max-width: 560px; }
+.pdf-frame { width: 100%; height: 70vh; border: 0; border-radius: 10px; background: var(--surface-sub); }
+.code-view {
+  margin: 0; padding: 14px 16px; background: var(--code-bg); border: 1px solid var(--border);
+  border-radius: 12px; font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
+  overflow: auto; max-height: 64vh; white-space: pre-wrap; word-break: break-word; tab-size: 4;
+}
+.md-view { padding: 4px 2px; line-height: 1.72; word-break: break-word; }
+.md-view h1, .md-view h2, .md-view h3 { margin: 14px 0 8px; line-height: 1.35; }
+.md-view h1 { font-size: 20px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+.md-view h2 { font-size: 17px; }
+.md-view h3 { font-size: 15px; }
+.md-view pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 12.5px; }
+.md-view code { background: var(--surface-sub); padding: 1px 5px; border-radius: 5px; font-family: var(--mono); font-size: 12.5px; }
+.md-view pre code { background: transparent; padding: 0; }
+.md-view blockquote { margin: 10px 0; padding: 8px 14px; border-left: 3px solid var(--accent); background: var(--surface-sub); border-radius: 0 8px 8px 0; color: var(--muted); }
+
+/* Folder Browser */
+.crumb-bar { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-family: var(--mono); font-size: 12.5px; flex: 1; }
+.crumb { padding: 3px 8px; border-radius: 8px; cursor: pointer; color: var(--muted); }
+.crumb:hover { background: var(--surface-hover); color: var(--ink); }
+.crumb.active { color: var(--ink); font-weight: 600; }
+.folder-list { display: flex; flex-direction: column; }
+.folder-row {
+  display: flex; align-items: center; gap: 10px; padding: 11px 16px; border-bottom: 1px solid var(--border);
+  transition: background .12s;
+}
+.folder-row:last-child { border-bottom: 0; }
+.folder-row:hover { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.folder-name { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; cursor: pointer; font-weight: 500; word-break: break-all; }
+.folder-meta { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+.row-btns { display: flex; gap: 6px; flex-shrink: 0; }
+.row-btns button { padding: 5px 11px; font-size: 12px; }
+
+/* Lock & Empty States */
+.center-card { max-width: 460px; margin: 36px auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 30px 24px; }
+.center-icon { width: 58px; height: 58px; border-radius: 18px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; }
+.code-input { text-align: center; font-family: var(--mono); font-size: 20px; letter-spacing: 5px; font-weight: 700; padding: 12px; }
+.err-msg { color: var(--danger); font-size: 12.5px; min-height: 18px; }
+
+/* Drop Box */
+.drop-zone {
+  border: 2px dashed var(--border); border-radius: 16px; padding: 34px 20px; text-align: center;
+  background: var(--surface-sub); cursor: pointer; transition: border-color .16s, background .16s;
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+}
+.drop-zone.dragover { border-color: var(--accent); background: var(--accent-soft); }
+.progress-track { width: 100%; height: 7px; border-radius: 99px; background: var(--surface-hover); overflow: hidden; }
+.progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width .12s; }
+.drop-item {
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px;
+  background: var(--surface-sub); border: 1px solid var(--border);
+}
+
+/* Integrity Footer */
+.trust-card { display: flex; flex-direction: column; gap: 10px; padding: 15px 18px; }
+.hash-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hash-val {
+  flex: 1; min-width: 180px; font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+  background: var(--surface-sub); padding: 7px 10px; border-radius: 9px; word-break: break-all;
+}
+
+/* Modal Lightbox */
+.modal {
+  position: fixed; inset: 0; background: rgba(12,10,8,0.68); backdrop-filter: blur(6px);
+  display: none; align-items: center; justify-content: center; padding: 16px; z-index: 60;
+}
+.modal.show { display: flex; }
+.modal-box {
+  width: 100%; max-width: 880px; max-height: 90vh; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 18px; display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow);
+}
+.modal-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.modal-head h3 { margin: 0; font-size: 14.5px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-body { flex: 1; overflow: auto; padding: 16px; }
+
+#toast {
+  position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+  background: var(--ink); color: var(--surface); padding: 9px 18px; border-radius: 999px;
+  font-size: 13px; font-weight: 500; opacity: 0; pointer-events: none; transition: opacity .18s; z-index: 80;
+}
+#toast.show { opacity: 1; }
+
+@media (max-width: 600px) {
+  .shell { padding: 12px 10px 36px; }
+  .card { padding: 16px; }
+  .hero-title { font-size: 17.5px; }
+  .hide-xs { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 10c0-3 1-5 2-6l2.5 2.5a7.5 7.5 0 0 1 5 0L17 4c1 1 2 3 2 6a7 7 0 0 1-14 0Z"/>
+          <circle cx="9.5" cy="11.5" r="1" fill="currentColor"/><circle cx="14.5" cy="11.5" r="1" fill="currentColor"/>
+          <path d="M10.5 14.5c.8.7 2.2.7 3 0"/>
+        </svg>
+      </div>
+      <span>PurrCat 分享</span>
+    </div>
+    <div class="topbar-meta">
+      <span id="devicePill" class="pill" style="display:none"></span>
+      <span id="expiryPill" class="pill accent" style="display:none"></span>
+      <button id="themeBtn" class="ghost" title="切换浅色/深色主题" aria-label="切换主题">◐</button>
+    </div>
+  </header>
+
+  <main id="viewRoot">
+    <div class="card center-card">
+      <div class="center-icon">⏳</div>
+      <div style="font-weight:600">正在加载分享内容…</div>
+    </div>
+  </main>
+</div>
+
+<div class="modal" id="previewModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="modalTitle">预览</h3>
+      <a id="modalDl" style="text-decoration:none;display:none"><button class="primary">下载</button></a>
+      <button id="modalClose">关闭</button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+<div id="toast"></div>
+<script>
+(function(){
+  "use strict";
+  const pathParts = location.pathname.split("/").filter(Boolean);
+  const routeKind = pathParts[0] || "share";
+  const token = pathParts[1] || "";
+  const STORAGE_THEME = "galiais_web_dark";
+  const ACCESS_KEY = "galiais_share_access_" + token;
+
+  let accessToken = sessionStorage.getItem(ACCESS_KEY) || "";
+  let currentMeta = null;
+  let folderPath = "";
+  let folderEntries = [];
+  let mdRendered = true;
+  let dropHistory = [];
+  let countdownTimer = null;
+
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("show"), 2400);
+  }
+
+  function applyTheme(dark) {
+    document.documentElement.classList.toggle("dark", dark);
+    localStorage.setItem(STORAGE_THEME, dark ? "1" : "0");
+  }
+  applyTheme(localStorage.getItem(STORAGE_THEME) === "1" || (localStorage.getItem(STORAGE_THEME) === null && matchMedia("(prefers-color-scheme: dark)").matches));
+  $("themeBtn").onclick = () => applyTheme(!document.documentElement.classList.contains("dark"));
+  $("modalClose").onclick = () => $("previewModal").classList.remove("show");
+  $("previewModal").onclick = e => { if (e.target === $("previewModal")) $("previewModal").classList.remove("show"); };
+  document.addEventListener("keydown", e => { if (e.key === "Escape") $("previewModal").classList.remove("show"); });
+
+  function fmtSize(n) {
+    if (n == null || n < 0) return "-";
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+    return (n / 1073741824).toFixed(2) + " GB";
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return "-";
+    const d = new Date(ms);
+    const p = v => String(v).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function fmtCountdown(expMs) {
+    const diff = expMs - Date.now();
+    if (diff <= 0) return "已过期";
+    if (diff > 30 * 86400000) return "本次运行有效";
+    const s = Math.floor(diff / 1000);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    const p = v => String(v).padStart(2, "0");
+    if (d > 0) return `剩余 ${d} 天 ${h} 小时`;
+    if (h > 0) return `剩余 ${h}:${p(m)}:${p(sec)}`;
+    return `剩余 ${p(m)}:${p(sec)}`;
+  }
+
+  function startCountdown(expMs) {
+    clearInterval(countdownTimer);
+    const pill = $("expiryPill");
+    if (!expMs) { pill.style.display = "none"; return; }
+    const update = () => {
+      const txt = fmtCountdown(expMs);
+      pill.textContent = txt;
+      pill.style.display = "inline-flex";
+      pill.className = "pill " + (txt === "已过期" ? "danger" : (expMs - Date.now() < 120000 ? "warn" : "accent"));
+    };
+    update();
+    countdownTimer = setInterval(update, 1000);
+  }
+
+  function authQuery(extra = "") {
+    const parts = [];
+    if (extra) parts.push(extra);
+    if (accessToken) parts.push("access=" + encodeURIComponent(accessToken));
+    return parts.length ? "?" + parts.join("&") : "";
+  }
+
+  function kindSvg(kind, mime, name) {
+    const ext = (name || "").split(".").pop().toLowerCase();
+    if (kind === "drop") return `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
+    if (kind === "folder") return `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`;
+    if (kind === "text" || (mime || "").startsWith("text/")) return `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h6"/></svg>`;
+    if ((mime || "").startsWith("image/") || ["png","jpg","jpeg","gif","webp","svg"].includes(ext)) return `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>`;
+    if ((mime || "").startsWith("video/")) return `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor"/></svg>`;
+    if ((mime || "").startsWith("audio/")) return `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`;
+    return `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>`;
+  }
+
+  function renderMarkdownSafe(md) {
+    const blocks = [];
+    let src = String(md || "").replace(/\r\n/g, "\n");
+    src = src.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+      const idx = blocks.length;
+      blocks.push(`<pre><code>${esc(code)}</code></pre>`);
+      return `\u0000B${idx}\u0000`;
+    });
+    const lines = src.split("\n");
+    const out = [];
+    let inUl = false;
+    const inline = s => esc(s)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">$1</a>');
+    for (const line of lines) {
+      const bm = line.match(/^\u0000B(\d+)\u0000$/);
+      if (bm) { if (inUl) { out.push("</ul>"); inUl = false; } out.push(blocks[Number(bm[1])]); continue; }
+      if (/^###\s+/.test(line)) { if (inUl) { out.push("</ul>"); inUl = false; } out.push(`<h3>${inline(line.slice(4))}</h3>`); continue; }
+      if (/^##\s+/.test(line)) { if (inUl) { out.push("</ul>"); inUl = false; } out.push(`<h2>${inline(line.slice(3))}</h2>`); continue; }
+      if (/^#\s+/.test(line)) { if (inUl) { out.push("</ul>"); inUl = false; } out.push(`<h1>${inline(line.slice(2))}</h1>`); continue; }
+      if (/^>\s?/.test(line)) { if (inUl) { out.push("</ul>"); inUl = false; } out.push(`<blockquote>${inline(line.replace(/^>\s?/, ""))}</blockquote>`); continue; }
+      if (/^[-*]\s+/.test(line)) { if (!inUl) { out.push("<ul>"); inUl = true; } out.push(`<li>${inline(line.slice(2))}</li>`); continue; }
+      if (inUl && !line.trim()) { out.push("</ul>"); inUl = false; continue; }
+      if (!line.trim()) { out.push("<div style='height:8px'></div>"); continue; }
+      out.push(`<p style="margin:6px 0">${inline(line)}</p>`);
+    }
+    if (inUl) out.push("</ul>");
+    return out.join("");
+  }
+
+  async function copyText(text, label = "内容") {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
+      }
+      toast("已复制" + label);
+    } catch {
+      toast("复制失败，请手动选择复制");
+    }
+  }
+
+  function renderUnavailable(title, detail) {
+    $("expiryPill").style.display = "none";
+    $("viewRoot").innerHTML = `
+      <div class="card center-card">
+        <div class="center-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+        </div>
+        <h2 style="margin:0;font-size:18px">${esc(title)}</h2>
+        <p style="margin:0;color:var(--muted);font-size:13.5px">${esc(detail)}</p>
+        <button id="retryBtn" class="tonal" style="margin-top:6px">重新加载</button>
+      </div>`;
+    $("retryBtn").onclick = loadShare;
+  }
+
+  function renderLocked(meta) {
+    $("viewRoot").innerHTML = `
+      <div class="card center-card">
+        <div class="center-icon">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        </div>
+        <h2 style="margin:0;font-size:18px">${esc(meta.kind === "drop" ? "投递箱已加密" : meta.name)}</h2>
+        <p style="margin:0;color:var(--muted);font-size:13px">
+          ${meta.kind === "drop" ? "输入提取码后即可向此手机发送文件或文本。" : "此分享受提取码保护，请输入分享人提供的提取码。"}
+        </p>
+        ${meta.note ? `<div class="note-box" style="width:100%;text-align:left;margin-top:4px">${esc(meta.note)}</div>` : ""}
+        <input id="unlockInput" class="code-input" type="password" maxlength="16" placeholder="输入提取码" autocomplete="off" />
+        <button id="unlockBtn" class="primary" style="width:100%;padding:11px">验证并进入</button>
+        <div id="unlockErr" class="err-msg"></div>
+      </div>`;
+    const submit = async () => {
+      const code = $("unlockInput").value.trim();
+      if (!code) { $("unlockErr").textContent = "请输入提取码"; return; }
+      $("unlockBtn").disabled = true;
+      $("unlockErr").textContent = "";
+      try {
+        const res = await fetch(`/api/quick-transfer/${encodeURIComponent(token)}/unlock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || "提取码错误");
+        accessToken = data.accessToken || "";
+        sessionStorage.setItem(ACCESS_KEY, accessToken);
+        await loadShare();
+      } catch (e) {
+        $("unlockErr").textContent = e.message || "验证失败";
+      } finally {
+        $("unlockBtn").disabled = false;
+      }
+    };
+    $("unlockBtn").onclick = submit;
+    $("unlockInput").onkeydown = e => { if (e.key === "Enter") submit(); };
+    $("unlockInput").focus();
+  }
+
+  function renderDropBox(meta) {
+    document.title = `向 ${meta.deviceName || "PurrCat"} 投递`;
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="hero">
+          <div class="hero-icon">${kindSvg("drop", "", "")}</div>
+          <div class="hero-info">
+            <h1 class="hero-title">来宾投递箱 · ${esc(meta.name)}</h1>
+            <div class="meta-row">
+              <span>发送至 ${esc(meta.deviceName || "PurrCat")}</span>
+              <span>·</span>
+              <span>无需配对工作台，单文件支持最高 512 MB</span>
+            </div>
+          </div>
+          <div class="hero-actions">
+            <button id="copyPageBtn">复制投递链接</button>
+          </div>
+        </div>
+        ${meta.note ? `<div class="note-box">${esc(meta.note)}</div>` : ""}
+      </div>
+
+      <div class="card">
+        <div style="font-weight:600;margin-bottom:10px">上传文件到手机</div>
+        <div id="dropZone" class="drop-zone">
+          <div style="color:var(--accent)">${kindSvg("drop", "", "")}</div>
+          <div style="font-weight:600;font-size:15px">点击选择文件，或直接拖拽到此处</div>
+          <div style="font-size:12.5px;color:var(--muted)">支持一次选择多个文件，上传自动计算 SHA-256 校验</div>
+          <input id="dropFileInput" type="file" multiple style="display:none" />
+        </div>
+        <div id="dropProgressWrap" style="display:none;margin-top:14px">
+          <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px">
+            <span id="dropProgName" style="font-weight:600">正在上传…</span>
+            <span id="dropProgPct" class="mono">0%</span>
+          </div>
+          <div class="progress-track"><div id="dropProgBar" class="progress-bar"></div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:600;margin-bottom:10px">快速发送文本 / 链接 / 代码</div>
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <input id="dropTextTitle" type="text" placeholder="可选文件名，如 notes.md（留空自动命名）" />
+          <textarea id="dropTextBody" rows="4" placeholder="输入或粘贴要发送到手机的文本…"></textarea>
+          <div style="display:flex;justify-content:flex-end">
+            <button id="sendDropTextBtn" class="primary">发送到手机</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="dropHistCard" class="card" style="display:none">
+        <div style="font-weight:600;margin-bottom:10px">本次已投递</div>
+        <div id="dropHistList" style="display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+    `;
+
+    $("copyPageBtn").onclick = () => copyText(location.href, "投递链接");
+    const zone = $("dropZone");
+    const input = $("dropFileInput");
+    zone.onclick = () => input.click();
+    zone.ondragover = e => { e.preventDefault(); zone.classList.add("dragover"); };
+    zone.ondragleave = () => zone.classList.remove("dragover");
+    zone.ondrop = e => { e.preventDefault(); zone.classList.remove("dragover"); uploadDropFiles(e.dataTransfer.files); };
+    input.onchange = e => { uploadDropFiles(e.target.files); e.target.value = ""; };
+    $("sendDropTextBtn").onclick = sendDropText;
+    renderDropHistory();
+  }
+
+  function renderDropHistory() {
+    const card = $("dropHistCard");
+    if (!card) return;
+    if (!dropHistory.length) { card.style.display = "none"; return; }
+    card.style.display = "block";
+    $("dropHistList").innerHTML = dropHistory.map(it => `
+      <div class="drop-item">
+        <span class="pill ok">${it.kind === "text" ? "文本" : "文件"}</span>
+        <div style="flex:1;min-width:0">
+          <div style="font-weight:600;word-break:break-all">${esc(it.name)}</div>
+          <div class="mono" style="font-size:11.5px;color:var(--muted)">${fmtSize(it.size)} · SHA-256 ${esc((it.sha256 || "").slice(0, 12))}…</div>
+        </div>
+      </div>`).join("");
+  }
+
+  function uploadOneDropFile(file) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const url = `/api/drop/${encodeURIComponent(token)}/upload${authQuery("fileName=" + encodeURIComponent(file.name))}`;
+      xhr.open("POST", url);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      if (accessToken) xhr.setRequestHeader("X-Share-Token", accessToken);
+      xhr.upload.onprogress = e => {
+        if (e.lengthComputable) {
+          const pct = Math.round((e.loaded / e.total) * 100);
+          $("dropProgPct").textContent = pct + "%";
+          $("dropProgBar").style.width = pct + "%";
+        }
+      };
+      xhr.onload = () => {
+        try {
+          const data = JSON.parse(xhr.responseText || "{}");
+          if (xhr.status >= 200 && xhr.status < 300 && data.ok) resolve(data.item);
+          else reject(new Error(data.error || `HTTP ${xhr.status}`));
+        } catch { reject(new Error(`HTTP ${xhr.status}`)); }
+      };
+      xhr.onerror = () => reject(new Error("网络中断"));
+      xhr.send(file);
+    });
+  }
+
+  async function uploadDropFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    $("dropProgressWrap").style.display = "block";
+    for (const f of files) {
+      $("dropProgName").textContent = `正在上传 ${f.name}`;
+      $("dropProgPct").textContent = "0%";
+      $("dropProgBar").style.width = "0%";
+      try {
+        const rec = await uploadOneDropFile(f);
+        dropHistory.unshift(rec);
+        renderDropHistory();
+      } catch (e) {
+        toast(`上传 ${f.name} 失败：${e.message}`);
+      }
+    }
+    setTimeout(() => { if ($("dropProgressWrap")) $("dropProgressWrap").style.display = "none"; }, 800);
+    toast(`已投递 ${files.length} 个文件`);
+  }
+
+  async function sendDropText() {
+    const text = $("dropTextBody").value;
+    const title = $("dropTextTitle").value.trim();
+    if (!text.trim()) { toast("请先输入文本内容"); return; }
+    $("sendDropTextBtn").disabled = true;
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (accessToken) headers["X-Share-Token"] = accessToken;
+      const res = await fetch(`/api/drop/${encodeURIComponent(token)}/text`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text, title }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || "发送失败");
+      dropHistory.unshift(data.item);
+      $("dropTextBody").value = "";
+      $("dropTextTitle").value = "";
+      renderDropHistory();
+      toast("文本已发送到手机");
+    } catch (e) {
+      toast("发送失败：" + e.message);
+    } finally {
+      $("sendDropTextBtn").disabled = false;
+    }
+  }
+
+  function renderShareView(meta) {
+    if (meta.kind === "drop") { renderDropBox(meta); return; }
+    document.title = `${meta.name} · PurrCat 分享`;
+    const dlUrl = `/api/quick-transfer/${encodeURIComponent(token)}${authQuery(meta.kind === "folder" ? "zip=1" : "download=1")}`;
+    const inlineUrl = `/api/quick-transfer/${encodeURIComponent(token)}${authQuery("inline=1")}`;
+    const mime = meta.mimeType || "";
+    const ext = (meta.name.split(".").pop() || "").toLowerCase();
+    const isMd = ext === "md" || ext === "markdown" || mime.includes("markdown");
+    const isImg = meta.kind === "file" && (mime.startsWith("image/") || ["png","jpg","jpeg","gif","webp","svg","bmp"].includes(ext));
+    const isVid = meta.kind === "file" && (mime.startsWith("video/") || ["mp4","webm","mov","mkv"].includes(ext));
+    const isAud = meta.kind === "file" && (mime.startsWith("audio/") || ["mp3","wav","ogg","flac","m4a"].includes(ext));
+    const isPdf = meta.kind === "file" && (ext === "pdf" || mime === "application/pdf");
+    const hasText = typeof meta.textPreview === "string";
+    const limitReached = meta.maxDownloads > 0 && meta.downloadCount >= meta.maxDownloads;
+
+    const dlText = meta.kind === "folder" ? "打包下载 ZIP" : "下载文件";
+    const metaBadges = [
+      meta.kind === "folder" ? `${meta.itemCount || 0} 项 · ${fmtSize(meta.size)}` : fmtSize(meta.size),
+      meta.kind === "text" ? "文本分享" : (meta.kind === "folder" ? "文件夹分享" : (ext ? ext.toUpperCase() : "文件")),
+    ];
+    if (meta.maxDownloads > 0) metaBadges.push(`下载 ${meta.downloadCount}/${meta.maxDownloads}`);
+    else if (meta.downloadCount > 0) metaBadges.push(`已下载 ${meta.downloadCount} 次`);
+
+    let stageHtml = "";
+    if (meta.kind === "folder") {
+      stageHtml = `
+        <div class="card stage-card">
+          <div class="stage-head">
+            <div class="crumb-bar" id="folderCrumbs"></div>
+            <input id="folderFilter" type="text" placeholder="筛选当前目录…" style="width:180px;padding:6px 11px;font-size:12.5px" />
+          </div>
+          <div id="folderList" class="folder-list"><div style="padding:26px;text-align:center;color:var(--muted)">正在加载目录…</div></div>
+        </div>`;
+    } else if (isImg) {
+      stageHtml = `
+        <div class="card stage-card">
+          <div class="stage-head"><span class="stage-head-title">图片预览</span><span id="imgDim" class="pill mono"></span></div>
+          <div class="stage-body"><div class="media-stage"><img id="previewImg" src="${inlineUrl}" alt="${esc(meta.name)}" /></div></div>
+        </div>`;
+    } else if (isVid) {
+      stageHtml = `
+        <div class="card stage-card">
+          <div class="stage-head"><span class="stage-head-title">视频预览（支持拖拽进度）</span></div>
+          <div class="stage-body"><div class="media-stage"><video controls playsinline src="${inlineUrl}"></video></div></div>
+        </div>`;
+    } else if (isAud) {
+      stageHtml = `
+        <div class="card stage-card">
+          <div class="stage-head"><span class="stage-head-title">音频预览</span></div>
+          <div class="stage-body"><div class="audio-wrap"><div style="font-weight:600">${esc(meta.name)}</div><audio controls src="${inlineUrl}"></audio></div></div>
+        </div>`;
+    } else if (isPdf) {
+      stageHtml = `
+        <div class="card stage-card">
+          <div class="stage-head">
+            <span class="stage-head-title">PDF 预览</span>
+            <a href="${inlineUrl}" target="_blank" rel="noopener" style="text-decoration:none"><button class="ghost" style="font-size:12px">新标签打开</button></a>
+          </div>
+          <div class="stage-body"><iframe class="pdf-frame" src="${inlineUrl}"></iframe></div>
+        </div>`;
+    } else if (hasText) {
+      const lines = meta.textPreview.split(/\r?\n/).length;
+      stageHtml = `
+        <div class="card stage-card">
+          <div class="stage-head">
+            <span class="stage-head-title">内容预览 · ${lines} 行 · ${meta.textPreview.length} 字</span>
+            ${isMd ? `<button id="toggleMdBtn" class="ghost" style="font-size:12px">切换源码</button>` : ""}
+            <button id="copyBodyBtn" class="tonal" style="padding:5px 12px;font-size:12.5px">复制正文</button>
+          </div>
+          <div class="stage-body" id="textStageBody"></div>
+        </div>`;
+    }
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="hero">
+          <div class="hero-icon">${kindSvg(meta.kind, mime, meta.name)}</div>
+          <div class="hero-info">
+            <h1 class="hero-title">${esc(meta.name)}</h1>
+            <div class="meta-row">${metaBadges.map(b => `<span class="pill">${esc(b)}</span>`).join("")}</div>
+          </div>
+          <div class="hero-actions">
+            ${hasText ? `<button id="heroCopyBtn" class="tonal">复制内容</button>` : ""}
+            <a href="${limitReached ? "javascript:void(0)" : dlUrl}" style="text-decoration:none">
+              <button class="primary" ${limitReached ? "disabled" : ""}>${limitReached ? "下载次数已满" : dlText}</button>
+            </a>
+            <button id="copyShareLinkBtn">复制链接</button>
+          </div>
+        </div>
+        ${meta.note ? `<div class="note-box">${esc(meta.note)}</div>` : ""}
+      </div>
+
+      ${stageHtml}
+
+      ${meta.kind !== "folder" ? `
+      <div class="card trust-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span style="font-weight:600;font-size:13px">完整性校验 · SHA-256</span>
+          <span class="pill ok">局域网点对点直传</span>
+        </div>
+        <div class="hash-row">
+          <div class="hash-val">${esc(meta.sha256)}</div>
+          <button id="copyShaBtn" style="padding:6px 12px;font-size:12px">复制摘要</button>
+        </div>
+      </div>` : ""}
+    `;
+
+    $("copyShareLinkBtn").onclick = () => copyText(location.href, "分享链接");
+    if ($("copyShaBtn")) $("copyShaBtn").onclick = () => copyText(meta.sha256, "SHA-256 摘要");
+    if ($("heroCopyBtn")) $("heroCopyBtn").onclick = () => copyText(meta.textPreview, "正文");
+    if ($("copyBodyBtn")) $("copyBodyBtn").onclick = () => copyText(meta.textPreview, "正文");
+
+    if (isImg && $("previewImg")) {
+      const img = $("previewImg");
+      img.onload = () => { if ($("imgDim")) $("imgDim").textContent = `${img.naturalWidth} × ${img.naturalHeight}`; };
+      img.onclick = () => openModal(meta.name, `<img src="${inlineUrl}" style="max-width:100%;max-height:76vh;display:block;margin:0 auto;border-radius:10px" />`, dlUrl);
+    }
+
+    if (hasText && $("textStageBody")) {
+      const renderTextStage = () => {
+        if (isMd && mdRendered) {
+          $("textStageBody").innerHTML = `<div class="md-view">${renderMarkdownSafe(meta.textPreview)}</div>`;
+          if ($("toggleMdBtn")) $("toggleMdBtn").textContent = "查看源码";
+        } else {
+          $("textStageBody").innerHTML = `<pre class="code-view">${esc(meta.textPreview)}</pre>`;
+          if ($("toggleMdBtn")) $("toggleMdBtn").textContent = "渲染 Markdown";
+        }
+      };
+      renderTextStage();
+      if ($("toggleMdBtn")) $("toggleMdBtn").onclick = () => { mdRendered = !mdRendered; renderTextStage(); };
+    }
+
+    if (meta.kind === "folder") {
+      $("folderFilter").oninput = renderFolderList;
+      loadFolder("");
+    }
+  }
+
+  function openModal(title, html, dlUrl) {
+    $("modalTitle").textContent = title;
+    $("modalBody").innerHTML = html;
+    if (dlUrl) { $("modalDl").href = dlUrl; $("modalDl").style.display = "inline-block"; }
+    else { $("modalDl").style.display = "none"; }
+    $("previewModal").classList.add("show");
+  }
+
+  async function loadFolder(relPath) {
+    folderPath = relPath || "";
+    const headers = accessToken ? { "X-Share-Token": accessToken } : {};
+    try {
+      const res = await fetch(`/api/quick-transfer/${encodeURIComponent(token)}/entries?path=${encodeURIComponent(folderPath)}`, { headers });
+      if (res.status === 401) { accessToken = ""; sessionStorage.removeItem(ACCESS_KEY); return loadShare(); }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      folderEntries = data.entries || [];
+      renderFolderCrumbs();
+      renderFolderList();
+    } catch (e) {
+      $("folderList").innerHTML = `<div style="padding:24px;text-align:center;color:var(--danger)">加载目录失败：${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderFolderCrumbs() {
+    const parts = folderPath.split("/").filter(Boolean);
+    let html = `<span class="crumb ${parts.length === 0 ? "active" : ""}" data-rel="">${esc(currentMeta.name)}</span>`;
+    let acc = "";
+    parts.forEach((p, idx) => {
+      acc = acc ? `${acc}/${p}` : p;
+      html += `<span style="color:var(--subtle)">/</span><span class="crumb ${idx === parts.length - 1 ? "active" : ""}" data-rel="${esc(acc)}">${esc(p)}</span>`;
+    });
+    $("folderCrumbs").innerHTML = html;
+    $("folderCrumbs").querySelectorAll(".crumb").forEach(el => { el.onclick = () => loadFolder(el.dataset.rel); });
+  }
+
+  function renderFolderList() {
+    const q = ($("folderFilter")?.value || "").trim().toLowerCase();
+    const list = folderEntries.filter(e => !q || e.name.toLowerCase().includes(q)).sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+    });
+    if (!list.length) {
+      $("folderList").innerHTML = `<div style="padding:28px;text-align:center;color:var(--muted)">目录为空或无匹配文件</div>`;
+      return;
+    }
+    $("folderList").innerHTML = list.map(e => {
+      const rel = e.relPath || e.name;
+      const dl = `/api/quick-transfer/${encodeURIComponent(token)}${authQuery("entry=" + encodeURIComponent(rel) + "&download=1")}`;
+      return `<div class="folder-row">
+        <div class="folder-name" data-rel="${esc(rel)}" data-dir="${e.isDirectory ? "1" : "0"}" data-mime="${esc(e.mimeType || "")}" data-name="${esc(e.name)}">
+          <span style="color:var(--accent);display:inline-flex">${e.isDirectory ? "📁" : "📄"}</span>
+          <span>${esc(e.name)}</span>
+        </div>
+        <span class="folder-meta hide-xs">${e.isDirectory ? "文件夹" : fmtSize(e.size)}</span>
+        <span class="folder-meta hide-xs">${fmtTime(e.lastModifiedMs)}</span>
+        <div class="row-btns">
+          ${e.isDirectory ? "" : `<a href="${dl}" style="text-decoration:none"><button class="tonal">下载</button></a>`}
+        </div>
+      </div>`;
+    }).join("");
+    $("folderList").querySelectorAll(".folder-name").forEach(el => {
+      el.onclick = () => {
+        if (el.dataset.dir === "1") loadFolder(el.dataset.rel);
+        else previewFolderEntry(el.dataset.rel, el.dataset.name, el.dataset.mime);
+      };
+    });
+  }
+
+  async function previewFolderEntry(rel, name, mime) {
+    const inline = `/api/quick-transfer/${encodeURIComponent(token)}${authQuery("entry=" + encodeURIComponent(rel) + "&inline=1")}`;
+    const dl = `/api/quick-transfer/${encodeURIComponent(token)}${authQuery("entry=" + encodeURIComponent(rel) + "&download=1")}`;
+    if (mime.startsWith("image/")) { openModal(name, `<img src="${inline}" style="max-width:100%;max-height:74vh;display:block;margin:0 auto;border-radius:10px" />`, dl); return; }
+    if (mime.startsWith("video/")) { openModal(name, `<video controls playsinline style="max-width:100%;max-height:74vh;display:block;margin:0 auto;border-radius:10px" src="${inline}"></video>`, dl); return; }
+    if (mime.startsWith("audio/")) { openModal(name, `<audio controls style="width:100%" src="${inline}"></audio>`, dl); return; }
+    if (mime === "application/pdf") { openModal(name, `<iframe class="pdf-frame" src="${inline}"></iframe>`, dl); return; }
+    if (mime.startsWith("text/") || mime.includes("json") || mime.includes("xml")) {
+      openModal(name, `<div style="padding:20px;color:var(--muted)">正在加载…</div>`, dl);
+      try {
+        const res = await fetch(inline);
+        const text = await res.text();
+        $("modalBody").innerHTML = `<pre class="code-view">${esc(text.slice(0, 262144))}</pre>`;
+      } catch (e) { $("modalBody").innerHTML = `<div class="err-msg">${esc(e.message)}</div>`; }
+      return;
+    }
+    location.href = dl;
+  }
+
+  async function loadShare() {
+    if (!token) { renderUnavailable("无效的分享链接", "链接缺少有效的分享标识，请确认是否复制完整。"); return; }
+    const headers = accessToken ? { "X-Share-Token": accessToken } : {};
+    try {
+      const res = await fetch(`/api/quick-transfer/${encodeURIComponent(token)}`, { headers });
+      if (res.status === 404 || res.status === 410) {
+        renderUnavailable("分享已失效", "此分享链接已过期、被分享人撤销，或移动服务器已重新启动。");
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      currentMeta = data;
+      if (data.deviceName) {
+        $("devicePill").textContent = data.deviceName;
+        $("devicePill").style.display = "inline-flex";
+      }
+      startCountdown(data.expiresAtMs);
+      if (data.locked) renderLocked(data);
+      else renderShareView(data);
+    } catch (e) {
+      renderUnavailable("无法加载分享内容", e.message || "请确认当前设备与分享手机处于同一局域网。");
+    }
+  }
+
+  loadShare();
+})();
+</script>
+</body>
+</html>

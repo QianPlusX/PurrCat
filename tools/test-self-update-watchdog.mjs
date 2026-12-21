@@ -11,7 +11,7 @@ const watchdogPath = path.join(repoRoot, "runtime/self-update-watchdog.sh");
 const buildScriptPath = path.join(repoRoot, "runtime/self-build-apk.sh");
 const wdSrc = fs.readFileSync(watchdogPath, "utf8");
 const buildSrc = fs.readFileSync(buildScriptPath, "utf8");
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-watchdog-test-"));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-watchdog-test-"));
 
 function section(source, begin, end) {
   const i = source.indexOf(begin);
@@ -40,12 +40,48 @@ function testSyntaxAndStaticContracts() {
     const r = spawnSync(shellBin, ["-n", file], {encoding: "utf8"});
     assert.equal(r.status, 0, `${shellBin} -n ${file} failed: ${r.stderr}`);
   }
+  for (const name of ["run-linux", "prepare-vm-runtime", "sync-hot-runtime", "chroot-keepalive", "self-update-watchdog"]) {
+    const script = fs.readFileSync(path.join(repoRoot, "runtime", name + ".sh"), "utf8");
+    assert.ok(!script.includes("*) base=/data/user/0/com.galiais.agent/files"), name + " must not fall back to the production app");
+    assert.ok(script.includes("host-identity.sh"), name);
+  }
+  const identity = fs.readFileSync(path.join(repoRoot, "runtime/host-identity.sh"), "utf8");
+  const check = (base, uid, success = true) => runShell(`
+    base=$1
+    mocked_uid=$2
+    stat() { printf '%s' "$mocked_uid"; }
+    ${identity}
+    printf '%s %s %s' "$PKG" "$user_id" "$host_suffix"
+  `, [base, String(uid)], success).stdout;
+  assert.equal(check("/data/data/com.galiais.agent/files", 10234), "com.galiais.agent 0 ");
+  assert.equal(check("/data/user/10/com.galiais.agent.acceptance/files", 1010234),
+    "com.galiais.agent.acceptance 10 -com.galiais.agent.acceptance-1010234");
+  const launcher = fs.readFileSync(path.join(repoRoot, "runtime/run-linux.sh"), "utf8");
+  const lookup = launcher.split("\n").find(line => line.trim().startsWith("apk=$(/system/bin/cmd package path "));
+  assert.ok(lookup);
+  for (const [pkg, user] of [["com.galiais.agent",0],["com.galiais.agent.design",2],["com.galiais.agent.acceptance",10]]) {
+    const result = runShell(`
+      base=$1
+      mocked_uid=$2
+      stat() { printf '%s' "$mocked_uid"; }
+      ${identity}
+      lookup_cmd() { printf 'package:%s' "$*"; }
+      ${lookup.replace("/system/bin/cmd", "lookup_cmd")}
+      printf '%s' "$apk"
+    `, [`/data/user/${user}/${pkg}/files`,String(user*100000+10234)]);
+    assert.equal(result.stdout, `package path --user ${user} ${pkg}`);
+  }
+  check("/data/user/0/com.galiais.agent.design/files", 1010234, false);
+  check("/data/user/0/../com.galiais.agent/files", 10234, false);
+  check("/data/user/0/com.galiais.agent.evil/files", 10234, false);
+  check("/data/user/0/com.galiais.agent/files", 0, false);
+  assert.doesNotMatch(wdSrc, /am start -S/);
   // Ensure no direct Binder command writes to $LOG_FILE or reads directly from $WORK_DIR file
   assert.doesNotMatch(wdSrc, /pm path "\$PKG" > /);
   assert.doesNotMatch(wdSrc, /pm install[^|\n]*< "\$/);
   assert.doesNotMatch(wdSrc, /am start[^\n]*>>"\$LOG_FILE"/);
   assert.doesNotMatch(wdSrc, /cmd package compile[^\n]*>>"\$LOG_FILE"/);
-  assert.match(buildSrc, /WATCHDOG_WORK_DIR="\/data\/adb\/solbraid-self-update"/);
+  assert.match(buildSrc, /WATCHDOG_WORK_DIR="\/data\/adb\/galiais-self-update"/);
 }
 
 function testBinderFdIsolationAtRuntime() {
@@ -67,6 +103,7 @@ function testBinderFdIsolationAtRuntime() {
     BACKUP_APK="$WORK_DIR/last-known-good.apk"
     LOG_FILE="$WORK_DIR/watchdog.log"
     HEARTBEAT_FILE="$PWD/hb-fd.json"
+    user_id=10
     PKG=com.galiais.agent
     ACTIVITY=com.galiais.agent/.MainActivity
     TX_ID=tx-fd-1
@@ -103,6 +140,9 @@ function testBinderFdIsolationAtRuntime() {
     pm() {
       assert_no_workdir_fds || return $?
       case "$1" in
+        path|install|install-create) [ "$2" = --user ] && [ "$3" = 10 ] || return 96 ;;
+      esac
+      case "$1" in
         path) printf 'package:%s\\r\\n\\n' "$PWD/installed/base.apk" ;;
         install-create) echo "Success: created install session [77]" ;;
         install-write) cat >/dev/null; echo "Success: streamed" ;;
@@ -113,6 +153,7 @@ function testBinderFdIsolationAtRuntime() {
     }
     am() {
       assert_no_workdir_fds || return $?
+      [ "$2" = --user ] && [ "$3" = 10 ] || return 96
       printf '{"txId":"%s","ok":1,"versionCode":14,"pid":%s,"processStartTime":%s}\\n' "$TX_ID" "$$" "$expected_start" > "$HEARTBEAT_FILE"
       echo "Starting: Intent { cmp=com.galiais.agent/.MainActivity }"
     }
@@ -126,6 +167,7 @@ function testBinderFdIsolationAtRuntime() {
     publish_backup
     out=$(pm_install_with_optional_dm "$TX_DIR/cand.apk" "$TX_DIR/cand.dm" -r -t)
     case "$out" in *"dmSubmitted=true"*) ;; *) echo "missing dmSubmitted" >&4; exit 1 ;; esac
+    pm_install_stream "$TX_DIR/cand.apk" -r -t
     restore_backup "$(current_backup)"
     launch_and_verify
     exec 1>&3 2>&4 3>&- 4>&- 9<&-
@@ -142,6 +184,7 @@ function testPmExitZeroFailureRejected() {
     log_line() { :; }
     printf 'PK\\003\\004payload' > "$PWD/f.apk"
     printf 'dmdata' > "$PWD/f.dm"
+    user_id=10
     # Simulate Android pm quirk: prints Failure [...] but returns exit code 0!
     pm() {
       case "$1" in
@@ -174,6 +217,7 @@ function testBackupFallbackAndStalePublish() {
     BACKUP_STAGE="$TX_DIR/backup"
     GENERATION="$WORK_DIR/backup-new"
     BACKUP_APK="$WORK_DIR/last-known-good.apk"
+    user_id=10
     PKG=com.galiais.agent
     mkdir -p "$TX_DIR" "$PWD/appdir"
     printf 'PK\\003\\004old-base' > "$PWD/appdir/base.apk"
@@ -186,13 +230,13 @@ function testBackupFallbackAndStalePublish() {
     # pm path returns empty -> cmd package path supplies valid path
     pm() { return 1; }
     cmd() {
-      if [ "$1" = "package" ] && [ "$2" = "path" ]; then
+      if [ "$1" = "package" ] && [ "$2" = "path" ] && [ "$3" = "--user" ] && [ "$4" = "10" ]; then
         printf 'package:%s\\n' "$PWD/appdir/base.apk"
         return 0
       fi
       return 1
     }
-    SOLBRAID_CURRENT_VERSION=14
+    GALIAIS_CURRENT_VERSION=14
     backup_current_apk
     publish_backup
     test "$(cat "$WORK_DIR/current")" = "backup-new"
@@ -231,12 +275,12 @@ function testCandidateVerificationDiskSpaceAndCleanup() {
     test "$(stat -c %s "$LOG_FILE")" -le 300000
 
     # Candidate APK checks
-    SOLBRAID_CANDIDATE_SHA256="${sha.toUpperCase()}"
+    GALIAIS_CANDIDATE_SHA256="${sha.toUpperCase()}"
     verify_candidate_apk "${candPath}"
-    SOLBRAID_CANDIDATE_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+    GALIAIS_CANDIDATE_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
     if verify_candidate_apk "${candPath}"; then exit 1; fi
     case "$LAST_ERR" in *"SHA-256"*) ;; *) exit 1 ;; esac
-    unset SOLBRAID_CANDIDATE_SHA256
+    unset GALIAIS_CANDIDATE_SHA256
     printf 'NOTZIP' > "$PWD/bad.apk"
     head -c 2048 /dev/zero | tr '\\000' 'B' >> "$PWD/bad.apk"
     if verify_candidate_apk "$PWD/bad.apk"; then exit 1; fi
@@ -264,6 +308,7 @@ function testLaunchRetryAndJsonEscaping() {
     STATUS_FILE="$WORK_DIR/status.json"
     LOG_FILE="$WORK_DIR/watchdog.log"
     HEARTBEAT_FILE="$WORK_DIR/hb.json"
+    user_id=10
     PKG=mock
     ACTIVITY=mock/.Main
     TX_ID=tx-retry-1
@@ -303,6 +348,132 @@ function testLaunchRetryAndJsonEscaping() {
   assert.match(parsed.logTail, /第二行测试/);
 }
 
+function testTwoStageRuntimeHealthVerification() {
+  const statusFn = section(wdSrc, "now_sec() {", "LAST_ERR=");
+  const verifyFns = section(wdSrc, "heartbeat_instance() {", "cleanup_staged_src()");
+
+  runShell(`
+    ${statusFn}
+    ${verifyFns}
+    WORK_DIR="$PWD/wd-rt"
+    STATUS_FILE="$WORK_DIR/status.json"
+    LOG_FILE="$WORK_DIR/watchdog.log"
+    HEARTBEAT_FILE="$WORK_DIR/hb.json"
+    user_id=10
+    PKG=mock
+    ACTIVITY=mock/.Main
+    TX_ID=tx-rt-1
+    TARGET_VERSION=15
+    TIMEOUT_SEC=5
+    RUNTIME_TIMEOUT_SEC=4
+    dmSubmitted=false
+    mkdir -p "$WORK_DIR"
+    regular_or_absent() { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; }
+    log_line() { printf '%s\\n' "$1" >> "$LOG_FILE"; }
+    pidof() { echo $$; }
+    expected_start=$(cut -d ' ' -f22 /proc/$$/stat)
+    write_hb() {
+      printf '{"txId":"%s","ok":1,"versionCode":15,"pid":%s,"processStartTime":%s,"runtimeState":"%s","runtimeError":"%s"}\\n' \
+        "$TX_ID" "$$" "$expected_start" "$1" "$2" > "$HEARTBEAT_FILE"
+    }
+
+    # Case 1: starting -> ready passes Stage 2 and records verifying_runtime
+    step=0
+    am() {
+      case "$*" in *"--ez galiaisVerifyRuntime true"*) ;; *) echo "missing verify flag" >&2; return 1 ;; esac
+      write_hb "starting" ""
+      echo "Starting: ok"
+    }
+    sleep() {
+      step=$((step + 1))
+      if [ "$step" -eq 2 ]; then write_hb "ready" ""; fi
+    }
+    launch_and_verify 1
+    test "$VERIFY_RUNTIME_CONFIRMED" -eq 1
+    grep -q '"phase":"verifying_runtime"' "$STATUS_FILE"
+
+    # Case 2: runtimeState=error fails immediately without burning timeout
+    sleep_calls=0
+    am() { write_hb "error" "agent-hub crashed"; echo "Starting: ok"; }
+    sleep() { sleep_calls=$((sleep_calls + 1)); }
+    if launch_and_verify 1; then echo "expected error failure" >&2; exit 1; fi
+    case "$VERIFY_FAIL_REASON" in *"运行环境启动失败"*"agent-hub crashed"*) ;; *) echo "bad reason: $VERIFY_FAIL_REASON" >&2; exit 1 ;; esac
+    test "$sleep_calls" -le 2
+
+    # Case 3: runtimeState=degraded (safe-mode fallback) fails immediately
+    am() { write_hb "degraded" "Root 安全模式已就绪"; echo "Starting: ok"; }
+    sleep() { :; }
+    if launch_and_verify 1; then echo "expected degraded failure" >&2; exit 1; fi
+    case "$VERIFY_FAIL_REASON" in *"安全模式"*) ;; *) echo "bad degraded reason: $VERIFY_FAIL_REASON" >&2; exit 1 ;; esac
+
+    # Case 4: stuck in starting times out and reports runtime timeout
+    am() { write_hb "starting" "connecting"; echo "Starting: ok"; }
+    if launch_and_verify 1; then echo "expected runtime timeout" >&2; exit 1; fi
+    case "$VERIFY_FAIL_REASON" in *"未检测到新版本运行环境就绪"*) ;; *) echo "bad timeout reason: $VERIFY_FAIL_REASON" >&2; exit 1 ;; esac
+
+    # Case 5: legacy APK omitting runtimeState passes cleanly (backwards compat)
+    am() {
+      printf '{"txId":"%s","ok":1,"versionCode":15,"pid":%s,"processStartTime":%s}\\n' "$TX_ID" "$$" "$expected_start" > "$HEARTBEAT_FILE"
+      echo "Starting: ok"
+    }
+    launch_and_verify 1
+    test "$VERIFY_RUNTIME_CONFIRMED" -eq 0
+
+    # Case 6: rollback Stage-1-only verification ignores runtimeState=error
+    am() { write_hb "error" "old env offline"; echo "Starting: ok"; }
+    launch_and_verify 0
+  `);
+}
+
+function testPreserveVerifiedBackupAndRecoverySnapshot() {
+  const copyFn = section(wdSrc, "copy_regular() {", "process_start() (");
+  const backupFns = section(wdSrc, "backup_current_apk() {", "pm_install_stream() {");
+  const cleanupFn = section(wdSrc, "cleanup_stale_artifacts() {", "check_free_space_for_update()");
+
+  runShell(`
+    ${copyFn}
+    ${backupFns}
+    ${cleanupFn}
+    WORK_DIR="$PWD/wd-preserve"
+    TX_DIR="$WORK_DIR/tx-1"
+    BACKUP_STAGE="$TX_DIR/backup"
+    GENERATION="$WORK_DIR/backup-good"
+    BACKUP_APK="$WORK_DIR/last-known-good.apk"
+    LOCK_DIR="$WORK_DIR/update.lock"
+    LOG_FILE="$WORK_DIR/watchdog.log"
+    script_dir="$PWD/mock-scripts"
+    user_id=10
+    PKG=com.galiais.agent
+    mkdir -p "$TX_DIR" "$PWD/app-good" "$script_dir" "$LOCK_DIR"
+    printf 'PK\\003\\004good-apk' > "$PWD/app-good/base.apk"
+    printf '#!/system/bin/sh\\necho ok\\n' > "$script_dir/self-update-watchdog.sh"
+    printf 'PKG=com.galiais.agent\\n' > "$script_dir/host-identity.sh"
+    regular_or_absent() { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; }
+    trusted_directory() { [ -d "$1" ] && [ ! -L "$1" ]; }
+    trusted_file_or_absent() { regular_or_absent "$1"; }
+    pm() { printf 'package:%s\\n' "$PWD/app-good/base.apk"; }
+    backup_current_apk
+    publish_backup
+    test -f "$WORK_DIR/recovery/self-update-watchdog.sh"
+    test -f "$WORK_DIR/recovery/host-identity.sh"
+    cleanup_stale_artifacts
+    test -f "$WORK_DIR/recovery/self-update-watchdog.sh"
+
+    # Unhealthy current build must preserve existing verified backup
+    CURRENT_HEALTHY=false
+    can_preserve_verified_backup
+
+    # Healthy current build replaces backup as usual
+    CURRENT_HEALTHY=true
+    if can_preserve_verified_backup; then exit 1; fi
+
+    # Corrupted existing backup cannot be preserved
+    CURRENT_HEALTHY=false
+    printf 'corrupted' > "$GENERATION/base.apk"
+    if can_preserve_verified_backup; then exit 1; fi
+  `);
+}
+
 try {
   testSyntaxAndStaticContracts();
   testBinderFdIsolationAtRuntime();
@@ -310,6 +481,8 @@ try {
   testBackupFallbackAndStalePublish();
   testCandidateVerificationDiskSpaceAndCleanup();
   testLaunchRetryAndJsonEscaping();
+  testTwoStageRuntimeHealthVerification();
+  testPreserveVerifiedBackupAndRecoverySnapshot();
   console.log("SELF_UPDATE_WATCHDOG_HARDENING_TESTS_PASSED");
 } finally {
   fs.rmSync(tmp, {recursive: true, force: true});

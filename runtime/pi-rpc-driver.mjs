@@ -2,7 +2,9 @@ import {spawn} from "node:child_process";
 import {randomUUID} from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import {isDuplicateErrorAgentText, isSoftAgentErrorReply, isSyntheticInterruptMessageText} from "./acp-driver.mjs";
+import {AcpStreamStallError, isDuplicateErrorAgentText, isSoftAgentErrorReply, isSyntheticInterruptMessageText} from "./acp-driver.mjs";
+import {createProcessStallGuard, LivenessVerdict} from "./liveness-oracle.mjs";
+import {unifiedGatewayModelSpecs, piModelEntry} from "./unified-gateway-models.mjs";
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const SETTLE_FALLBACK_AFTER_END_MS = 1500;
@@ -53,6 +55,18 @@ function normalizePiUsage(rawUsage) {
     cache_read_tokens: cacheRead,
     cache_write_tokens: cacheWrite,
     total_tokens: total,
+  };
+}
+
+function addPiUsage(base, delta) {
+  if (!delta) return base || null;
+  if (!base) return {...delta};
+  return {
+    input_tokens: (base.input_tokens || 0) + (delta.input_tokens || 0),
+    output_tokens: (base.output_tokens || 0) + (delta.output_tokens || 0),
+    cache_read_tokens: (base.cache_read_tokens || 0) + (delta.cache_read_tokens || 0),
+    cache_write_tokens: (base.cache_write_tokens || 0) + (delta.cache_write_tokens || 0),
+    total_tokens: (base.total_tokens || 0) + (delta.total_tokens || 0),
   };
 }
 
@@ -128,7 +142,7 @@ function buildPiConfigOptions({thinkingLevel, availableThinkingLevels, steeringM
 /**
  * 为自定义网关服务商生成隔离的 PI_CODING_AGENT_DIR 覆盖层：
  * - 复用用户基础目录的 settings/auth/extensions/skills/prompts/mcp/AGENTS.md（软链）
- * - 生成仅含 $SOLBRAID_GATEWAY_TOKEN 占位引用的 models.json（绝不将密钥写入磁盘）
+ * - 生成仅含 $GALIAIS_GATEWAY_TOKEN 占位引用的 models.json（绝不将密钥写入磁盘）
  */
 export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, providerInfo, gatewayConfig, sessionId, modelId, agentId = "pi"}) {
   await fs.mkdir(overlayDir, {recursive: true, mode: 0o700});
@@ -179,28 +193,38 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
     : (modelId ? [modelId] : (providerInfo?.model ? [providerInfo.model] : ["default"]));
   const uniqueIds = [...new Set(rawModels.map(m => String(typeof m === "string" ? m : (m?.id || "")).trim()).filter(Boolean))];
   if (modelId && !uniqueIds.includes(modelId)) uniqueIds.unshift(modelId);
+  let capabilityById = new Map();
+  try {
+    const specs = unifiedGatewayModelSpecs({...providerInfo, models: uniqueIds});
+    capabilityById = new Map(specs.map(spec => [spec.id, piModelEntry(spec)]));
+  } catch {}
   const modelsJson = {
     providers: {
-      solbraid: {
+      galiais: {
         name: providerInfo?.name || "PurrCat Gateway",
         baseUrl,
-        apiKey: "$SOLBRAID_GATEWAY_TOKEN",
+        apiKey: "$GALIAIS_GATEWAY_TOKEN",
         api,
         authHeader,
-        models: uniqueIds.map(id => ({
-          id,
-          name: id,
-          reasoning: true,
-          input: ["text", "image"],
-          contextWindow: 200000,
-          maxTokens: 16384,
-          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
-        })),
+        compat: {sendSessionAffinityHeaders: true},
+        models: uniqueIds.map(id => {
+          const cap = capabilityById.get(id);
+          return {
+            id,
+            name: cap?.name || id,
+            reasoning: cap?.reasoning ?? true,
+            input: cap?.input?.length ? cap.input : ["text", "image"],
+            contextWindow: cap?.contextWindow || 200000,
+            maxTokens: cap?.maxTokens || 16384,
+            ...(cap?.thinkingLevelMap ? {thinkingLevelMap: cap.thinkingLevelMap} : {}),
+            cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
+          };
+        }),
       },
     },
   };
   await fs.writeFile(path.join(overlayDir, "models.json"), JSON.stringify(modelsJson, null, 2) + "\n", {mode: 0o600});
-  return {overlayDir, providerKey: "solbraid", defaultModelId: uniqueIds[0] || modelId || "default"};
+  return {overlayDir, providerKey: "galiais", defaultModelId: uniqueIds[0] || modelId || "default"};
 }
 
 /**
@@ -253,7 +277,10 @@ export class PiRpcDriver {
     this.gatewayOverlayDir = null;
     this.gatewayProviderKey = null;
     this.agentCapabilities = {loadSession: true, steer: true, compact: true};
+    this.activeClientRequests = 0;
     this._reqSeq = 0;
+    this._toolSeq = 0;
+    this._exitNotified = false;
   }
 
   async start() {
@@ -283,7 +310,7 @@ export class PiRpcDriver {
     if (this.providerInfo?.id && this.gatewayConfig?.port > 0 && this.gatewayConfig?.token) {
       const baseAgentDir = spawnEnv.PI_CODING_AGENT_DIR || path.join(spawnEnv.HOME || process.env.HOME || "/home/agent", ".pi", "agent");
       const safeSid = String(this.sessionId || randomUUID()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
-      const overlayDir = path.join(baseAgentDir, ".solbraid-sessions", safeSid);
+      const overlayDir = path.join(baseAgentDir, ".galiais-sessions", safeSid);
       const prepared = await preparePiGatewayAgentDir({
         agentId: this.agentId,
         baseAgentDir,
@@ -296,7 +323,7 @@ export class PiRpcDriver {
       this.gatewayOverlayDir = prepared.overlayDir;
       this.gatewayProviderKey = prepared.providerKey;
       spawnEnv.PI_CODING_AGENT_DIR = prepared.overlayDir;
-      spawnEnv.SOLBRAID_GATEWAY_TOKEN = this.gatewayConfig.token;
+      spawnEnv.GALIAIS_GATEWAY_TOKEN = this.gatewayConfig.token;
       if (!baseArgs.includes("--provider")) baseArgs.push("--provider", prepared.providerKey);
       if (prepared.defaultModelId && !baseArgs.includes("--model")) baseArgs.push("--model", prepared.defaultModelId);
     }
@@ -304,27 +331,33 @@ export class PiRpcDriver {
     const child = spawn(cmd, baseArgs, {
       cwd: this.cwd,
       env: spawnEnv,
+      detached: process.platform === "linux",
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;
+    this._exitNotified = false;
     this.stdoutRemainder = Buffer.alloc(0);
 
     child.stdout.on("data", chunk => {
+      if (this.closed || this.child !== child) return;
       this._handleStdoutChunk(chunk);
     });
     child.stderr.on("data", chunk => {
+      if (this.child !== child) return;
       this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-4000);
     });
     child.on("error", err => {
+      if (this.child !== child) return;
       this._failAll(new Error(`无法启动 Pi CLI · ${cmd}：${err.message}`));
     });
     child.on("close", (code, signal) => {
+      if (this.child !== child) return;
       const reason = this.stderrTail.trim()
         ? `Pi RPC 进程已退出 · ${signal || `退出码 ${code}`}：${this.stderrTail.trim().slice(-400)}`
         : `Pi RPC 进程已退出 · ${signal || `退出码 ${code}`}`;
       this.child = null;
       this._failAll(new Error(reason));
-      try { this.onExit?.(); } catch {}
+      this._notifyExit();
     });
 
     // 握手并拉取当前会话状态、可用模型与思考级别
@@ -382,6 +415,7 @@ export class PiRpcDriver {
   }
 
   _handleLine(line) {
+    if (this.closed) return;
     let msg;
     try {
       msg = JSON.parse(line);
@@ -389,6 +423,7 @@ export class PiRpcDriver {
       return;
     }
     if (!msg || typeof msg !== "object") return;
+    this.activePrompt?.stallGuard?.touch();
     if (msg.type === "response") {
       const reqId = msg.id;
       const pending = reqId != null ? this.pending.get(reqId) : null;
@@ -433,6 +468,10 @@ export class PiRpcDriver {
         const norm = normalizePiUsage(ame.message.usage);
         if (norm && active) active.usage = norm;
       } else if (ame.type === "error") {
+        if (active) {
+          active.activeTools.clear();
+          active.syntheticToolIds.length = 0;
+        }
         const reason = String(ame.reason || ame.error?.stopReason || "").toLowerCase();
         if (reason === "aborted" || reason === "cancelled" || reason === "canceled") {
           if (active) active.aborted = true;
@@ -444,25 +483,34 @@ export class PiRpcDriver {
     }
 
     if (type === "message_end") {
-      if (active && evt.message?.role === "assistant") {
-        const sr = String(evt.message.stopReason || "").toLowerCase();
-        if (sr === "aborted" || sr === "cancelled" || sr === "canceled") {
-          active.aborted = true;
-        } else if (sr === "error" && evt.message.errorMessage && !active.lastError) {
-          active.lastError = String(evt.message.errorMessage);
+      if (evt.message?.role === "assistant") {
+        this.onEvent?.({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
+        this.onEvent?.({kind: "acp-update", update: {sessionUpdate: "agent_message_complete"}});
+        if (active) {
+          const sr = String(evt.message.stopReason || "").toLowerCase();
+          if (sr === "aborted" || sr === "cancelled" || sr === "canceled") {
+            active.aborted = true;
+          } else if (sr === "error" && evt.message.errorMessage && !active.lastError) {
+            active.lastError = String(evt.message.errorMessage);
+          }
         }
       }
       return;
     }
 
     if (type === "tool_execution_start") {
-      const toolCallId = String(evt.toolCallId || `pi-tool-${Date.now()}`);
+      const hasExplicitId = Boolean(evt.toolCallId);
+      const toolCallId = hasExplicitId ? String(evt.toolCallId) : `pi-tool-${Date.now()}-${++this._toolSeq}`;
       const toolName = String(evt.toolName || "tool");
       const args = evt.args && typeof evt.args === "object" ? evt.args : {};
       const kind = normalizePiToolKind(toolName);
       const command = kind === "execute" ? String(args.command || args.cmd || "") : undefined;
       const targetPath = typeof args.path === "string" ? args.path : (typeof args.file_path === "string" ? args.file_path : null);
-      if (active) active.toolMeta.set(toolCallId, {toolName, kind, targetPath, command});
+      if (active) {
+        active.toolMeta.set(toolCallId, {toolName, kind, targetPath, command});
+        active.activeTools.add(toolCallId);
+        if (!hasExplicitId) active.syntheticToolIds.push(toolCallId);
+      }
       this.onEvent?.({
         kind: "acp-update",
         update: {
@@ -495,7 +543,20 @@ export class PiRpcDriver {
     }
 
     if (type === "tool_execution_end") {
-      const toolCallId = String(evt.toolCallId || "");
+      let toolCallId = String(evt.toolCallId || "");
+      if (active) {
+        if (toolCallId) {
+          active.activeTools.delete(toolCallId);
+        } else {
+          const synth = active.syntheticToolIds.shift();
+          if (synth) {
+            toolCallId = synth;
+            active.activeTools.delete(synth);
+          } else {
+            active.activeTools.clear();
+          }
+        }
+      }
       const meta = active?.toolMeta?.get(toolCallId);
       const outText = extractPiToolContentText(evt.result);
       const diffText = typeof evt.result?.details?.diff === "string" ? evt.result.details.diff : null;
@@ -520,7 +581,7 @@ export class PiRpcDriver {
 
     if (type === "turn_end") {
       const norm = normalizePiUsage(evt.message?.usage);
-      if (norm && active) active.usage = norm;
+      if (norm && active) active.usage = addPiUsage(active.usage, norm);
       const used = norm ? (norm.input_tokens + norm.output_tokens + norm.cache_read_tokens + norm.cache_write_tokens) : 0;
       const win = Number(this.stateSnapshot?.model?.contextWindow || 0) || 200000;
       if (used > 0) {
@@ -543,6 +604,17 @@ export class PiRpcDriver {
     if (type === "compaction_end") {
       const msgText = evt.aborted ? "上下文压缩已取消" : (evt.errorMessage ? `上下文压缩失败：${evt.errorMessage}` : "Pi 已完成上下文压缩");
       this.onEvent?.({kind: "notice", text: msgText, error: Boolean(evt.errorMessage)});
+      if (!evt.aborted && !evt.errorMessage) {
+        this.request({type: "get_session_stats"}, 5_000).then(stats => {
+          if (stats?.contextUsage && typeof stats.contextUsage.tokens === "number") {
+            const win = stats.contextUsage.contextWindow || Number(this.stateSnapshot?.model?.contextWindow || 0) || 200000;
+            this.onEvent?.({
+              kind: "acp-update",
+              update: {sessionUpdate: "usage_update", used: stats.contextUsage.tokens, size: win},
+            });
+          }
+        }).catch(() => {});
+      }
       return;
     }
 
@@ -556,8 +628,32 @@ export class PiRpcDriver {
       return;
     }
 
+    if (type === "auto_retry_end") {
+      if (evt.success === false && evt.finalError) {
+        this.onEvent?.({kind: "notice", text: `Pi 自动重试失败：${evt.finalError}`, error: true});
+      }
+      return;
+    }
+
+    if (type === "summarization_retry_start") {
+      const attempt = evt.attempt || 1;
+      const maxAttempts = evt.maxAttempts || 3;
+      this.onEvent?.({
+        kind: "acp-update",
+        update: {sessionUpdate: "focus_update", focus: `上下文摘要重试 · 第 ${attempt}/${maxAttempts} 次`},
+      });
+      return;
+    }
+
+    if (type === "extension_error") {
+      const extErr = evt.error || evt.message || "扩展执行出错";
+      this.onEvent?.({kind: "notice", text: `Pi 扩展错误${evt.extensionPath ? ` (${path.basename(String(evt.extensionPath))})` : ""}：${extErr}`, error: true});
+      return;
+    }
+
     if (type === "thinking_level_changed") {
-      if (this.stateSnapshot) this.stateSnapshot.thinkingLevel = evt.thinkingLevel;
+      const nextLevel = evt.level ?? evt.thinkingLevel;
+      if (this.stateSnapshot && nextLevel !== undefined) this.stateSnapshot.thinkingLevel = String(nextLevel);
       this.onEvent?.({
         kind: "acp-update",
         update: {sessionUpdate: "config_option_update", configOptions: this.getConfigOptions()},
@@ -568,6 +664,12 @@ export class PiRpcDriver {
     if (type === "session_info_changed") {
       if (evt.sessionFile) this.sessionFile = evt.sessionFile;
       if (evt.sessionId) this.piSessionId = evt.sessionId;
+      if (typeof evt.name === "string" && evt.name.trim()) {
+        this.onEvent?.({
+          kind: "acp-update",
+          update: {sessionUpdate: "session_title_update", title: evt.name.trim(), explicit: true},
+        });
+      }
       return;
     }
 
@@ -582,12 +684,14 @@ export class PiRpcDriver {
 
     if (type === "agent_end") {
       if (active) {
+        active.activeTools.clear();
+        active.syntheticToolIds.length = 0;
         if (evt.willRetry) return;
-        if (Array.isArray(evt.messages)) {
+        if (!active.usage && Array.isArray(evt.messages)) {
           for (const m of evt.messages) {
             if (m?.role === "assistant" && m?.usage) {
               const norm = normalizePiUsage(m.usage);
-              if (norm) active.usage = norm;
+              if (norm) active.usage = addPiUsage(active.usage, norm);
             }
           }
         }
@@ -610,6 +714,7 @@ export class PiRpcDriver {
     const active = this.activePrompt;
     if (!active) return;
     this.activePrompt = null;
+    active.stallGuard?.stop();
     if (active.endTimer) {
       clearTimeout(active.endTimer);
       active.endTimer = null;
@@ -652,8 +757,8 @@ export class PiRpcDriver {
       }
       return;
     }
-    if (method === "setTitle" && req.title) {
-      this.onEvent?.({kind: "acp-update", update: {sessionUpdate: "session_title_update", title: String(req.title)}});
+    if (method === "setTitle") {
+      // Extension UI `setTitle` only controls the transient terminal window title and must not overwrite the session title.
       return;
     }
     if (method === "setWidget") {
@@ -664,19 +769,29 @@ export class PiRpcDriver {
       return;
     }
     if (method === "set_editor_text") {
+      if (typeof req.text === "string") {
+        this.onEvent?.({kind: "pi-editor-text", text: req.text});
+      }
       return;
     }
     try {
       if (method === "confirm") {
         if (typeof this.onPermissionRequest === "function") {
-          const decision = await this.onPermissionRequest(this.agentId, {
-            title: req.title || "Pi 确认请求",
-            description: req.message || "",
-            options: [
-              {optionId: "allow", name: "确认", kind: "allow_once"},
-              {optionId: "reject", name: "取消", kind: "reject_once"},
-            ],
-          });
+          this.activeClientRequests += 1;
+          let decision;
+          try {
+            decision = await this.onPermissionRequest(this.agentId, {
+              title: req.title || "Pi 确认请求",
+              description: req.message || "",
+              options: [
+                {optionId: "allow", name: "确认", kind: "allow_once"},
+                {optionId: "reject", name: "取消", kind: "reject_once"},
+              ],
+            });
+          } finally {
+            this.activeClientRequests = Math.max(0, this.activeClientRequests - 1);
+            this.activePrompt?.stallGuard?.touch();
+          }
           const confirmed = decision?.outcome?.outcome === "selected" && decision?.outcome?.optionId === "allow";
           this._writeJson({type: "extension_ui_response", id, confirmed});
         } else {
@@ -687,14 +802,25 @@ export class PiRpcDriver {
       if (method === "select" || method === "input" || method === "editor") {
         if (typeof this.onUserInputRequest === "function") {
           const opts = Array.isArray(req.options) ? req.options.map(o => ({label: String(o), value: String(o)})) : [];
-          const decision = await this.onUserInputRequest(this.agentId, {
-            questions: [{
-              id: "value",
-              header: req.title || "Pi 扩展输入",
-              question: req.placeholder || req.prefill || req.title || "请输入内容",
-              options: opts,
-            }],
-          });
+          this.activeClientRequests += 1;
+          let decision;
+          try {
+            decision = await this.onUserInputRequest(this.agentId, {
+              questions: [{
+                id: "value",
+                header: req.title || "Pi 扩展输入",
+                question: method === "editor"
+                  ? (req.placeholder || req.title || "请编辑内容")
+                  : (req.placeholder || req.prefill || req.title || "请输入内容"),
+                options: opts,
+                allowOther: method !== "select",
+                ...(req.prefill ? {prefill: String(req.prefill)} : {}),
+              }],
+            });
+          } finally {
+            this.activeClientRequests = Math.max(0, this.activeClientRequests - 1);
+            this.activePrompt?.stallGuard?.touch();
+          }
           if (decision?.cancelled) {
             this._writeJson({type: "extension_ui_response", id, cancelled: true});
           } else {
@@ -709,7 +835,7 @@ export class PiRpcDriver {
       }
       this._writeJson({type: "extension_ui_response", id, cancelled: true});
     } catch {
-      this._writeJson({type: "extension_ui_response", id, cancelled: true});
+      try { this._writeJson({type: "extension_ui_response", id, cancelled: true}); } catch {}
     }
   }
 
@@ -793,7 +919,19 @@ export class PiRpcDriver {
     return {ok: !res?.cancelled, cancelled: Boolean(res?.cancelled)};
   }
 
-  async prompt(_sessionId, text, {images = [], streamingBehavior = null} = {}) {
+  async prompt(
+    _sessionId,
+    text,
+    {
+      images = [],
+      streamingBehavior = null,
+      stallTimeoutMs = 300_000,
+      toolStallTimeoutMs = 0,
+      tickIntervalMs = 0,
+      procRoot = "/proc",
+      minNoSocketDeadMs,
+    } = {},
+  ) {
     await this.start();
     if (this.activePrompt) {
       throw new Error("Pi 正在执行任务，可用 steer 补充指令或用 follow_up 排队");
@@ -805,8 +943,10 @@ export class PiRpcDriver {
         data: String(img.base64 || img.data),
         mimeType: String(img.mimeType || "image/png"),
       }));
+    const effectiveStallMs = stallTimeoutMs === 0 ? 0 : (Number(stallTimeoutMs) > 0 ? Number(stallTimeoutMs) : 300_000);
+    let promptState;
     const turnPromise = new Promise((resolve, reject) => {
-      this.activePrompt = {
+      promptState = {
         resolve,
         reject,
         text: "",
@@ -815,8 +955,39 @@ export class PiRpcDriver {
         endTimer: null,
         usage: null,
         toolMeta: new Map(),
+        activeTools: new Set(),
+        syntheticToolIds: [],
+        stallGuard: null,
       };
+      if (effectiveStallMs > 0) {
+        promptState.stallGuard = createProcessStallGuard({
+          getPid: () => this.child?.pid || 0,
+          stallTimeoutMs: effectiveStallMs,
+          toolStallTimeoutMs,
+          tickIntervalMs,
+          procRoot,
+          ...(minNoSocketDeadMs !== undefined ? {minNoSocketDeadMs} : {}),
+          hasActiveTools: () => promptState.activeTools.size > 0,
+          hasActiveClientRequest: () => this.activeClientRequests > 0,
+          onStall: (detail) => {
+            if (this.activePrompt !== promptState) return;
+            this.activePrompt = null;
+            if (promptState.endTimer) {
+              clearTimeout(promptState.endTimer);
+              promptState.endTimer = null;
+            }
+            try { this._writeJson({type: "abort"}); } catch {}
+            promptState.reject(new AcpStreamStallError(effectiveStallMs, detail));
+            if (detail?.verdict === LivenessVerdict.DEAD || detail?.verdict === LivenessVerdict.STUCK_INPUT) {
+              this.close({immediate: true});
+            }
+          },
+        });
+      }
+      this.activePrompt = promptState;
     });
+    // 预先挂接空 catch，避免等待 prompt RPC ack 期间子进程退出或停滞引发 unhandledRejection
+    turnPromise.catch(() => {});
     const cmd = {
       type: "prompt",
       message: String(text ?? ""),
@@ -824,7 +995,14 @@ export class PiRpcDriver {
       ...(streamingBehavior ? {streamingBehavior} : {}),
     };
     const ack = await this.request(cmd, 30_000).catch(err => {
-      this.activePrompt = null;
+      if (this.activePrompt === promptState) {
+        promptState.stallGuard?.stop();
+        if (promptState.endTimer) {
+          clearTimeout(promptState.endTimer);
+          promptState.endTimer = null;
+        }
+        this.activePrompt = null;
+      }
       throw err;
     });
     if (ack?.disposition === "handled") {
@@ -905,7 +1083,21 @@ export class PiRpcDriver {
     const updated = await this.request({type: "set_model", provider, modelId}, 15_000);
     const modelObj = updated?.id ? updated : (updated?.model?.id ? updated.model : {provider, id: modelId});
     if (this.stateSnapshot) this.stateSnapshot.model = modelObj;
-    return {model: modelObj, modelId: modelObj?.provider && modelObj?.id ? `${modelObj.provider}/${modelObj.id}` : modelId};
+    const levelsRes = await this.request({type: "get_available_thinking_levels"}, 8_000).catch(() => null);
+    if (Array.isArray(levelsRes?.levels) && levelsRes.levels.length) {
+      this.availableThinkingLevels = levelsRes.levels.map(String);
+    }
+    const configOptions = this.getConfigOptions();
+    this.onEvent?.({
+      kind: "acp-update",
+      update: {sessionUpdate: "config_option_update", configOptions},
+    });
+    return {model: modelObj, modelId: modelObj?.provider && modelObj?.id ? `${modelObj.provider}/${modelObj.id}` : modelId, configOptions};
+  }
+
+  async abortRetry() {
+    await this.start();
+    return await this.request({type: "abort_retry"}, 10_000).catch(() => ({ok: false}));
   }
 
   async setConfigOption(_sessionId, configId, value) {
@@ -1011,16 +1203,38 @@ export class PiRpcDriver {
   }
 
   async cancel(_sessionId, {recycleOnHang = false, onRecycle = null} = {}) {
-    if (this.activePrompt) this.activePrompt.aborted = true;
+    if (this.activePrompt) {
+      this.activePrompt.aborted = true;
+      this.activePrompt.stallGuard?.stop();
+    }
     if (!this.child || this.closed) return;
     try {
       await this.request({type: "abort"}, 6_000);
     } catch {
       if (recycleOnHang) {
-        this.close();
+        this.close({immediate: true});
         try { onRecycle?.(); } catch {}
       }
     }
+  }
+
+  _notifyExit() {
+    if (this._exitNotified) return;
+    this._exitNotified = true;
+    try { this.onExit?.(); } catch {}
+  }
+
+  _killChild(child, signal) {
+    if (!child) return;
+    if (process.platform === "linux" && child.pid) {
+      try {
+        process.kill(-child.pid, signal);
+        return;
+      } catch {}
+    }
+    try {
+      child.kill(signal);
+    } catch {}
   }
 
   _failAll(err) {
@@ -1032,6 +1246,7 @@ export class PiRpcDriver {
     if (this.activePrompt) {
       const active = this.activePrompt;
       this.activePrompt = null;
+      active.stallGuard?.stop();
       if (active.endTimer) clearTimeout(active.endTimer);
       if (active.aborted) {
         active.resolve({text: active.text, stopReason: "cancelled", usage: active.usage, remoteSessionId: this.sessionFile});
@@ -1041,7 +1256,7 @@ export class PiRpcDriver {
     }
   }
 
-  close() {
+  close({immediate = false} = {}) {
     if (this.closed) return;
     this.closed = true;
     const child = this.child;
@@ -1049,18 +1264,33 @@ export class PiRpcDriver {
     this._failAll(new Error("Pi RPC 会话已关闭"));
     if (child) {
       try { child.stdin?.end(); } catch {}
-      const timer = setTimeout(() => {
-        try {
-          if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-        } catch {}
-        setTimeout(() => {
-          try {
-            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-          } catch {}
-        }, 1200).unref?.();
-      }, KILL_GRACE_MS);
-      timer.unref?.();
-      child.once("close", () => clearTimeout(timer));
+      let killTimer = null;
+      let sigkillTimer = null;
+      const reap = () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          this._killChild(child, "SIGTERM");
+        }
+        sigkillTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            this._killChild(child, "SIGKILL");
+          }
+        }, 1200);
+        sigkillTimer.unref?.();
+      };
+      if (immediate) {
+        reap();
+      } else {
+        killTimer = setTimeout(reap, KILL_GRACE_MS);
+        killTimer.unref?.();
+      }
+      child.once("close", () => {
+        if (killTimer) clearTimeout(killTimer);
+        if (sigkillTimer) clearTimeout(sigkillTimer);
+        if (process.platform === "linux" && child.pid) {
+          try { process.kill(-child.pid, "SIGTERM"); } catch {}
+        }
+      });
     }
+    this._notifyExit();
   }
 }

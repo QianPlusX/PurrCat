@@ -270,6 +270,9 @@ class NetworkResilienceTest {
             "网络连接被对端重置，Codex 正在自动重试…",
             "后台网络受限，等待锁屏解除或网络恢复后自动重连（第 2/5 次）…",
             "正在重连 Claude Code 并继续任务（第 1/3 次）…",
+            "网络已恢复，正在重连 Antigravity…",
+            "代理或 TLS 连接中断，等待网络恢复后自动重连 · 第 1/10 次",
+            "网络或代理连接中断导致模型配置未加载，15 秒后重建连接 · 第 5/10 次",
         )
         for (sample in transientSamples) {
             assertTrue("Expected transient network focus: $sample", isTransientNetworkStatusFocus(sample))
@@ -828,7 +831,7 @@ class NetworkResilienceTest {
         assertEquals(listOf(user, TimelineItem.Notice("a-raw", cleanLocationErr, error = true)), normalized)
 
         // 旧快照缓存反序列化时即刻升格为错误 Notice，保证秒开首帧不闪现黑色 `⚠ ...`
-        val tmpDir = Files.createTempDirectory("solbraid-soft-err-snap").toFile()
+        val tmpDir = Files.createTempDirectory("galiais-soft-err-snap").toFile()
         try {
             val cache = ConversationSnapshotCache(tmpDir)
             val key = ConversationKey(EngineKind.of("antigravity"), "sess-err-render")
@@ -921,7 +924,7 @@ class NetworkResilienceTest {
         assertFalse(hasCurrentTurnNotice(listOf(realUser, TimelineItem.Notice("i1", "已中断", error = false), TimelineItem.UserMessage("u2", "下一轮")), "已中断", error = false))
 
         // 6. 旧快照缓存反序列化时自动过滤 `[Request interrupted by user]` 与重复报错助手文本
-        val tmpDir = Files.createTempDirectory("solbraid-synth-snap").toFile()
+        val tmpDir = Files.createTempDirectory("galiais-synth-snap").toFile()
         try {
             val cache = ConversationSnapshotCache(tmpDir)
             val key = ConversationKey(EngineKind.CLAUDE, "sess-int-snap")
