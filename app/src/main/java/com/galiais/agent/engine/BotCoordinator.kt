@@ -774,7 +774,10 @@ internal class BotCoordinator(
             }
             val images = loadBotImageAttachments(task.attachments)
             verify()
-            detail = "执行未完成，请查看原会话"
+            // 哨兵：此后若 verify()/guard 抛出，会把 detail 覆写成可操作的中文原因；
+            // 未被覆写说明失败来自引擎、工作树或宿主状态，这类异常原文可能夹带密钥或路径，
+            // 不能写进跨房间共享的 BotStep，只按引擎归类并交由 host.warn 落日志。
+            detail = ""
             val role = if (room.canEdit && step.approval != BotApproval.READ_ONLY || engine.isNativePermissionBotEngine)
                 "Bot 执行" else BOT_DISCUSSION_ROLE
             val reply = host.execute(key, prompt, role, effectiveCwd, images = images) {
@@ -840,11 +843,17 @@ internal class BotCoordinator(
                 report("failed")
             }
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             if (generation == epoch && state.value.space?.env == env && env == host.environment) {
-                persist(step.copy(phase = BotPhase.FAILED, text = detail))
+                // detail 由 verify()/guard 写入可操作的中文原因，优先使用。
+                // 其余失败来自工作树、会话创建或引擎本身，原文可能夹带密钥、令牌或本地路径，
+                // 不能写进跨房间共享的 BotStep（BotCodec.encode 也不得包含），只做白名单分类；
+                // 完整异常只落 logcat，用户在原会话时间线仍能看到引擎自己写入的具体错误。
+                val reason = detail.ifBlank { botExecutionFailureReason(e) }
+                persist(step.copy(phase = BotPhase.FAILED, text = reason))
                 report("failed")
-                host.notify("${waiting.name} · $detail")
+                host.notify("${waiting.name} · $reason")
+                android.util.Log.w("GALIAIS", "Bot 成员执行失败：${waiting.name} · ${step.stepKey}", e)
             }
         }
     }
@@ -1048,4 +1057,69 @@ internal fun parseAdversarialVerdict(responses: List<Pair<String, String>>): Bot
         minorCount = minors,
         reviewerVerdicts = reviewerVerdicts,
     )
+}
+
+/**
+ * 代码内硬编码的失败文案：由 verify()/guard/check 抛出，已是可操作的中文，不含密钥或本地路径，
+ * 可以原样写进 BotStep。网络返回的异常文本不在此列（可能夹带上游响应体）。
+ */
+private val BOT_SAFE_FAILURE_REASONS = listOf(
+    "项目信任已撤销",
+    "运行环境已停止",
+    "运行环境未就绪",
+    "服务商已停用或移除",
+    "服务商不可用",
+    "维护服务商已变化",
+    "Agent 不可用",
+    "Agent 未安装或不可用",
+    "会话服务商已切换，请重试",
+    "会话正在提交",
+    "该会话正在执行，请先停止后重试",
+    "该会话已有任务正在等待完成",
+    "请先选择可用的服务商",
+    "请先结束当前任务再切换模型",
+    "请先结束当前任务再切换服务商",
+    "运行环境尚未就绪",
+    "运行环境已停止",
+    "运行环境已切换",
+    "运行环境或 Agent 服务不可用",
+    "模型已变更，请重新选择",
+    "执行策略已变化，请重新发送任务",
+)
+
+/** Claude/Codex 轮次 stopReason 到用户可读原因的映射。 */
+private val BOT_STOP_REASON_LABELS = mapOf(
+    "max_tokens" to "模型输出达到上限被截断，请让它继续或缩小任务范围",
+    "refused" to "模型拒绝了本次请求，请调整提示词或切换模型",
+    "pause_turn" to "模型请求暂停，请在原会话确认后继续",
+)
+
+/**
+ * 把引擎/工作树/宿主异常归类成可安全写进 BotStep 的短句。
+ *
+ * 只有两类文案允许原样透出：代码内硬编码的可操作中文（[botExecutionFailureReason] 白名单），
+ * 以及登录失效、运行环境不可用、并发占用等固定场景。其余一律退回通用文案。
+ * 原始异常只落 logcat：其中可能夹带密钥、令牌或本地路径，而 BotStep 会被编码进跨房间
+ * 共享的记录并在成员间同步，不能承载这些内容。
+ */
+private fun botExecutionFailureReason(error: Exception): String {
+    val raw = error.message?.trim().orEmpty()
+    if (raw.isEmpty()) return "执行未完成，请查看原会话"
+    BOT_SAFE_FAILURE_REASONS.firstOrNull { raw == it }?.let { return it }
+    if (raw.startsWith("登录凭据已失效")) return "登录凭据已失效，请在设置中重新登录后重试"
+    if (raw.startsWith("Claude Code 任务未完成：") || raw.startsWith("Codex 任务未完成：")) {
+        val reason = raw.substringAfterLast("：").trim()
+        return BOT_STOP_REASON_LABELS[reason] ?: "模型未正常结束本轮，请在原会话查看后重试"
+    }
+    return when {
+        raw.contains("运行环境") || raw.contains("Agent 服务") || raw.contains("外部 Agent 服务") ->
+            "运行环境或 Agent 服务不可用，请重新打开运行环境后重试"
+        raw.contains("服务商") || raw.contains("模型已变更") || raw.contains("模型已变化") ->
+            "会话服务商或模型已变化，请重新发送任务"
+        raw.contains("已有任务") || raw.contains("正在提交") || raw.contains("正在执行") ->
+            "该成员仍在执行其他任务，请稍后重试"
+        raw.contains("已中断") || raw.contains("已取消") ->
+            "该成员的任务被中断，请重新发送"
+        else -> "执行未完成，请查看原会话"
+    }
 }

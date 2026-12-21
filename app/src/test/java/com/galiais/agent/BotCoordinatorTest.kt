@@ -844,8 +844,42 @@ class BotCoordinatorTest {
         idle()
         val second = data.rounds.last()
         assertEquals(BotPhase.FAILED, second.steps[0].phase)
+        // 未归类的异常原文可能夹带密钥或本地路径，不得写进跨房间共享的 BotStep。
+        assertFalse(BotCodec.encode(second).contains("boom"))
+        assertEquals("执行未完成，请查看原会话", second.steps[0].text)
         assertEquals(BotPhase.DONE, second.steps[1].phase)
         assertTrue(second.steps.drop(2).all { it.phase == BotPhase.STOPPED })
+    }
+
+    @Test fun loginFailureIsReportedAsActionableChineseReason() = runScenario {
+        send("登录失效", mode = BotMode.PARALLEL, room = direct)
+        waitCalls(1)
+        active.single().completeExceptionally(IllegalStateException("登录凭据已失效（HTTP 401）"))
+        idle()
+        val step = data.rounds.last().steps.single()
+        assertEquals(BotPhase.FAILED, step.phase)
+        assertEquals("登录凭据已失效，请在设置中重新登录后重试", step.text)
+    }
+
+    @Test fun runtimeStoppedFailurePointsAtRuntimeInsteadOfGenericText() = runScenario {
+        send("运行环境停止", mode = BotMode.PARALLEL, room = direct)
+        waitCalls(1)
+        active.single().completeExceptionally(IllegalStateException("运行环境已停止"))
+        idle()
+        val step = data.rounds.last().steps.single()
+        assertEquals(BotPhase.FAILED, step.phase)
+        // 「运行环境已停止」是代码内硬编码文案，可安全透出。
+        assertEquals("运行环境已停止", step.text)
+    }
+
+    @Test fun failedStepKeepsGenericReasonWhenEngineErrorHasNoMessage() = runScenario {
+        send("无消息失败", mode = BotMode.PARALLEL, room = direct)
+        waitCalls(1)
+        active.single().completeExceptionally(RuntimeException())
+        idle()
+        val step = data.rounds.last().steps.single()
+        assertEquals(BotPhase.FAILED, step.phase)
+        assertEquals("执行未完成，请查看原会话", step.text)
     }
 
     @Test fun steerTargetsRunningStepAndSkipUnlocksPanelChair() = runScenario {
