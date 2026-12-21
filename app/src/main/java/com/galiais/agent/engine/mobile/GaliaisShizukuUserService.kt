@@ -50,6 +50,7 @@ class GaliaisShizukuUserService : IGaliaisShizukuService.Stub() {
 
     override fun destroy() {
         cancelCurrent()
+        runCatching { MobileDisplayHost.release() }
         runCatching { watchdog.shutdownNow() }
         exitProcess(0)
     }
@@ -147,6 +148,16 @@ class GaliaisShizukuUserService : IGaliaisShizukuService.Stub() {
         // 中断可能正在阻塞执行的持久化 Shell 与其整个进程组，并关闭流确保 readLine() 立刻解阻
         killShellProcessGroup(shellPgid, shellProcess, shellReader, shellWriter)
     }
+
+    // 独立副屏：本进程即 shell 域（uid 2000），可直接创建 VirtualDisplay；
+    // 不用 LocalSocket 是因为 SELinux 拒绝 shell → untrusted_app 的 connectto。
+    override fun createPrivateDisplay(): Int = MobileDisplayHost.create()
+
+    override fun closePrivateDisplay() {
+        runCatching { MobileDisplayHost.release() }
+    }
+
+    override fun screenshotPrivateDisplay(): ParcelFileDescriptor = MobileDisplayHost.screenshotFd()
 
     private fun closePersistentShellLocked() {
         val pgid = shellPgid

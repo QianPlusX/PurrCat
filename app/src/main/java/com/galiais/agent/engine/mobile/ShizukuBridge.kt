@@ -161,7 +161,7 @@ internal class ShizukuBridge(private val app: Application) {
         }.getOrDefault(false)
     }
 
-    private suspend fun ensureService(): IGaliaisShizukuService = bindMutex.withLock {
+    internal suspend fun ensureService(): IGaliaisShizukuService = bindMutex.withLock {
         val existing = service
         if (existing != null && runCatching { existing.asBinder().pingBinder() }.getOrDefault(false)) {
             return existing

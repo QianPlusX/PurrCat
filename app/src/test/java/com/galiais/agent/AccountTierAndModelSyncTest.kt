@@ -145,6 +145,17 @@ class AccountTierAndModelSyncTest {
         assertTrue(selfBuildHost.contains("RuntimeKeepAliveManager.trustedHostScriptCommand"))
         assertTrue(mobile.contains("mFocusedApp="))
         assertFalse(mobile.contains("GaliaisAccessibilityService.instance!!.dumpUiTree"))
+        // 独立副屏：SELinux 拒绝 shell 域 connectto untrusted_app 域的抽象 socket，
+        // 副屏必须由 Shizuku UserService（shell 域）经 binder 创建/截图/释放，不能再走 LocalSocket。
+        val aidl = File(repo, "app/src/main/aidl/com/galiais/agent/engine/mobile/IGaliaisShizukuService.aidl").readText()
+        assertTrue(aidl.contains("int createPrivateDisplay()"))
+        assertTrue(aidl.contains("ParcelFileDescriptor screenshotPrivateDisplay()"))
+        val displaySession = File(repo, "app/src/main/java/com/galiais/agent/engine/mobile/MobileDisplaySession.kt").readText()
+        assertFalse(displaySession.contains("LocalServerSocket"))
+        assertTrue(displaySession.contains("service.screenshotPrivateDisplay()"))
+        assertTrue(displaySession.contains("service.closePrivateDisplay()"))
+        assertFalse(mobile.contains("MobileDisplayHost \$name"))
+        assertTrue(mobile.contains("MobileDisplaySession.start(shizuku)"))
 
         val mainActivity = File(repo, "app/src/main/java/com/galiais/agent/MainActivity.kt").readText()
         val onNewIntentSection = mainActivity.substringAfter("override fun onNewIntent").substringBefore("private fun handleIncomingShareIntent")

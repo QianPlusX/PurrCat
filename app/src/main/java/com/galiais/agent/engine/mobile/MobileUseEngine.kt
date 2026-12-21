@@ -1674,9 +1674,10 @@ class MobileUseEngine(
             if (displayPackage != null && displayPackage != pkg) closeDisplay()
             val create = privateDisplay == null
             if (create) {
-                val session = MobileDisplaySession.start(backend, app.applicationInfo.sourceDir) { command ->
-                    check(privilegedExec(backend, command)?.exitCode == 0) { "启动副屏服务失败" }
-                }
+                // 副屏在 Shizuku UserService（shell 域）里创建，经 binder 调用：
+                // 原先 app 建 LocalServerSocket + shell 里的 app_process 去连，被 SELinux
+                // connectto（shell → untrusted_app）拒绝，副屏服务永远起不来。
+                val session = MobileDisplaySession.start(shizuku)
                 privateDisplay = session
             }
             var launching = false

@@ -2,62 +2,53 @@ package com.galiais.agent.engine.mobile
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.LocalServerSocket
-import android.net.LocalSocket
-import android.system.Os
-import android.system.OsConstants
-import android.system.StructPollfd
-import com.galiais.agent.quote
-import java.io.DataInputStream
+import android.os.ParcelFileDescriptor
 import java.io.Closeable
-import java.util.UUID
 
-internal class MobileDisplaySession private constructor(val id: Int, private val socket: LocalSocket) : Closeable {
+/**
+ * 独立副屏会话：VirtualDisplay 由 Shizuku UserService 进程（shell 域 uid 2000）创建并持有，
+ * 本类只保存 displayId 与 binder 代理，截图/释放都走 Shizuku binder。
+ *
+ * 旧实现用 LocalSocket（app 当 server、shell 里的 app_process 当 client），但在 enforcing
+ * SELinux 上被 avc denied connectto（shell → untrusted_app）拒绝，副屏服务永远启动不起来。
+ */
+internal class MobileDisplaySession private constructor(
+    val id: Int,
+    private val service: IGaliaisShizukuService,
+) : Closeable {
     fun screenshot(): Bitmap {
-        socket.outputStream.write('S'.code)
-        val input = DataInputStream(socket.inputStream)
-        val size = input.readInt()
-        check(size in 1..8_000_000) { "副屏暂时没有画面，请重试" }
-        val bytes = ByteArray(size)
-        input.readFully(bytes)
+        val pfd: ParcelFileDescriptor? = try {
+            service.screenshotPrivateDisplay()
+        } catch (e: Exception) {
+            throw IllegalStateException("副屏读取画面失败：${e.message}", e)
+        }
+        val bytes = try {
+            if (pfd == null) ByteArray(0) else ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
+        } catch (e: Exception) {
+            throw IllegalStateException("副屏读取画面失败：${e.message}", e)
+        }
+        check(bytes.isNotEmpty()) { "副屏暂时没有画面，请重试" }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: error("副屏图像无效")
     }
 
-    override fun close() { socket.close() }
+    override fun close() {
+        runCatching { service.closePrivateDisplay() }
+    }
 
     companion object {
         fun supported(backend: MobileBackendKind) =
             android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
                 (backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU)
 
-        suspend fun start(
-            backend: MobileBackendKind,
-            apkPath: String,
-            launch: suspend (String) -> Unit,
-        ): MobileDisplaySession {
-            check(supported(backend)) { "当前系统或驱动不支持独立副屏" }
-            val name = "galiais-display-" + UUID.randomUUID()
-            val server = LocalServerSocket(name)
-            try {
-                // Root 单次命令结束会回收整个进程组。副屏服务由会话套接字管理，断开时释放。
-                val launcher = if (backend == MobileBackendKind.ROOT) "/system/bin/setsid " else ""
-                launch(
-                    "CLASSPATH=${quote(apkPath)} ${launcher}/system/bin/app_process /system/bin " +
-                        "com.galiais.agent.engine.mobile.MobileDisplayHost $name </dev/null >/dev/null 2>&1 &",
-                )
-                val wait = StructPollfd().apply { fd = server.fileDescriptor; events = OsConstants.POLLIN.toShort() }
-                check(Os.poll(arrayOf(wait), 8000) > 0) { "副屏服务未启动，请检查 Root 或 Shizuku 授权" }
-                val socket = server.accept()
-                try {
-                    check(socket.peerCredentials.uid in setOf(0, 2000)) { "副屏服务身份无效" }
-                    socket.soTimeout = 8000
-                    val input = DataInputStream(socket.inputStream)
-                    val id = input.readInt()
-                    if (id < 0) error("无法创建独立副屏：" + input.readUTF())
-                    check(id > 0) { "系统未分配独立副屏" }
-                    return MobileDisplaySession(id, socket)
-                } catch (e: Throwable) { socket.close(); throw e }
-            } finally { server.close() }
+        suspend fun start(bridge: ShizukuBridge): MobileDisplaySession {
+            val svc = bridge.ensureService()
+            val id = try {
+                svc.createPrivateDisplay()
+            } catch (e: Exception) {
+                throw IllegalStateException("副屏服务未启动：${e.message ?: "请检查 Root 或 Shizuku 授权"}", e)
+            }
+            check(id > 0) { "系统未分配独立副屏" }
+            return MobileDisplaySession(id, svc)
         }
     }
 }

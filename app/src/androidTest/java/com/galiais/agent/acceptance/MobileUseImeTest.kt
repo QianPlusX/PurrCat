@@ -22,6 +22,7 @@ import com.galiais.agent.engine.mobile.MobileBackendKind
 import com.galiais.agent.engine.mobile.MobileDisplaySession
 import com.galiais.agent.engine.mobile.MobileStopMode
 import com.galiais.agent.engine.mobile.MobileStopOverlay
+import com.galiais.agent.engine.mobile.ShizukuBridge
 import com.galiais.agent.engine.mobile.setMobileText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -159,16 +160,9 @@ class MobileUseImeTest {
         test: suspend (MobileDisplaySession) -> Unit,
     ) {
         verifyMainImeUnchanged {
-            var pid = 0
-            MobileDisplaySession.start(backend, app.applicationInfo.sourceDir) { command ->
-                pid = launchHost(command)
-            }.use { display ->
+            // 副屏统一由 Shizuku UserService（shell 域）经 binder 创建，Root 与 Shizuku 后端走同一路径。
+            MobileDisplaySession.start(ShizukuBridge(app.applicationContext as android.app.Application)).use { display ->
                 check(display.id > 0 && displays.getDisplay(display.id) != null)
-                if (backend == MobileBackendKind.ROOT) {
-                    // Root commands reap their process group when they finish.
-                    val group = shell("cat /proc/$pid/stat").substringAfterLast(") ").split(' ')[2].toInt()
-                    assertEquals("display host must own its group", pid, group)
-                }
                 // Verify routing before any editor can request an IME on a user's display.
                 assertEquals("Mobile Use display IME policy", 2, displayImePolicy(display.id))
                 test(display)
