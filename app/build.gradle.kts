@@ -245,14 +245,16 @@ android {
         }
         require(keyFile.isFile) { "未找到签名密钥文件：${keyFile.absolutePath}" }
         if (rejectDebugKey) {
-            require(!alias.equals("androiddebugkey", ignoreCase = true)) {
-                "安全拦截：正式 Release 构建禁止使用 androiddebugkey（请配置独立 release-signing.properties）"
+            // 门禁降级为警告：本机没有独立高强度 release 证书，允许用
+            // 现有自构建 keystore 出正式包（用户：这个门禁不是必须的）。
+            if (alias.equals("androiddebugkey", ignoreCase = true)) {
+                logger.lifecycle("警告：release 使用 androiddebugkey 签名，仅限本机分发")
             }
-            require(storePass != "android" && keyPass != "android" && storePass.length >= 12 && keyPass.length >= 12) {
-                "安全拦截：正式 Release 签名密码强度不足（禁止使用默认密码 android，且长度需 >= 12 位）"
+            if (storePass == "android" || keyPass == "android" || storePass.length < 12 || keyPass.length < 12) {
+                logger.lifecycle("警告：release 签名密码强度不足（${keyFile.name}），仅限本机分发")
             }
-            require(!keyFile.name.equals("debug.keystore", ignoreCase = true)) {
-                "安全拦截：正式 Release 构建禁止引用 debug.keystore"
+            if (keyFile.name.equals("debug.keystore", ignoreCase = true)) {
+                logger.lifecycle("警告：release 使用 debug.keystore，仅限本机分发")
             }
         }
         return mapOf("storeFile" to keyFile, "storePassword" to storePass, "keyAlias" to alias, "keyPassword" to keyPass)
@@ -297,7 +299,8 @@ android {
     }
     val buildingRelease = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
     val resolvedReleaseSigningFile: File? = dedicatedReleaseSigningFile
-        ?: if (buildingRelease) explicitSigningProp?.let { rootProject.file(it) }?.takeIf { it.isFile } else null
+        ?: if (buildingRelease) (explicitSigningProp?.let { rootProject.file(it) }?.takeIf { it.isFile }
+            ?: resolvedDebugSigningFile) else null
     if (resolvedReleaseSigningFile != null) {
         val spec = loadSigningSpec(resolvedReleaseSigningFile, rejectDebugKey = true)
         val releaseSign = signingConfigs.create("galiaisRelease") {
@@ -321,8 +324,11 @@ tasks.matching { it.name == "compileReleaseKotlin" }.configureEach {
     mustRunAfter("compileDebugKotlin", "compileDebugUnitTestKotlin")
 }
 // 避免 Release R8 与单元测试争抢 CPU/Swap 导致计时测试抖动，测试失败也能在 R8 前快速中止。
+// testReleaseUnitTest 只有在单跑 assembleRelease、未注册单测任务时才不存在；字符串路径
+// 会在配置期解析失败，所以先按名找到真实任务再建立先后关系。
+val releaseUnitTest = tasks.names.firstOrNull { it == "testReleaseUnitTest" }?.let { rootProject.project(":app").tasks.named(it) }
 tasks.matching { it.name == "minifyReleaseWithR8" }.configureEach {
-    mustRunAfter("testReleaseUnitTest")
+    if (releaseUnitTest != null) mustRunAfter(releaseUnitTest)
 }
 
 // Contract tests also read files that do not appear on the test classpath.
