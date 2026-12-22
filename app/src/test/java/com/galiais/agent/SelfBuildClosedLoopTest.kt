@@ -313,7 +313,7 @@ class SelfBuildClosedLoopTest {
         val gradleKts = File(repoRoot, "app/build.gradle.kts").readText(Charsets.UTF_8)
         assertTrue(
             "build.gradle.kts must not validate debug signing props as release keystore during debug builds",
-            gradleKts.contains("if (buildingRelease) explicitSigningProp"),
+            gradleKts.contains("if (buildingRelease) (explicitSigningProp"),
         )
     }
 
