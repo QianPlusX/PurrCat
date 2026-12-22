@@ -585,7 +585,7 @@ fun LazyListScope.turnBlockItems(
                                     topFadeHeight = 20.dp,
                                     bottomFadeHeight = 24.dp,
                                     rampDistance = 20.dp,
-                                    overlay = G.surface,
+                                    overlay = G.canvas,
                                 )
                                 .verticalScroll(traceScroll),
                             verticalArrangement = Arrangement.spacedBy(ChatTimelineItemSpacing),
