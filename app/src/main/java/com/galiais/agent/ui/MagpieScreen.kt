@@ -1,18 +1,11 @@
 package com.galiais.agent.ui
 
-import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -27,10 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,17 +30,14 @@ import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.setMagpieAutoStart
-import com.galiais.agent.engine.magpie.MAGPIE_WEB_PORT
 import com.galiais.agent.engine.magpie.MagpiePhase
 import com.galiais.agent.engine.magpie.MagpieState
-import com.galiais.agent.engine.magpie.magpieGatewayBaseUrl
 import com.galiais.agent.ui.ds.SolLayoutSpec
 import kotlinx.coroutines.launch
 
-/** 内置 magpie 网关：状态、启动开关与内嵌网页控制台。 */
+/** 内置 magpie 网关：状态、启动开关与网页控制台入口。 */
 @Composable
 fun MagpieScreen(
     app: GaliaisApplication,
@@ -100,6 +87,7 @@ fun MagpieScreen(
             onCopyGateway = { copy("网关地址", state.gatewayBaseUrl) },
             onCopyWeb = { copy("网页地址", state.webUrl) },
             onOpenBrowser = { openInBrowser(context, state.webUrl) },
+            onOpenInAppBrowser = { app.openInAppBrowser(url = state.webUrl) },
             onOpenRuntime = onOpenRuntime,
             modifier = Modifier.padding(horizontal = SolLayoutSpec.PageGutter),
         )
@@ -111,23 +99,13 @@ fun MagpieScreen(
                 onCheckedChange = app.settings::setMagpieAutoStart,
             )
         }
-        if (state.running) {
-            MagpieWebPanel(
-                url = state.webUrl,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = SolLayoutSpec.PageGutter),
-            )
-        } else {
-            MagpieIdlePanel(
-                state = state,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = SolLayoutSpec.PageGutter),
-            )
-        }
+        MagpieLogPanel(
+            state = state,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = SolLayoutSpec.PageGutter),
+        )
         Spacer(Modifier.height(6.dp))
     }
 }
@@ -141,6 +119,7 @@ private fun MagpieStatusCard(
     onCopyGateway: () -> Unit,
     onCopyWeb: () -> Unit,
     onOpenBrowser: () -> Unit,
+    onOpenInAppBrowser: () -> Unit,
     onOpenRuntime: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -189,6 +168,7 @@ private fun MagpieStatusCard(
                     else -> PrimaryPillButton(text = "启动 magpie", enabled = runtimeReady, onClick = onStart)
                 }
                 if (state.running) {
+                    SecondaryPillButton("内置浏览器打开", onClick = onOpenInAppBrowser)
                     SecondaryPillButton("在浏览器打开", onClick = onOpenBrowser)
                 }
                 if (!runtimeReady) {
@@ -223,7 +203,7 @@ private fun MagpieAddressRow(label: String, value: String, onCopy: () -> Unit) {
 }
 
 @Composable
-private fun MagpieIdlePanel(state: MagpieState, modifier: Modifier = Modifier) {
+private fun MagpieLogPanel(state: MagpieState, modifier: Modifier = Modifier) {
     val scroll = rememberScrollState()
     val log = state.log
     LaunchedEffect(log.size) { if (log.isNotEmpty()) scroll.animateScrollTo(scroll.maxValue) }
@@ -249,95 +229,6 @@ private fun MagpieIdlePanel(state: MagpieState, modifier: Modifier = Modifier) {
                     style = SolTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                     color = G.inkMuted,
                 )
-            }
-        }
-    }
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun MagpieWebPanel(url: String, modifier: Modifier = Modifier) {
-    var failure by remember(url) { mutableStateOf<String?>(null) }
-    // magpie 收到 ?k= 后 303 到去掉 k= 的地址，view.url 因此永远不等于目标 url。
-    // 用本地记录判“已加载过这次的目标”，否则每次状态变更（日志）触发的重组都会重新 loadUrl，页面被无限重载、显示不全。
-    var loadedUrl by remember { mutableStateOf<String?>(null) }
-    Box(
-        modifier = modifier
-            .clip(D.shape(14.dp))
-            .background(G.surface),
-    ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { context ->
-                WebView(context).apply {
-                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.allowFileAccess = false
-                    settings.allowContentAccess = false
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    // magpie 页面是响应式的（max-width:760px 收窄布局）：按真实视口宽度渲染，
-                    // 否则 WebView 用 ~980px 桌面视口再整体缩小，内容挤窄并出现横向滚动条（显示不全）。
-                    settings.useWideViewPort = false
-                    settings.loadWithOverviewMode = false
-                    settings.setSupportZoom(false)
-                    settings.builtInZoomControls = false
-                    settings.displayZoomControls = false
-                    settings.layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                        // 页面自带 prefers-color-scheme 处理，避免系统自动暗化再叠一层灰。
-                        settings.forceDark = WebSettings.FORCE_DARK_OFF
-                    }
-                    // 登录 cookie（magpie_web_3430）必须跨会话持久化；关闭第三方 cookie，
-                    // 避免 127.0.0.1 上其他服务的 cookie 占额挤掉登录态。
-                    val self = this
-                    android.webkit.CookieManager.getInstance().apply {
-                        setAcceptCookie(true)
-                        setAcceptThirdPartyCookies(self, false)
-                    }
-                    webViewClient = object : WebViewClient() {
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            failure = null
-                        }
-
-                        override fun onReceivedError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            error: WebResourceError?,
-                        ) {
-                            if (request?.isForMainFrame == true) {
-                                failure = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "网页加载失败"
-                            }
-                        }
-                    }
-                    loadUrl(url)
-                    loadedUrl = url
-                }
-            },
-            update = { view ->
-                if (url.isNotBlank() && loadedUrl != url) {
-                    loadedUrl = url
-                    view.loadUrl(url)
-                }
-            },
-            onRelease = { view ->
-                // 登录 cookie 落盘，App 重启后仍保持网页控制台登录态。
-                runCatching { android.webkit.CookieManager.getInstance().flush() }
-                view.stopLoading()
-                view.destroy()
-            },
-        )
-        failure?.let { message ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(G.surface)
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text("无法打开 magpie 网页", style = SolTheme.typography.titleSmall, color = G.ink)
-                Text(message, style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
         }
     }
