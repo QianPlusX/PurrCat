@@ -163,8 +163,13 @@ internal fun acpFileDiffs(kind: String, rawInput: JSONObject?, contentBlocks: Li
     }
     if (diffs.isNotEmpty() || rawInput == null) return diffs
     val path = rawInput.cleanStr("path") ?: rawInput.cleanStr("file_path") ?: rawInput.cleanStr("filePath")
+        // Antigravity 大写别名：{Path, Content} / {Path, Edits:[{Target, Replacement}]}。
+        ?: rawInput.cleanStr("Path") ?: rawInput.cleanStr("AbsolutePath") ?: rawInput.cleanStr("TargetFile")
         ?: return emptyList()
     val edits = rawInput.optJSONArray("edits")
+        ?: rawInput.optJSONArray("Edits")?.takeIf { arr ->
+            (0 until arr.length()).any { idx -> arr.optJSONObject(idx)?.has("Replacement") == true }
+        }
     if (edits != null && edits.length() > 0) {
         val parts = mutableListOf<String>()
         var editKind = "update"
@@ -180,6 +185,13 @@ internal fun acpFileDiffs(kind: String, rawInput: JSONObject?, contentBlocks: Li
             if (diff != null) {
                 // Patch-mode edit entries carry hunk text without file headers.
                 parts += if (diff.startsWith("@@") || diff.startsWith("--- ")) diff else "@@\n$diff"
+            } else if (edit.has("Target") || edit.has("Replacement")) {
+                // Antigravity 大写别名条目：{Target, Replacement}。
+                parts += unifiedDiff(
+                    path,
+                    edit.cleanStr("Target") ?: edit.str("target").orEmpty(),
+                    edit.cleanStr("Replacement") ?: edit.str("replacement").orEmpty(),
+                )
             } else if (edit.has("oldText") || edit.has("newText")) {
                 parts += unifiedDiff(path, edit.str("oldText").orEmpty(), edit.str("newText").orEmpty())
             } else if (edit.has("oldString") || edit.has("newString")) {
@@ -202,8 +214,10 @@ internal fun acpFileDiffs(kind: String, rawInput: JSONObject?, contentBlocks: Li
             listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("oldString"), rawInput.optString("newString"))))
         rawInput.has("oldText") || rawInput.has("newText") ->
             listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("oldText"), rawInput.optString("newText"))))
-        (kind == "write" || kind == "edit") && rawInput.has("content") ->
-            listOf(FileDiff(path, "add", unifiedDiff(path, "", rawInput.optString("content"))))
+        (kind == "write" || kind == "edit") && (rawInput.has("content") || rawInput.has("Content")) ->
+            listOf(
+                FileDiff(path, "add", unifiedDiff(path, "", rawInput.optString("content").ifBlank { rawInput.optString("Content") })),
+            )
         kind == "delete" ->
             listOf(FileDiff(path, "delete", ""))
         else -> emptyList()

@@ -157,6 +157,9 @@ internal val settingsSearchCatalog = listOf(
     SettingsSearchEntry("settings/selfbuild", "本机构建 APK", "Linux 与开发", listOf(
         "APK", "build", "compile", "signing", "编译", "构建", "签名", "ARM64", "工具链", "自更新", "看门狗",
     )),
+    SettingsSearchEntry("settings/magpie", "magpie 网关", "Linux 与开发", listOf(
+        "magpie", "gateway", "网关", "聚合", "模型池", "订阅池", "网页控制台", "3425", "3430", "本地网关", "OpenAI", "Claude", "Gemini",
+    )),
     SettingsSearchEntry("settings/debug", "调试工具箱", "Linux 与开发", listOf(
         "debug", "devtools", "toolbox", "调试", "工具箱", "体检", "诊断", "logcat", "日志", "dmesg", "journalctl", "EventLog",
         "进程", "端口", "服务", "网络", "DNS", "TCP", "TLS", "HTTP", "电池", "电流", "功耗", "刷新率", "HUD",

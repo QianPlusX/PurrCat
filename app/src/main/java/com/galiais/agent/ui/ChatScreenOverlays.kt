@@ -85,6 +85,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
@@ -1027,6 +1028,9 @@ internal fun ChatTimelineViewport(
     anchorTurnOffsetsSink: kotlinx.coroutines.flow.MutableStateFlow<Map<String, Int>>? = null,
     initialTraceChoices: Map<String, Boolean> = emptyMap(),
     onTraceChoicesChanged: ((Map<String, Boolean>) -> Unit)? = null,
+    expandedContentMaxHeight: Dp? = null,
+    /** 定高折叠区滚动状态回报：true=在底部，false=手动滑到别处。 */
+    onTraceFollowChange: ((Boolean) -> Unit)? = null,
 ) {
     var traceChoices by rememberSaveable(conversationKey) { mutableStateOf(initialTraceChoices) }
     val latestOnTraceChoicesChanged by rememberUpdatedState(onTraceChoicesChanged)
@@ -1155,6 +1159,8 @@ internal fun ChatTimelineViewport(
                     (traceChoices[block.id] ?: block.traceExpandedByDefault(expandByDefault)),
                 onTraceExpansionChange = onTraceExpansionChange,
                 actions = actions,
+                expandedContentMaxHeight = expandedContentMaxHeight,
+                onTraceFollowChange = onTraceFollowChange,
             )
         }
         anchorTurnOffsetsSink?.value = turnOffsets.toMap()

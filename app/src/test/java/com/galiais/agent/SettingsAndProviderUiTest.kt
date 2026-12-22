@@ -93,7 +93,7 @@ class SettingsAndProviderUiTest {
 
     @Test fun homeGroupsAndSshHintsKeepTheSettingsStackSeparate() {
         assertEquals(listOf("模型与 Agent", "对话与外观", "工作区与协作", "设备与连接", "Linux 与开发"), settingsHomeGroups.keys.toList())
-        assertEquals(listOf(5, 3, 3, 4, 5), settingsHomeGroups.values.map { it.size })
+        assertEquals(listOf(5, 3, 3, 4, 6), settingsHomeGroups.values.map { it.size }) // Linux 与开发含 magpie
         assertEquals(settingsSearchCatalog.drop(1).dropLast(1), settingsHomeGroups.values.flatten())
         assertEquals("settings/runtime", settingsSearchCatalog.first().route)
         assertEquals("settings/about", settingsSearchCatalog.last().route)
@@ -233,6 +233,7 @@ class SettingsAndProviderUiTest {
             "连接电脑桌面端" to "settings/remote",
             "Linux 管理" to "settings/linux-envs",
             "Bot 中心" to "settings/bots",
+            "magpie 网关" to "settings/magpie",
             "调试工具箱" to "settings/debug",
         )
         val entries = expected.map { (title, route) ->
@@ -240,7 +241,7 @@ class SettingsAndProviderUiTest {
             assertEquals(title, route, matches.firstOrNull()?.route)
             matches.first()
         }
-        assertEquals(22, entries.size)
+        assertEquals(23, entries.size)
         assertEquals(expected.size, settingsSearchCatalog.size)
         assertEquals(expected.values.toSet(), settingsSearchCatalog.map { it.route }.toSet())
         assertEquals(expected.values.toSet(), entries.map { it.route }.toSet())

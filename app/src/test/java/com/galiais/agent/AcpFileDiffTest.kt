@@ -62,4 +62,25 @@ class AcpFileDiffTest {
         assertEquals("add", diffs[0].kind)
         assertTrue(diffs[0].diff.contains("+hello"))
     }
+
+    @Test fun antigravityUpperCaseEditsBecomeOneFileEdit() {
+        val input = JSONObject(
+            """{"Path":"src/a.kt","Edits":[{"Target":"old line\n","Replacement":"new line\n"}]}""",
+        )
+        val diffs = acpFileDiffs("edit", input, emptyList())
+        assertEquals(1, diffs.size)
+        assertEquals("src/a.kt", diffs[0].path)
+        assertEquals("update", diffs[0].kind)
+        assertTrue(diffs[0].diff.contains("-old line"))
+        assertTrue(diffs[0].diff.contains("+new line"))
+    }
+
+    @Test fun antigravityUpperCasePathAndContentBecomeAdd() {
+        val input = JSONObject("""{"AbsolutePath":"src/b.kt","Content":"hello\n"}""")
+        val diffs = acpFileDiffs("write", input, emptyList())
+        assertEquals(1, diffs.size)
+        assertEquals("src/b.kt", diffs[0].path)
+        assertEquals("add", diffs[0].kind)
+        assertTrue(diffs[0].diff.contains("+hello"))
+    }
 }

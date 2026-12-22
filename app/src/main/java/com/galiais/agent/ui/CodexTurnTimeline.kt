@@ -530,8 +530,7 @@ fun LazyListScope.turnBlockItems(
         }
         if (traceExpanded) {
             val latestTracePlanId = block.latestTracePlanId()
-            // Tools are independent lazy items: long executions must not compose every row at once.
-            items(block.traceItems, key = { "trace-${block.id}-${it.id}" }, contentType = { "trace-${it.javaClass.simpleName}" }) { traceItem ->
+            val traceRow: @Composable (TimelineItem) -> Unit = { traceItem ->
                 TraceItemRow(
                     item = traceItem,
                     cwd = cwd,
@@ -546,6 +545,62 @@ fun LazyListScope.turnBlockItems(
                     turnRunning = block.inProgress,
                     awaitingApproval = awaitingApproval,
                 )
+            }
+            val cap = expandedContentMaxHeight
+            if (cap != null) {
+                // 受限模式：整段执行记录收进定高滚动容器，展开后不再把整页对话顶出屏幕。
+                item(key = "trace-body-${block.id}", contentType = "turn_trace_body") {
+                    val traceScroll = rememberScrollState()
+                    // 展开后停在底部（最新一步）；内容增长时若已贴底继续贴底。
+                    // 同时把“是否在底部”上报：手动滑到其它位置即暂停整页跟随，滑回底部自动恢复。
+                    LaunchedEffect(traceScroll) {
+                        var pinned = false
+                        snapshotFlow { traceScroll.maxValue to traceScroll.value }
+                            .collect { (max, value) ->
+                                if (max <= 0) return@collect
+                                val atBottom = value >= max - 1
+                                if (!pinned) {
+                                    pinned = true
+                                    traceScroll.scrollTo(max)
+                                    onTraceFollowChange?.invoke(true)
+                                } else {
+                                    if (atBottom) traceScroll.scrollTo(max)
+                                    onTraceFollowChange?.invoke(atBottom)
+                                }
+                            }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = cap),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = cap)
+                                // 还能滑动时上下各压一层「不透明→透明」的覆盖渐变，提示上下还有内容；
+                                // 滚到顶部/底部时强度归零，覆盖自动隐藏。
+                                .solVerticalScrollFade(
+                                    state = traceScroll,
+                                    topFadeHeight = 20.dp,
+                                    bottomFadeHeight = 24.dp,
+                                    rampDistance = 20.dp,
+                                    overlay = G.surface,
+                                )
+                                .verticalScroll(traceScroll),
+                            verticalArrangement = Arrangement.spacedBy(ChatTimelineItemSpacing),
+                        ) {
+                            block.traceItems.forEach { traceItem ->
+                                key(traceItem.id) { traceRow(traceItem) }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Tools are independent lazy items: long executions must not compose every row at once.
+                items(block.traceItems, key = { "trace-${block.id}-${it.id}" }, contentType = { "trace-${it.javaClass.simpleName}" }) { traceItem ->
+                    traceRow(traceItem)
+                }
             }
         }
     }

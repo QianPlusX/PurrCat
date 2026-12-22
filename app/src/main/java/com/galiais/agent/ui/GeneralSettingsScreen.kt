@@ -39,6 +39,9 @@ import com.galiais.agent.engine.STREAM_SPEED_GENTLE
 import com.galiais.agent.engine.USER_RENDER_ALWAYS_PLAIN
 import com.galiais.agent.engine.USER_RENDER_ALWAYS_RICH
 import com.galiais.agent.engine.USER_RENDER_FOLLOW_EDITOR
+import com.galiais.agent.engine.setChatExpandedHeightMode
+import com.galiais.agent.engine.setChatExpandedHeightUnit
+import com.galiais.agent.engine.setChatExpandedHeightValue
 
 /** 对话输入、消息渲染和会话列表偏好。 */
 @Composable
@@ -412,6 +415,90 @@ fun GeneralSettingsScreen(
                     checked = settings.showTokenUsage,
                     onCheckedChange = app.settings::setShowTokenUsage,
                 )
+            }
+        }
+
+        // 5. 聊天展开内容高度
+        SectionLabel("聊天展开内容高度")
+        val expandedUnit = settings.chatExpandedHeightUnit
+        val expandedValue = settings.chatExpandedHeightValue
+        var expandedInput by remember(expandedUnit) { mutableStateOf(expandedValue.toString()) }
+        CrispCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("展开模式", style = SolTheme.typography.titleSmall, color = G.ink)
+                    Text(
+                        if (settings.chatExpandedHeightMode == CHAT_EXPANDED_HEIGHT_FULL) {
+                            "展开执行记录时完整显示全部内容"
+                        } else {
+                            "展开执行记录时收进定高容器，超出部分在容器内滚动"
+                        },
+                        style = SolTheme.typography.bodySmall,
+                        color = G.inkMuted,
+                    )
+                    SegmentedPillBar(
+                        options = listOf(
+                            CHAT_EXPANDED_HEIGHT_FULL to "全部展开",
+                            CHAT_EXPANDED_HEIGHT_CAPPED to "最大高度",
+                        ),
+                        selected = settings.chatExpandedHeightMode,
+                        onSelect = app.settings::setChatExpandedHeightMode,
+                    )
+                }
+                if (settings.chatExpandedHeightMode == CHAT_EXPANDED_HEIGHT_CAPPED) {
+                    Hairline()
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("最大高度单位", style = SolTheme.typography.titleSmall, color = G.ink)
+                        SegmentedPillBar(
+                            options = listOf(
+                                CHAT_EXPANDED_HEIGHT_UNIT_DP to "具体高度值",
+                                CHAT_EXPANDED_HEIGHT_UNIT_PERCENT to "页面高度百分比",
+                            ),
+                            selected = expandedUnit,
+                            onSelect = { unit ->
+                                app.settings.setChatExpandedHeightUnit(unit)
+                                val next = chatExpandedHeightSaneValue(unit, expandedValue)
+                                app.settings.setChatExpandedHeightValue(next)
+                                expandedInput = next.toString()
+                            },
+                        )
+                    }
+                    Hairline()
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            if (expandedUnit == CHAT_EXPANDED_HEIGHT_UNIT_DP) "最大高度" else "最大高度占比",
+                            style = SolTheme.typography.titleSmall,
+                            color = G.ink,
+                        )
+                        GaliaisTextField(
+                            value = expandedInput,
+                            onValueChange = { raw ->
+                                val digits = raw.filter { it.isDigit() }.take(6)
+                                expandedInput = digits
+                                val parsed = digits.toIntOrNull()
+                                if (parsed != null) {
+                                    app.settings.setChatExpandedHeightValue(parsed)
+                                }
+                            },
+                            label = { Text(if (expandedUnit == CHAT_EXPANDED_HEIGHT_UNIT_DP) "高度值（dp）" else "占页面高度百分比") },
+                            suffix = { Text(if (expandedUnit == CHAT_EXPANDED_HEIGHT_UNIT_DP) "dp" else "%") },
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
+                            ),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            supportingText = {
+                                Text(
+                                    if (expandedUnit == CHAT_EXPANDED_HEIGHT_UNIT_DP) {
+                                        "可用范围 $CHAT_EXPANDED_HEIGHT_MIN_DP–$CHAT_EXPANDED_HEIGHT_MAX_DP dp"
+                                    } else {
+                                        "可用范围 $CHAT_EXPANDED_HEIGHT_MIN_PERCENT–$CHAT_EXPANDED_HEIGHT_MAX_PERCENT%（按聊天页实际高度换算）"
+                                    },
+                                )
+                            },
+                        )
+                    }
+                }
             }
         }
 

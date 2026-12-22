@@ -2608,6 +2608,11 @@ fun ChatScreen(
                     .chatRightDrawerOpenGesture(agentsDrawerState),
             ) {
                 val readingSidePad = computeChatReadingHorizontalPaddingDp(maxWidth.value).dp
+                // 展开内容高度上限：null = 全部展开；百分比模式以聊天页实际高度为基准。
+                val expandedContentMaxHeight = chatExpandedMaxHeight(
+                    settings = settings,
+                    pageHeightDp = if (maxHeight != Dp.Unspecified && maxHeight.value.isFinite()) maxHeight.value.roundToInt() else 0,
+                )
                 val isTurnRunning = state?.running == true
                 LaunchedEffect(state?.items, isTurnRunning) {
                     if (isTurnRunning) {
@@ -2682,6 +2687,11 @@ fun ChatScreen(
                             anchorTurnOffsetsSink = timelineUi.anchorOffsets,
                             initialTraceChoices = migratedHandoff?.traceChoices ?: emptyMap(),
                             onTraceChoicesChanged = remember(latestTraceChoices) { { latestTraceChoices.value = it } },
+                            expandedContentMaxHeight = expandedContentMaxHeight,
+                            // 定高折叠区：手动滑离底部即暂停整页跟随，滑回底部自动恢复。
+                            onTraceFollowChange = { atBottom ->
+                                if (settings.autoScroll) sessionUi.followLatest = atBottom
+                            },
                         )
                     }
                 }

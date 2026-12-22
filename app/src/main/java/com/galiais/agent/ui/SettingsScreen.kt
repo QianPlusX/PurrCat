@@ -78,6 +78,7 @@ private val SettingsSearchEntry.icon
         "settings/env" -> GaliaisIcons.Terminal
         "settings/toolchains" -> GaliaisIcons.Wrench
         "settings/selfbuild" -> GaliaisIcons.Hammer
+        "settings/magpie" -> GaliaisIcons.Globe
         "settings/debug" -> GaliaisIcons.Bug
         else -> GaliaisIcons.Info
     }
@@ -158,6 +159,15 @@ private fun SettingsHomeRow(
             snapshot.toolchains.count { it.installed }.takeIf { it > 0 }?.let { "已安装 $it 个" }
         }
         "settings/selfbuild" -> if (settings.selfBuild.enabled) "已开启" else "已关闭"
+        "settings/magpie" -> {
+            val magpieState by app.magpie.state.collectAsStateWithLifecycle()
+            detail = "本地聚合网关与网页控制台"
+            when (magpieState.phase) {
+                com.galiais.agent.engine.magpie.MagpiePhase.RUNNING -> "运行中 · 3425 / 3430"
+                com.galiais.agent.engine.magpie.MagpiePhase.ERROR -> "启动异常"
+                else -> null
+            }
+        }
         "settings/debug" -> {
             val wiretap by com.galiais.agent.engine.debug.DebugWiretap.enabledFlow.collectAsStateWithLifecycle()
             when {
